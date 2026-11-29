@@ -82,23 +82,23 @@ void verify_payloads(const std::filesystem::path& path, const Reader& reader) {
     require(compared == 66, "DFlash2 projected inventory is incomplete");
 }
 
-void verify_plans(const Reader& reader) {
+void verify_plans(const Reader& reader, int tp) {
     for (bool enabled : {false, true}) {
-        Binder binder(reader, 2);
+        Binder binder(reader, tp);
         const auto profile = reader.identity().weights_id == "quasar-nvfp4"
             ? WeightsProfile::Qwen38QuasarNvfp4 : WeightsProfile::Qwen38Nvfp4;
         const auto plan = bind_artifact(binder, profile,
             {.speculative = enabled ? ninfer::SpeculativeBackend::DFlash
-                                    : ninfer::SpeculativeBackend::None}, 2);
+                                    : ninfer::SpeculativeBackend::None}, tp);
         require(plan.bindings.dflash.projection_format == NumericFormat::W8G32_F16S,
                 "v3 DFlash projection format changed");
-        std::array<int, 2> resident{};
+        std::array<int, 4> resident{};
         for (const auto& placement : plan.materialization.device_objects) {
             const auto name = object_name(binder.descriptor(placement.object));
             if (name.starts_with("dflash/")) { ++resident.at(placement.device); }
             require(!name.starts_with("mtp/"), "DFlash/ordinary startup made MTP resident");
         }
-        require(resident == (enabled ? std::array{66, 66} : std::array{0, 0}),
+        require(resident == (enabled ? std::array{66, 0, 0, 0} : std::array{0, 0, 0, 0}),
                 "DFlash2 startup materialization did not follow selected capability");
         for (const auto& layer : plan.bindings.dflash.layers) {
             const auto& qkv = std::get<TensorDescriptor>(binder.descriptor(layer.query_key_value));
@@ -128,7 +128,8 @@ int main() {
     try {
         Reader reader(path);
         verify_payloads(path, reader);
-        verify_plans(reader);
+        verify_plans(reader, 2);
+        if (reader.identity().weights_id == "quasar-nvfp4") { verify_plans(reader, 4); }
         std::cout << "OK DFlash2 v3 exact payloads and startup capabilities\n";
         return 0;
     } catch (const std::exception& error) {

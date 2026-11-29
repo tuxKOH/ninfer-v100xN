@@ -37,4 +37,11 @@ struct GdnReplayFoldRow {
 void gdn_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                      std::span<const GdnReplayFoldRow> rows, cudaStream_t stream);
 
+// For the TP4 single-row verifier, replay the device-licensed prefix into the
+// other state slot of {0, alternate_slot}. The source remains available to
+// commit a shorter prefix if the frontend stops within the licensed output.
+void gdn_replay_fold_candidate(const GdnReplayRecords& records,
+    LinearAttentionStateAllLayersView states, const Tensor& source_slot,
+    const Tensor& licensed_columns, std::int32_t alternate_slot, cudaStream_t stream);
+
 } // namespace ninfer::ops

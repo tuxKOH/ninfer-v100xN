@@ -34,6 +34,9 @@ void launch_w8_exact_t_composite(const Tensor&, const Weight&, Tensor&, cudaStre
 void launch_w8_dflash_medium(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_w8_medium_splitk_c144(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 
+#ifdef NINFER_VOLTA_BUILD
+void launch_w8_volta_draft_kv(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
+#endif
 void launch_w8_simt_r8_c4(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_w8_simt_r8_c8(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 void launch_w8_simt_r4_c16(const Tensor&, const Weight&, Tensor&, cudaStream_t);

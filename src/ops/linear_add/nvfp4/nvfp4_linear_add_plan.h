@@ -45,6 +45,9 @@ void nvfp4_linear_add_qpn_to(const Tensor& x, const Weight& weight, const Tensor
 void nvfp4_linear_add_qpn_publish4(const Tensor& x, const Weight& weight,
     const Tensor& residual, const Tensor& output, WorkspaceArena& workspace,
     const std::array<void*, 4>& storage, int rank, std::size_t channel_bytes, cudaStream_t stream);
+void nvfp4_linear_swiglu_down_publish4(const Tensor& hidden, const Weight& gate_up,
+    const Weight& down, const Tensor& residual, const Tensor& output, WorkspaceArena& workspace,
+    const std::array<void*, 4>& storage, int rank, std::size_t channel_bytes, cudaStream_t stream);
 // Same represented projection/add boundaries, additionally publishing each pair
 // into the peer's current packet epoch before the norm consumer is issued.
 void nvfp4_linear_add_qpn_publish(const Tensor& x, const Weight& weight,

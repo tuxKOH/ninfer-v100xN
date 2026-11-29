@@ -51,7 +51,7 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
                                     cudaStream_t stream);
 
 /**
- * Op: speculative_accept_greedy_drafts
+ * Op: speculative_accept_drafts
  *
  * Algorithm:
  *   Independently for each row b, greedy mode accepts the longest available draft prefix matching
@@ -59,7 +59,10 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
  *   Sampling mode applies configs[b] to each valid verification column, accepts draft i with
  *   target probability p_i(draft_i), samples from the residual distribution on first rejection,
  *   and samples a bonus from column Pcur[b] when every available draft is accepted. The draft
- *   proposal distribution is one-hot at each greedy draft token.
+ *   proposal distribution is one-hot at each greedy draft token when sparse_drafts is empty.
+ *   When supplied, sparse_drafts represents q as I32 IDs and FP32 probabilities [support,K,B].
+ *   Accept a sampled draft d with probability min(1,p(d)/q(d)). The correction
+ *   is drawn from the normalized positive part of p-q.
  *   RNG domains are the speculative accept/correction/bonus SamplePurpose values and logical
  *   positions derived from the old length.
  *
@@ -86,16 +89,17 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
  *   Caller-owned transient storage reported by
  *   speculative_accept_greedy_drafts_workspace_capacity_bytes().
  */
-void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits,
+void speculative_accept_drafts(const Tensor& target_tokens, const Tensor& logits,
                                       const Tensor& drafts, const Tensor& current_extents,
                                       Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
                                       Tensor& licensed_counts, Tensor& accepted,
                                       std::int32_t token_domain, const SamplingConfig* configs,
-                                      WorkspaceArena& workspace, cudaStream_t stream);
+                                      WorkspaceArena& workspace, cudaStream_t stream,
+                                      const SparseDraftDistribution& sparse_drafts = {});
 
 /**
  * Greedy-only acceptance variant for a target path that already computed argmax token IDs.
- * It has the same commit semantics as speculative_accept_greedy_drafts at temperature <= 0 but
+ * It has the same commit semantics as speculative_accept_drafts at temperature <= 0 but
  * does not require or read the full verification-logit tensor. `configs` is still supplied so the
  * device-side request layout remains identical; every row must be greedy (temperature <= 0).
  */
@@ -119,6 +123,11 @@ void speculative_accept_greedy_tokens(const Tensor& target_tokens, const Tensor&
  */
 void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors, Tensor& out,
                                         cudaStream_t stream);
+
+// Copy hidden[:,selectors[b],b] directly into out[:,lanes[b]]. Destination
+// lanes are distinct and both index vectors refer to their respective extents.
+void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors,
+                                        const Tensor& lanes, Tensor& out, cudaStream_t stream);
 
 /**
  * Op: proposal_remap_token_ids

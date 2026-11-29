@@ -72,7 +72,7 @@ struct PeerCore {
     const GdnReplayRecords* replay_records  = nullptr;
     // Rank 1's own pinned MTP ingress record (see PeerRuntime::token_counts). It differs from
     // rank 0's only in the per-row `sampling[row].token_counts` pointer, which must name rank 1's
-    // counter lane: `speculative_accept_greedy_drafts` READS and atomically WRITES that pointer
+    // counter lane: `speculative_accept_drafts` reads and atomically writes that pointer
     // in sampling mode, and a pointer into the other device's arena is an illegal access without
     // peer mapping and a silent double-increment with it.
     const qwen3_6::OrdinaryDecodeIngress* ordinary_host_ingress = nullptr;
@@ -102,6 +102,7 @@ struct ExecutionCore {
     const PeerCore* pipeline = nullptr;
     TokenId* pipeline_upload = nullptr;
     bool volta_long_attention = false;
+    ResidualProjectionView residual_projection{};
 };
 
 template <class Body>
@@ -166,6 +167,7 @@ struct PrefillContext {
     const qwen3_6::DFlashDecodeIngress* dflash_host_ingress = nullptr;
     std::int32_t rope_delta = 0;
     bool capture_retrieval_query = true;
+    std::int32_t retrieval_lane = 0;
 };
 
 struct OrdinaryBatchContext {
@@ -180,6 +182,12 @@ struct OrdinaryBatchContext {
     // `execution.device_count` is engaged; null at tp1.
 };
 
+struct CandidateFoldStream {
+    cudaStream_t stream;
+    cudaEvent_t inputs_ready;
+    cudaEvent_t complete;
+};
+
 struct MtpBatchContext {
     ExecutionCore execution;
     const qwen3_6::PagedKVCache& text_cache;
@@ -189,6 +197,9 @@ struct MtpBatchContext {
     qwen3_6::MtpDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
     bool greedy_target = false;
+    std::span<const CandidateFoldStream> candidate_streams{};
+    bool single_request_engine = false;
+    std::uint32_t proposal_window = 0;
 };
 
 struct DFlashBatchContext {
@@ -226,6 +237,7 @@ struct TargetVerifyFrameView {
     Tensor valid_columns;
     Tensor kv_table_rows;
     Tensor lanes;
+    Tensor linear_state_slots;
     Tensor target_hidden;
     Tensor target_logits;
     Tensor target_tokens;
@@ -236,10 +248,10 @@ struct TargetVerifyFrameView {
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;
-    Tensor selected_hidden;
     const GdnReplayRecords* replay_records = nullptr;
     const ops::SamplingConfig* sampling    = nullptr;
     DFlashFeatureSink* feature_sink        = nullptr;
+    ops::SparseDraftDistribution draft_distribution;
 };
 
 void configure_text_card(TextContext& card, const ExecutionCore& execution,
@@ -249,12 +261,8 @@ void configure_text_card(TextContext& card, const ExecutionCore& execution,
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           ops::GqaExecutionEnvelope envelope, bool greedy_target = false);
-// tp == 2 form. `peer` is rank 1's identically-shaped view of ITS OWN frame; the acceptance
-// arithmetic is replicated there rather than transferred, because every one of its inputs is
-// either the ingress record (copied to both frames), gathered logits, or broadcast greedy token
-// IDs (bit-identical on both ranks). What is NOT replicated is rank 0's bookkeeping: the
-// continuation-hidden scatter and the
-// egress transfer stay on rank 0 alone.
+// Each target rank supplies its own verification frame. MTP accepts on every rank.
+// DFlash accepts on rank 0, which supplies the commit prefix for every rank.
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
                           TextContext& card, TargetVerifyFrameView frame,
                           std::span<const TargetVerifyFrameView> peers,

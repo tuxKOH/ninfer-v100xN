@@ -6,6 +6,7 @@
 #include "ops/quantized_weight.h"
 #ifdef NINFER_VOLTA_BUILD
 #include "ops/linear/nvfp4/nvfp4_prepack_sm70.h"
+#include "ops/linear/w8/w8_prepack_sm70.h"
 #endif
 
 #include <cuda_runtime.h>
@@ -223,8 +224,9 @@ int verify_unchanged(std::string_view label, const test::GuardedDeviceBuffer& de
 void validate_profile(const Profile& profile) {
     const bool q4 = profile.qtype == QType::Q4G64_F16S && profile.gate_up_rows == 34816 &&
                     profile.input_rows == 5120 && profile.output_rows == 17408;
-    const bool w8 = profile.qtype == QType::W8G32_F16S && profile.gate_up_rows == 12288 &&
-                    profile.input_rows == 2048 && profile.output_rows == 6144;
+    const bool w8 = profile.qtype == QType::W8G32_F16S &&
+        ((profile.gate_up_rows == 12288 && profile.input_rows == 2048 && profile.output_rows == 6144) ||
+         (profile.gate_up_rows == 34816 && profile.input_rows == 5120 && profile.output_rows == 17408));
     bool native_shape = profile.gate_up_rows == 34816 && profile.output_rows == 17408;
 #ifdef NINFER_VOLTA_BUILD
     native_shape = native_shape || (profile.gate_up_rows == 8704 && profile.output_rows == 4352);
@@ -404,8 +406,12 @@ int run_column_parallel_profile(std::string_view label, const Profile& shard_pro
         data.weight_view = data.packed.device_weight(data.weight->data());
 #ifdef NINFER_VOLTA_BUILD
         if (volta_prepacked) {
-            ops::detail::nvfp4_prepack_qpn_sm70(data.weight_view);
-            data.weight_view.volta_fp32_scale = volta_fp32_scale;
+            if (profile.qtype == QType::W8G32_F16S) {
+                ops::detail::w8_prepack_qpn_sm70(data.weight_view);
+            } else {
+                ops::detail::nvfp4_prepack_qpn_sm70(data.weight_view);
+                data.weight_view.volta_fp32_scale = volta_fp32_scale;
+            }
         }
 #endif
         data.expected_weight.resize(data.packed.payload.size());

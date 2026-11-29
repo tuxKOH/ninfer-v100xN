@@ -469,6 +469,13 @@ void parse_thinking(const Json& body, GenerationRequest& out) {
     // adapter tolerates Claude Code's evolving thinking vocabulary.
     const std::string type = thinking.at("type").get<std::string>();
     out.enable_thinking    = (type != "disabled");
+    if (thinking.contains("budget_tokens") && !thinking.at("budget_tokens").is_null()) {
+        const auto budget = get_int(thinking, "budget_tokens");
+        if (type != "enabled" || !budget || *budget < 1024) {
+            bad_request("thinking.budget_tokens requires type enabled and at least 1024 tokens", "thinking");
+        }
+        out.thinking_budget = static_cast<std::uint32_t>(*budget);
+    }
 }
 
 void parse_output_config(const Json& body, GenerationRequest& out) {
@@ -557,6 +564,9 @@ GenerationRequest parse_messages_request(const Json& body, const RequestLimits& 
         out.max_tokens_set = false;
     }
     validate_output_token_limit(out.max_tokens, limits, "max_tokens");
+    if (out.thinking_budget && *out.thinking_budget >= static_cast<std::uint32_t>(out.max_tokens)) {
+        bad_request("thinking.budget_tokens must be less than max_tokens", "thinking");
+    }
     return out;
 }
 

@@ -108,6 +108,8 @@ void ggml_k_gdn_output(std::span<const Tensor> x, std::span<const Weight> w,
 // BF16_CTRL composes plain Linear and residual_add using staging's first plane; packed formats
 // may fuse the rank-0 epilogue. There are no per-rank residual additions after the reduction and
 // no extra hot-path allocation.
+// The SM70 TP4 T40 fast profile sums the four BF16 projections and adds the represented residual
+// in FP32 before rounding. The packet owner performs the addition and broadcasts the rounded row.
 //
 // Ranks agree on token count, output extent N and weight format/layout. K_r may differ. Input
 // and output residency/stream requirements are the same as linear_row_parallel. GGML_K,
@@ -116,13 +118,23 @@ void ggml_k_gdn_output(std::span<const Tensor> x, std::span<const Weight> w,
 // SM70 TP4 prepacked NVFP4 [5120,1536/4352], A16Only, T1..8 with the published RMSNorm
 // collective additionally accepts contiguous FP16 x. This consumes the BF16-rounded
 // FP16 image from gated RMSNorm / column-parallel SwiGLU directly; residual and collective outputs keep
-// their declared representations. Other LinearAdd profiles require BF16 x.
+// their declared representations. The [5120,1536] projection at T40 also consumes the GDN
+// gated norm's packed FP16 [16,40,96] image. Other LinearAdd profiles require BF16 x.
 void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
                              std::span<const Tensor> residual,
                              std::span<const Tensor> staging, LinearPolicy policy,
                              std::span<WorkspaceArena* const> workspace,
                              const ExecutionContext& ec, const PeerEvents& events,
                              const ReplicatedRmsNorm* norm = nullptr);
+
+// SM70 TP4 NVFP4 T40. Executes the same SwiGLU, row-parallel LinearAdd and
+// RMSNorm with a private K16 FP16 image of the represented BF16 SwiGLU output.
+// Returns false before issuing work for other geometries or transports.
+[[nodiscard]] bool linear_swiglu_add_volta_tp4(
+    std::span<const Tensor> hidden, std::span<const Weight> gate_up, std::span<const Weight> down,
+    std::span<const Tensor> residual, std::span<const Tensor> staging,
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec,
+    const PeerEvents& events, const ReplicatedRmsNorm& norm);
 
 /// A16-only convenience form for profiles whose queried transient workspace is zero.
 void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,

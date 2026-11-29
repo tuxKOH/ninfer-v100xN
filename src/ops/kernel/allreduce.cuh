@@ -5,6 +5,8 @@
 // keep both operands immutable until the caller's cross-device completion edge.
 #include "ops/common/bf16_vector.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/kernel/allreduce_packet_io.cuh"
+#include "ops/kernel/tp4_packet_row_norm.cuh"
 #include "ops/kernel/rmsnorm.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -65,22 +67,6 @@ __global__ void allreduce_argmax_tp4_kernel(
     o2[t] = token;
     o3[t] = token;
     __threadfence_system();
-}
-
-__device__ __forceinline__ Bf16x8Pack allreduce_packet_load(const Bf16x8Pack* address) {
-    uint4 bits;
-    asm volatile("ld.volatile.global.v4.b32 {%0,%1,%2,%3},[%4];"
-                 : "=r"(bits.x), "=r"(bits.y), "=r"(bits.z), "=r"(bits.w)
-                 : "l"(address));
-    return *reinterpret_cast<const Bf16x8Pack*>(&bits);
-}
-
-__device__ __forceinline__ void allreduce_packet_store(Bf16x8Pack* address,
-                                                       const Bf16x8Pack& value) {
-    const auto& bits = *reinterpret_cast<const uint4*>(&value);
-    asm volatile("st.volatile.global.v4.b32 [%4],{%0,%1,%2,%3};"
-                 : : "r"(bits.x), "r"(bits.y), "r"(bits.z), "r"(bits.w), "l"(address)
-                 : "memory");
 }
 
 // TP2 specialization of 1Cat's two-epoch push mechanism: retain the local
@@ -146,27 +132,26 @@ __global__ void allreduce_packet_sum_kernel(const Bf16x8Pack* source, Bf16x8Pack
 // Offsets and epoch domains are independent of message size. A rank cannot
 // produce e+2 until every peer has produced e+1, which in turn requires those
 // peers to have consumed/cleared e. No peer reads the source being overwritten.
-template <int Rank, int Source>
-__device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_receive(
-    Bf16x8Pack value, const Bf16x8Pack* local_storage, int base, int channel_packs) {
-    if constexpr (Rank == Source) {
-        return value;
-    } else {
-        Bf16x8Pack received;
-        const auto* address = local_storage + base + Source * channel_packs;
-        while (true) {
-            received = allreduce_packet_load(address);
-            const auto* bits = reinterpret_cast<const std::uint16_t*>(&received);
-            bool missing = false;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) { missing |= bits[j] == 0xffffU; }
-            if (!missing) { break; }
-        }
-        return received;
+__device__ __forceinline__ Bf16x8Pack allreduce_packet_wait(const Bf16x8Pack* address) {
+    while (true) {
+        const auto value = allreduce_packet_load(address);
+        if (allreduce_packet_ready(value)) { return value; }
     }
 }
 
+template <int Rank, int Source>
+__device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_receive(
+    Bf16x8Pack value, const Bf16x8Pack* local_storage, int base, int channel_packs) {
+    if constexpr (Rank == Source) { return value; }
+    else { return allreduce_packet_wait(local_storage + base + Source * channel_packs); }
+}
+
 inline constexpr int kAllreduceTp4PacketThreads = 64;
+inline constexpr int kTp4PublishedNormPacksPerRow = 640;
+
+__device__ __forceinline__ int tp4_norm_row_owner(int pack) {
+    return pack % kTp4PublishedNormPacksPerRow / (kTp4PublishedNormPacksPerRow / 4);
+}
 
 template<int Rank>
 __device__ __forceinline__ void allreduce_packet_sum4_publish(
@@ -190,11 +175,14 @@ __device__ __forceinline__ void allreduce_packet_sum4_publish(
     }
 }
 
-template <int Rank, bool Published = false>
+template <int Rank, bool Published = false, bool AddResidual = false, bool KeepFp32 = false>
 __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_value(
     const Bf16x8Pack* buffer, Bf16x8Pack* storage0, Bf16x8Pack* storage1,
     Bf16x8Pack* storage2, Bf16x8Pack* storage3, Bf16x8Pack* local_storage,
-    int i, unsigned epoch, int channel_packs) {
+    int i, unsigned epoch, int channel_packs,
+    const Bf16x8Pack* residual = nullptr, float* owned = nullptr,
+    bool initialize_owned_residual = false) {
+    static_assert(!KeepFp32 || AddResidual);
 
     Bf16x8Pack empty;
     auto value = load_vec<Bf16x8Pack>(buffer + i);
@@ -228,12 +216,28 @@ __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_value(
             sums[2 * j + 1] = __fadd_rn(sums[2 * j + 1], __high2float(next.pair[j]));
         }
     };
-    add_source(allreduce_packet_sum4_receive<Rank, 1>(value, local_storage, base,
-                                                       channel_packs));
-    add_source(allreduce_packet_sum4_receive<Rank, 2>(value, local_storage, base,
-                                                       channel_packs));
-    add_source(allreduce_packet_sum4_receive<Rank, 3>(value, local_storage, base,
-                                                       channel_packs));
+    add_source(allreduce_packet_sum4_receive<Rank, 1>(value, local_storage, base, channel_packs));
+    add_source(allreduce_packet_sum4_receive<Rank, 2>(value, local_storage, base, channel_packs));
+    add_source(allreduce_packet_sum4_receive<Rank, 3>(value, local_storage, base, channel_packs));
+    if constexpr (KeepFp32) {
+        if (initialize_owned_residual) {
+            add_source(load_vec<Bf16x8Pack>(residual + i));
+        } else {
+            const float4 a = load_vec<float4>(owned), b = load_vec<float4>(owned + 4);
+            sums[0] = __fadd_rn(sums[0], a.x);
+            sums[1] = __fadd_rn(sums[1], a.y);
+            sums[2] = __fadd_rn(sums[2], a.z);
+            sums[3] = __fadd_rn(sums[3], a.w);
+            sums[4] = __fadd_rn(sums[4], b.x);
+            sums[5] = __fadd_rn(sums[5], b.y);
+            sums[6] = __fadd_rn(sums[6], b.z);
+            sums[7] = __fadd_rn(sums[7], b.w);
+        }
+        store_vec(owned, make_float4(sums[0], sums[1], sums[2], sums[3]));
+        store_vec(owned + 4, make_float4(sums[4], sums[5], sums[6], sums[7]));
+    } else if constexpr (AddResidual) {
+        add_source(load_vec<Bf16x8Pack>(residual + i));
+    }
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         value.pair[j] = __floats2bfloat162_rn(sums[2 * j], sums[2 * j + 1]);
@@ -253,8 +257,37 @@ __device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_value(
     return value;
 }
 
+template <int Rank, bool AddResidual, bool KeepFp32>
+__device__ __forceinline__ Bf16x8Pack allreduce_packet_sum4_scattered(
+    const Bf16x8Pack* buffer, Bf16x8Pack* storage0, Bf16x8Pack* storage1,
+    Bf16x8Pack* storage2, Bf16x8Pack* storage3, Bf16x8Pack* local_storage,
+    int i, int owner, unsigned epoch, int channel_packs, const Bf16x8Pack* residual,
+    float* owned_residual, bool initialize_owned_residual) {
+    if (owner == Rank) {
+        float* owned = nullptr;
+        if constexpr (KeepFp32) {
+            const int local_pack = i % kTp4PublishedNormPacksPerRow -
+                                   Rank * (kTp4PublishedNormPacksPerRow / 4);
+            owned = owned_residual + (i / kTp4PublishedNormPacksPerRow) * 1280 + local_pack * 8;
+        }
+        const auto value = allreduce_packet_sum4_value<Rank, true, AddResidual, KeepFp32>(
+            buffer, storage0, storage1, storage2, storage3, local_storage, i, epoch, channel_packs,
+            residual, owned, initialize_owned_residual);
+        allreduce_packet_sum4_publish<Rank>(
+            value, storage0, storage1, storage2, storage3, i, epoch, channel_packs);
+        return value;
+    }
+    const int base = epoch * 4 * channel_packs + i;
+    auto* source = local_storage + base + owner * channel_packs;
+    const auto value = allreduce_packet_wait(source);
+    const uint4 empty{0xffffffffU, 0xffffffffU, 0xffffffffU, 0xffffffffU};
+    allreduce_packet_store(source, *reinterpret_cast<const Bf16x8Pack*>(&empty));
+    return value;
+}
+
 template <int Rank, bool Published = false>
-__global__ __launch_bounds__(kAllreduceTp4PacketThreads, 2) void allreduce_packet_sum4_kernel(Bf16x8Pack* buffer,
+__global__ __launch_bounds__(kAllreduceTp4PacketThreads, 2)
+void allreduce_packet_sum4_kernel(Bf16x8Pack* buffer,
     Bf16x8Pack* storage0, Bf16x8Pack* storage1, Bf16x8Pack* storage2,
     Bf16x8Pack* storage3, unsigned* epochs, int packs, int channel_packs) {
     static_assert(Rank >= 0 && Rank < 4);
@@ -273,29 +306,52 @@ __global__ __launch_bounds__(kAllreduceTp4PacketThreads, 2) void allreduce_packe
 }
 
 // One complete D5120 row owns ten 64-pack epoch domains.
-template <int Rank, RmsEpilogue Epilogue, bool Published, bool Fp16Image, int Threads = 640>
+template <int Rank, RmsEpilogue Epilogue, bool Published, bool Fp16Image, int Threads = 640,
+          bool Reduced = false, bool PackedOutput = false, bool Scatter = false,
+          bool AddResidual = false, bool KeepFp32 = false, bool DualOutput = false,
+          bool ParallelReceive = false>
 __global__ __launch_bounds__(Threads, 1) void allreduce_packet_sum4_rmsnorm_kernel(
     Bf16x8Pack* buffer, const Bf16x8Pack* weight, Bf16x8Pack* normalized,
     Bf16x8Pack* storage0, Bf16x8Pack* storage1, Bf16x8Pack* storage2,
-    Bf16x8Pack* storage3, unsigned* epochs, int rows, int channel_packs, float eps) {
+    Bf16x8Pack* storage3, unsigned* epochs, int rows, int channel_packs, float eps,
+    const Bf16x8Pack* contribution, float* owned_residual, bool initialize_owned_residual,
+    Bf16x8Pack* fp16_image = nullptr) {
     constexpr int PacksPerRow = 640;
-    static_assert(Threads == 128 || Threads == PacksPerRow);
+    static_assert(!DualOutput || (!Fp16Image && !Scatter && !Reduced && !PackedOutput));
+    static_assert(Threads == 128 || Threads == 320 || Threads == PacksPerRow);
+    static_assert(!PackedOutput || ((Reduced || Scatter) && Fp16Image));
+    static_assert(!Scatter || (Published && !Reduced));
+    static_assert(!AddResidual || Scatter);
+    static_assert(!ParallelReceive || (Published && !Reduced && !Scatter));
     constexpr int Passes = PacksPerRow / Threads;
     const int tid = threadIdx.x, row = blockIdx.x;
     Bf16x8Pack* const local_storage = Rank == 0 ? storage0 : Rank == 1 ? storage1 :
                                       Rank == 2 ? storage2 : storage3;
     Bf16x8Pack values[Passes];
     __shared__ float warp_sums[20], inverse;
-    // Batch rows supply the grid. Reuse a smaller CTA over five pack panels,
-    // keeping all twenty logical warp sums and their final association intact.
-    // This follows 1Cat's small-CTA batch sum/norm scheduling, without changing
-    // NInfer's BF16 contribution/residual or fixed global-rank reduction order.
+    // Reuse the CTA across pack panels while preserving all twenty logical
+    // warp sums and the fixed global-rank reduction order.
 #pragma unroll
     for (int pass = 0; pass < Passes; ++pass) {
         const int pack = tid + pass * Threads, i = row * PacksPerRow + pack;
-        values[pass] = allreduce_packet_sum4_value<Rank, Published>(buffer, storage0, storage1,
-            storage2, storage3, local_storage, i, epochs[i / 64] & 1U, channel_packs);
-        store_vec(buffer + i, values[pass]);
+        if constexpr (Scatter) {
+            values[pass] = allreduce_packet_sum4_scattered<Rank, AddResidual, KeepFp32>(
+                AddResidual ? contribution : buffer, storage0, storage1, storage2,
+                storage3, local_storage, i, tp4_norm_row_owner(pack),
+                epochs[i / 64] & 1U, channel_packs, buffer, owned_residual,
+                initialize_owned_residual);
+            store_vec(buffer + i, values[pass]);
+        } else if constexpr (Reduced) {
+            values[pass] = load_vec<Bf16x8Pack>(buffer + i);
+        } else if constexpr (ParallelReceive) {
+            values[pass] = detail::tp4_packet_row_parallel_receive<Rank>(
+                buffer, local_storage, i, epochs[i / 64] & 1U, channel_packs);
+            store_vec(buffer + i, values[pass]);
+        } else {
+            values[pass] = allreduce_packet_sum4_value<Rank, Published>(buffer, storage0, storage1,
+                storage2, storage3, local_storage, i, epochs[i / 64] & 1U, channel_packs);
+            store_vec(buffer + i, values[pass]);
+        }
         float square_sum = 0.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -315,13 +371,16 @@ __global__ __launch_bounds__(Threads, 1) void allreduce_packet_sum4_rmsnorm_kern
             sum += __shfl_down_sync(0xffffffffU, sum, delta);
         if (tid == 0) inverse = rsqrtf(sum / 5120.f + eps);
     }
-    if (tid < 10) epochs[row * 10 + tid] ^= 1U;
+    if constexpr (!Reduced) {
+        if (tid < 10) epochs[row * 10 + tid] ^= 1U;
+    }
     __syncthreads();
 #pragma unroll
     for (int pass = 0; pass < Passes; ++pass) {
         const int pack = tid + pass * Threads;
         const auto w = load_vec<Bf16x8Pack>(weight + pack);
         auto value = values[pass];
+        Bf16x8Pack image;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const auto v = __bfloat1622float2(value.pair[j]);
@@ -329,15 +388,92 @@ __global__ __launch_bounds__(Threads, 1) void allreduce_packet_sum4_rmsnorm_kern
             const auto rounded = __floats2bfloat162_rn(
                 rmsnorm_epilogue<Epilogue>(v.x, inverse, ww.x, 0.f),
                 rmsnorm_epilogue<Epilogue>(v.y, inverse, ww.y, 0.f));
-            if constexpr (Fp16Image) {
+            value.pair[j] = rounded;
+            if constexpr (Fp16Image || DualOutput) {
                 const auto represented = __bfloat1622float2(rounded);
-                const auto image = __floats2half2_rn(represented.x, represented.y);
-                value.pair[j] = *reinterpret_cast<const __nv_bfloat162*>(&image);
-            } else {
-                value.pair[j] = rounded;
+                const auto pair = __floats2half2_rn(represented.x, represented.y);
+                image.pair[j] = *reinterpret_cast<const __nv_bfloat162*>(&pair);
             }
         }
-        store_vec(normalized + row * PacksPerRow + pack, value);
+        if constexpr (Fp16Image) { value = image; }
+        if constexpr (DualOutput) {
+            store_vec(fp16_image + row * PacksPerRow + pack, image);
+        }
+        if constexpr (PackedOutput) {
+            // One normalized pack covers eight consecutive channels. Two
+            // become the K16 input group for a single token.
+            store_vec(normalized + (pack / 2 * rows + row) * 2 + pack % 2, value);
+        } else {
+            store_vec(normalized + row * PacksPerRow + pack, value);
+        }
+    }
+}
+
+// MTP retains the standalone 512-thread RMSNorm reduction and both BF16
+// boundaries. Stage one updated residual row to redistribute the 16-byte
+// mailbox packs into the norm's non-overlapping pairs.
+template <int Rank, RmsEpilogue Epilogue, bool AddResidual = true>
+__global__ __launch_bounds__(640, 1) void allreduce_packet_sum4_residual_norm_kernel(
+    Bf16x8Pack* partial, Bf16x8Pack* residual, const Bf16x8Pack* weight,
+    Bf16x8Pack* normalized, Bf16x8Pack* storage0, Bf16x8Pack* storage1,
+    Bf16x8Pack* storage2, Bf16x8Pack* storage3, unsigned* epochs,
+    int channel_packs, float eps) {
+    constexpr int Packs = 640, NormThreads = 512, Pairs = Packs * 4;
+    const int tid = threadIdx.x, row = blockIdx.x;
+    const int i = row * Packs + tid;
+    Bf16x8Pack* const local = Rank == 0 ? storage0 : Rank == 1 ? storage1
+                                    : Rank == 2 ? storage2 : storage3;
+    const auto sum = allreduce_packet_sum4_value<Rank>(
+        partial, storage0, storage1, storage2, storage3, local, i,
+        epochs[i / 64] & 1U, channel_packs);
+    auto updated = sum;
+    if constexpr (AddResidual) {
+        const auto previous = load_vec<Bf16x8Pack>(residual + i);
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const auto a = __bfloat1622float2(previous.pair[pair]);
+            const auto b = __bfloat1622float2(sum.pair[pair]);
+            updated.pair[pair] = __floats2bfloat162_rn(a.x + b.x, a.y + b.y);
+        }
+    }
+    store_vec(residual + i, updated);
+    __shared__ __align__(16) Bf16x8Pack represented[Packs];
+    represented[tid] = updated;
+    __syncthreads();
+    if (tid < 10) epochs[row * 10 + tid] ^= 1U;
+
+    __shared__ float warp_sums[16], inverse;
+    __nv_bfloat162 values[5];
+    if (tid < NormThreads) {
+        const auto* image = reinterpret_cast<const __nv_bfloat162*>(represented);
+        float squares = 0.0F;
+#pragma unroll
+        for (int part = 0; part < 5; ++part) {
+            values[part] = image[tid + part * NormThreads];
+            const auto v = __bfloat1622float2(values[part]);
+            squares += v.x * v.x + v.y * v.y;
+        }
+        squares = warp_reduce_sum(squares);
+        if ((tid & 31) == 0) warp_sums[tid / 32] = squares;
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const float total = warp_reduce_sum<16>(tid < 16 ? warp_sums[tid] : 0.0F);
+        if (tid == 0) inverse = rsqrtf(total / 5120.0F + eps);
+    }
+    __syncthreads();
+    if (tid < NormThreads) {
+        const auto* weights = reinterpret_cast<const __nv_bfloat162*>(weight);
+        auto* output = reinterpret_cast<__nv_bfloat162*>(normalized) + row * Pairs;
+#pragma unroll
+        for (int part = 0; part < 5; ++part) {
+            const int pair = tid + part * NormThreads;
+            const auto v = __bfloat1622float2(values[part]);
+            const auto w = __bfloat1622float2(weights[pair]);
+            output[pair] = rmsnorm_output_pair<false>(
+                rmsnorm_epilogue<Epilogue>(v.x, inverse, w.x, 0.0F),
+                rmsnorm_epilogue<Epilogue>(v.y, inverse, w.y, 0.0F));
+        }
     }
 }
 

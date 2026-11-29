@@ -1,5 +1,6 @@
 #include "ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_kernels.h"
 
+#include "ops/gdn_gating_proj/bf16/bf16_gdn_control_exact.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
@@ -194,45 +195,17 @@ __global__ void bf16_gdn_gating_proj_gemv_kernel(const __nv_bfloat16* x,
     }
 }
 
-// A head/token CTA retains the split-10 warp dot products and their final
-// ascending FP32 sum, so the one-launch route preserves the represented controls.
-template <int Heads>
+// Keep the split-10 warp dot products and their ascending FP32 merge.
+// Wide verification reuses each weight vector across a tile of four tokens.
+template <int Heads, int Tokens = 1>
 __global__ void bf16_gdn_gating_proj_shard_exact_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ A_log,
     const float* __restrict__ dt_bias, float* __restrict__ g, float* __restrict__ beta) {
-    const int token = static_cast<int>(blockIdx.y), head = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, split = tid >> 5;
-    float a = 0.0F, b = 0.0F;
-#pragma unroll
-    for (int vec = lane; vec < 64; vec += 32) {
-        const int k = split * 512 + vec * 8;
-        const uint4 xv = load_vec<uint4>(x + token * kK + k);
-        const uint4 av = load_vec<uint4>(a_weight + head * kK + k);
-        const uint4 bv = load_vec<uint4>(b_weight + head * kK + k);
-        const unsigned* xp = reinterpret_cast<const unsigned*>(&xv);
-        const unsigned* ap = reinterpret_cast<const unsigned*>(&av);
-        const unsigned* bp = reinterpret_cast<const unsigned*>(&bv);
-#pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const auto xf = bf16x2_bits_to_float2(xp[pair]);
-            const auto af = bf16x2_bits_to_float2(ap[pair]);
-            const auto bf = bf16x2_bits_to_float2(bp[pair]);
-            a = fmaf(af.x, xf.x, a); a = fmaf(af.y, xf.y, a);
-            b = fmaf(bf.x, xf.x, b); b = fmaf(bf.y, xf.y, b);
-        }
-    }
-    a = warp_reduce_sum(a); b = warp_reduce_sum(b);
-    __shared__ float partial[2][10];
-    if (lane == 0) { partial[0][split] = a; partial[1][split] = b; }
-    __syncthreads();
-    if (tid == 0) {
-        a = 0.0F; b = 0.0F;
-#pragma unroll
-        for (int s = 0; s < 10; ++s) { a += partial[0][s]; b += partial[1][s]; }
-        g[token * Heads + head] = -expf(A_log[head]) * softplus(a + dt_bias[head]);
-        beta[token * Heads + head] = sigmoid(b);
-    }
+    const int first_token = static_cast<int>(blockIdx.y) * Tokens;
+    const int head = static_cast<int>(blockIdx.x);
+    bf16_gdn_control_exact<Heads, Tokens>(head, first_token, x, a_weight, b_weight,
+                                          A_log, dt_bias, g, beta);
 }
 
 template <int ColsPerTile>
@@ -527,20 +500,22 @@ void bf16_gdn_gating_dispatch_shard(const Tensor& x, const Weight& a_weight,
                                     std::size_t workspace_bytes, Tensor& g, Tensor& beta,
                                     cudaStream_t stream) {
 #ifdef NINFER_VOLTA_BUILD
-    if ((a_weight.n == kShardN || a_weight.n == 12) &&
-        x.ne[1] >= 2 && x.ne[1] <= kSmallTMax) {
+    const bool wide_tp4 = a_weight.n == 12 && x.ne[1] == 40;
+    if (wide_tp4 || ((a_weight.n == kShardN || a_weight.n == 12) &&
+                     x.ne[1] >= 2 && x.ne[1] <= kSmallTMax)) {
         require_shard_shape(a_weight, "a_weight");
         require_shard_shape(b_weight, "b_weight");
-        const auto launch = [&]<int Heads>() {
-            bf16_gdn_gating_proj_shard_exact_kernel<Heads>
-                <<<dim3(Heads, x.ne[1]), 320, 0, stream>>>(
+        const auto launch = [&]<int Heads, int Tokens = 1>() {
+            bf16_gdn_gating_proj_shard_exact_kernel<Heads, Tokens>
+                <<<dim3(Heads, x.ne[1] / Tokens), kSmallTSplits * 32, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(x.data),
                     static_cast<const __nv_bfloat16*>(a_weight.qdata),
                     static_cast<const __nv_bfloat16*>(b_weight.qdata),
                     static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),
                     static_cast<float*>(g.data), static_cast<float*>(beta.data));
         };
-        if (a_weight.n == 12) { launch.template operator()<12>(); }
+        if (wide_tp4) { launch.template operator()<12, 4>(); }
+        else if (a_weight.n == 12) { launch.template operator()<12>(); }
         else { launch.template operator()<kShardN>(); }
         CUDA_CHECK(cudaGetLastError());
         return;

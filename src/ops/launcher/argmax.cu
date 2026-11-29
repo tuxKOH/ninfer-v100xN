@@ -35,6 +35,27 @@ int tiled_block_for(std::int32_t physical_rows, std::int32_t valid_rows, std::in
 void argmax_tiled_atomic_launch(const Tensor& logits, Tensor& out, std::int32_t valid_rows,
                                 int block, cudaStream_t stream);
 
+#ifdef NINFER_VOLTA_BUILD
+void argmax_volta_shard_launch(const Tensor& logits, Tensor& values, Tensor& indices,
+                               int valid_rows, cudaStream_t stream) {
+    const int columns = logits.ne[1], physical_rows = logits.ne[0];
+    const auto* input = static_cast<const __nv_bfloat16*>(logits.data);
+    auto* winners = static_cast<std::int32_t*>(indices.data);
+    CUDA_CHECK(cudaMemsetAsync(winners, 0xff, columns * sizeof(std::int32_t), stream));
+    const auto launch_tiles = [&]<int Threads, int Packs>() {
+        const dim3 grid(div_up(valid_rows, Threads * Packs * 8), columns);
+        argmax_volta_shard_tiles_kernel<Threads, Packs><<<grid, Threads, 0, stream>>>(
+            input, winners, valid_rows, physical_rows);
+    };
+    if (columns == 1) { launch_tiles.template operator()<128, 1>(); }
+    else if (columns <= 8) { launch_tiles.template operator()<256, 1>(); }
+    else { launch_tiles.template operator()<256, 2>(); }
+    argmax_volta_shard_values_kernel<<<1, 64, 0, stream>>>(
+        input, static_cast<float*>(values.data), winners, physical_rows, columns);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 } // namespace
 
 void argmax_launch(const Tensor& logits, Tensor& out, std::int32_t valid_rows,
@@ -63,6 +84,14 @@ void argmax_with_value_launch(const Tensor& logits, Tensor& values, Tensor& indi
     const std::int32_t t_count       = logits.ne[1];
     if (t_count == 0) { return; }
 #ifdef NINFER_VOLTA_BUILD
+    const bool quarter_target = physical_rows == kFullPhysicalRows / 4 &&
+        (valid_rows == physical_rows || valid_rows == kFullValidRows - 3 * physical_rows);
+    const bool quarter_proposal = physical_rows == kShortlistRows / 4 && valid_rows == physical_rows;
+    if ((quarter_target || quarter_proposal) && t_count <= 40 &&
+        (reinterpret_cast<std::uintptr_t>(logits.data) & 15U) == 0) {
+        argmax_volta_shard_launch(logits, values, indices, valid_rows, stream);
+        return;
+    }
     // TP2 target and optimized MTP vocabulary shards. At 1..64 columns, parallel row tiles plus
     // exact winner extraction beat a single CTA scanning the whole shard. At the sparse
     // 128-column anchor the direct route wins; other geometries retain the direct reduction.

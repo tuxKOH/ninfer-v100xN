@@ -1499,23 +1499,27 @@ contiguous-KV reference 只记录当时的 `B=1` paging migration，不是当前
 ## 15. Optional native RAM-KV experiment
 
 `EngineOptions.ram_kv.gpu_tokens>0` 显式启用近似模式，默认关闭。现在是 training-free **Q/K
-mean-vector retrieval**，参考外部 KVMem。仅支持 SM70 的 27B、TP1/TP2/PP2、单请求
-Text/None/MTP；Vision、DFlash、TP4、35B-A3B 不支持此模式，其默认路径不变。
+mean-vector retrieval**，参考外部 KVMem。SM70 27B Text/None/MTP 的 TP2 PP1 支持 1–8 路并发，
+TP1 和 PP2 支持单路。TP1/TP2 PP1 可启用 CPU 视觉，媒体请求只用稠密窗口。
+GPU 视觉、DFlash、TP4、35B-A3B 不支持此模式。
+媒体请求限于 `prefill_chunk+8192-draft_window`，为 MTP 草稿预留空间。
+稠密模式下媒体请求不触发检索或恢复前缀，避免将 Text1D 检索索引应用于 MRoPE 媒体历史。
 
-逻辑容量仍为 `max_context`。`kv_capacity` 必须显式等于 GPU window；此时 Main 的最小/最大 physical
-page count 均为 `window/64`，不再要求 `kv_capacity>=max_context`。window 必须为 64 的倍数、至少
-`prefill_chunk+8192`（PP2: `prefill_chunk*pipeline_chunks+8192`），且不超过逻辑容量。MTP 按原有 draft lead 增加 physical headroom，request
-entitlement 不超过其 logical page capacity。GPU workspace 同样按 resident attention ceiling 规划。
+每路逻辑容量为 `max_context`。Main 的 GPU pool 按 `每路窗口上限/64 × max_concurrency` 页预留。
+上限至少为 `prefill_chunk+8192`（PP2 为 `prefill_chunk*pipeline_chunks+8192`），最高为页对齐逻辑容量。
+每路运行时窗口取 `ceil(实际占用 / ratio / 64) × 64`，再限制在最低窗口和上限之间。默认
+`ratio=1.7`。MTP 可在自己的 entitlement 内额外保留一页供草稿预写。Core 按运行时窗口维护映射，
+GPU workspace 按已预留的最大窗口规划。配置 `--ram-kv-window auto` 时按 `max_context` 算上限。
 
 每个 allocation 独占一个匿名 RAM archive，按 actual K/V/code/scale planes 规划，不为 GDN 层分配
 虚构 KV。保存/恢复是原始 packed bytes 的逐页复制；不反量化、不重新量化。预算
-`ram_kv.budget_bytes` 检查全部 ranks 的最大 archive bytes，默认十进制 32 GB，**不是进程 RSS
+`ram_kv.budget_bytes` 检查全部 ranks 和 lanes 的最大 archive bytes，默认十进制 32 GB，**不是进程 RSS
 限制**；整个服务器的硬预算需另用 cgroup，评测工具设置 MemoryMax=32000000000、swap=0。
 
 `tools/v100/bench_ram_kv.py --ram-budget-bytes N` 设置 archive 上限，
 `--process-memory-limit-bytes N` 独立设置整进程 cgroup 上限，两者均默认 32000000000。
-提高 archive 上限不会扩大参与注意力的历史；召回预算由 `--window`（产品参数
-`--ram-kv-window`）控制，扩大它会增加 GPU 显存与 attention 工作量。实际占用低于 window
+工具的 `--window` 是 GPU 窗口上限。工具默认 `--ratio 1` 用于复现固定窗口控制，
+可设置 `--ratio 1.7` 测产品默认行为。显存预留按 GPU 上限估算。实际占用低于生效窗口
 时不会淘汰历史，但检索索引和页表维护仍可能产生开销。
 
 Family 用未旋转 K 的 128-token 块均值与当前 user-query Q 做余弦排序。K 从原始 BF16/INT8
@@ -1527,7 +1531,8 @@ Prefill 超过窗口时也会淘汰，
 因此它不是只改变 decode 的完整语义缓存。
 
 写表继续用 original logical page -> physical page；`read_indices` 将 original logical page 映射到
-chronological resident index，`read_tables` 将其映射到 physical page。GQA 的私有 I32 position remap
+chronological resident index，`read_tables` 将其映射到 physical page。每路拥有各自的写表、读表和
+检索索引，GQA 批次通过 request table row 选中对应表。GQA 的私有 I32 position remap
 只用于 KV 寻址/因果遮罩；已计算的 Q/K 和 RoPE 保持 original positions。排序保证 compact key<=query
 等价于选中集合内 original key<=query，未选中的 key 不参与 softmax。所有 query/write pages 必须
 驻留，metadata 在执行期间冻结。A2 原始写入和 A1 compact 写入指向同一 physical bytes。
@@ -1540,3 +1545,9 @@ GDN continuation checkpoint；近似模式复用已有近似状态，不保证�
 资格检查包括 exact code/scale eviction/reload、FP64 Q/K mean/cosine and selected-key attention oracle、原始因果位置与
 future-column masking、真实 Engine Text/MTP/prefix。长测结果按实际占用、窗口、committed decode、
 prefill、缓存命中、质量和整进程内存分别报告；外部 llama.cpp 结果不是原生实现的速度证据。
+
+QUASAR TP2 / INT8 KV / 动态 MTP4 的双路检查使用每路 11296 输入、160 输出、15552-token GPU 上限。
+两路都在低于 GPU 上限时触发动态窗口换页，且实际执行双行 decode。Graph 和 eager 的提交 ID、
+草稿计数与页搬运量一致，每个模式观察到 279797760 字节页搬运。
+同一机器的 HTTP 长测同时提交 170020 与 100018 输入 token，每路生成 64 个 token，
+测得对应末段的 GPU Main 驻留窗口分别为 100032 与 58880 tokens。两路共处理 270038 个输入 token。

@@ -155,12 +155,22 @@ int run_shard_case(std::int32_t tokens, std::int32_t ranks, bool proposal = fals
         cuda_check(cudaStreamEndCapture(stream, &graph), "argmax capture end");
         cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "argmax graph");
         for (int replay = 0; replay < 2; ++replay) {
+            auto replay_indices = expected_indices;
+            auto replay_values = expected_values;
+            if (replay == 1) {
+                // Replay with different logits and the same input/output storage.
+                const int winner = expected_indices[0] == valid - 1 ? 0 : valid - 1;
+                shard[winner] = f32_to_bf16(512.0F);
+                d_logits.copy_from_host(shard.data(), shard.size() * sizeof(std::uint16_t));
+                replay_indices[0] = winner;
+                replay_values[0] = 512.0F;
+            }
             cuda_check(cudaGraphLaunch(executable, stream), "argmax replay");
             cuda_synchronize(stream);
             failures += verify_exact((label + " graph values").c_str(),
-                                     from_device<float>(d_values.data(), tokens), expected_values);
+                                     from_device<float>(d_values.data(), tokens), replay_values);
             failures += verify_exact((label + " graph indices").c_str(),
-                                     from_device<std::int32_t>(d_indices.data(), tokens), expected_indices);
+                                     from_device<std::int32_t>(d_indices.data(), tokens), replay_indices);
         }
         cuda_check(cudaGraphExecDestroy(executable), "argmax graph destroy");
         cuda_check(cudaGraphDestroy(graph), "argmax definition destroy");
@@ -206,13 +216,14 @@ int main() {
     failures += run_case(131072, 131072, 15);
     failures += run_case(131072, 131072, 120);
     for (const int ranks : {2, 4}) {
-        for (const int tokens : {1, 4, 8, 32, 63, 64, 65}) {
+        for (const int tokens : {1, 4, 8, 32, 40, 63, 64, 65}) {
             failures += run_shard_case(tokens, ranks);
         }
     }
     for (const int tokens : {1, 4, 5, 8, 64, 65}) {
         failures += run_shard_case(tokens, 2, true);
     }
+    failures += run_shard_case(8, 4, true);
     std::cout << (failures ? "FAIL" : "OK") << " argmax\n";
     return failures ? 1 : 0;
 }

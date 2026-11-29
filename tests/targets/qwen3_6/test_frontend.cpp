@@ -1058,6 +1058,29 @@ int test_reasoning_split(const Frontend& frontend) {
                       "content channel did not strip the post-thinking separator");
     failures += check(session.reasoning_tokens() == 2,
                       "reasoning token usage did not count accepted reasoning tokens exactly");
+
+    auto limited = frontend.make_output_session(prompt, {}, {}, 1);
+    failures += check(limited.round_budget({4}).generated_tokens_remaining == 1,
+                      "speculative round may cross the reasoning budget");
+    (void)limited.preview(std::array<ninfer::TokenId, 1>{1}, 4, ninfer::FinishReason::OutputLimit);
+    (void)limited.commit_preview();
+    const auto closing = limited.round_budget({3});
+    failures += check(closing.generated_tokens_remaining == 1 && closing.forced_token == 248069,
+                      "reasoning cap did not schedule the closing token");
+    (void)limited.preview(std::array<ninfer::TokenId, 1>{closing.forced_token}, 3,
+                         ninfer::FinishReason::OutputLimit);
+    const auto transition = limited.commit_preview();
+    const auto remaining = limited.round_budget({2});
+    failures += check(transition.empty() && limited.reasoning_tokens() == 1 &&
+                          remaining.generated_tokens_remaining == 2 && remaining.forced_token == -1,
+                      "forced close did not restore the normal content budget");
+
+    auto natural = frontend.make_output_session(prompt, {}, {}, 2);
+    (void)natural.preview(tokens, 8, ninfer::FinishReason::OutputLimit);
+    (void)natural.commit_preview();
+    failures += check(natural.round_budget({6}).generated_tokens_remaining == 6 &&
+                          natural.round_budget({6}).forced_token == -1,
+                      "natural closure must take precedence");
     return failures;
 }
 
@@ -1414,9 +1437,12 @@ int test_media_preparation_cancellation() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const FrontendResources owned = resources();
     const Frontend frontend       = FrontendFactory::create_component(owned);
+    if (argc == 2 && std::string_view(argv[1]) == "--thinking-budget") {
+        return test_reasoning_split(frontend) == 0 ? 0 : 1;
+    }
     int failures                  = 0;
     failures += test_official_tokenizer_merge();
     failures += test_repeated_special_tokens_scan_linearly();

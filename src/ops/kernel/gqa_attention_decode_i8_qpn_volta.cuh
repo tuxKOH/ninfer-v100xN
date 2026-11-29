@@ -75,7 +75,8 @@ __global__ __launch_bounds__(256, 2) void gqa_attention_single_qpn_volta_partial
     const int position = positions[0];
     if (position < 0 || position >= logical_capacity) { neutral(); return; }
     const int window = position + 1;
-    const int active = gqa_small_t_active_splits<G, true>(window, split_count, 1, LongProfile);
+    const int active = gqa_small_t_active_splits<G, true>(
+        window, split_count, 1, LongProfile, MultiBatch ? gridDim.z : 1);
     if (split >= active) { return; }
     constexpr int PartitionKeys = LongProfile ? Bc : 16;
     const int logical_tiles = div_up(window, PartitionKeys);

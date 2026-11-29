@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+namespace ninfer::ops { struct GdnInputNormHandoff; }
+
 namespace ninfer::targets::qwen3_6_27b::detail {
 
 using GraphExecutionProfile = qwen3_6::GraphExecutionProfile;
@@ -170,14 +172,16 @@ struct Variant {
         std::span<const Tensor> key, std::span<const Tensor> value,
         std::span<const Tensor> output_gate, qwen3_6::TextPhase phase,
         std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec);
-    static void gdn_input_projection_record(
+    static bool gdn_input_projection_record(
         std::span<const Tensor> hidden, std::span<const GdnProjectionWeights* const> w,
         std::span<const Tensor> conv_weight, std::span<const Tensor> conv_states,
         std::span<const Tensor> valid_columns, std::span<const Tensor> initial_slots,
         std::span<const Tensor> conv_record, std::span<const Tensor> query,
         std::span<const Tensor> key, std::span<const Tensor> value,
         std::span<const Tensor> output_gate, qwen3_6::TextPhase phase,
-        std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec);
+        std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec,
+        const ops::GdnInputNormHandoff* norm_handoff,
+        std::span<const Tensor> g, std::span<const Tensor> beta);
     static void gdn_output_projection(std::span<const Tensor> hidden,
                                       std::span<const Weight> weight,
                                       std::span<const Tensor> residual,
@@ -216,7 +220,7 @@ struct Variant {
     static void mtp_post_mixer(std::span<const Tensor> hidden,
                                std::span<const MtpPostMixerWeights* const> w,
                                std::span<const Tensor> residual,
-                               std::span<const Tensor> staging,
+                               std::span<const Tensor> staging, const ops::ReplicatedRmsNorm& norm,
                                std::span<WorkspaceArena* const> workspace,
                                const ExecutionContext& ec, const ops::PeerEvents& ev);
     static void gdn_control_projection(std::span<const Tensor> hidden,
@@ -225,16 +229,25 @@ struct Variant {
                                        std::span<const Tensor> beta,
                                        std::span<WorkspaceArena* const> workspace,
                                        const ExecutionContext& ec);
+    [[nodiscard]] static bool gdn_record_accepts_fp16_image(const GdnProjectionWeights& weight,
+                                                            int tp, int tokens);
+    [[nodiscard]] static DType attention_input_dtype(const FullAttentionProjectionWeights& weight,
+                                                    int tp, int tokens);
     [[nodiscard]] static DType gdn_output_input_dtype(const Weight& w, int tp, int tokens);
     [[nodiscard]] static DType post_mixer_input_dtype(const PostMixerWeights& w,
                                                      int tp, int tokens);
+    [[nodiscard]] static bool post_mixer_uses_owned_residual(const PostMixerWeights& w,
+                                                            int tp, int tokens);
+    [[nodiscard]] static bool post_mixer_uses_packed_input(const PostMixerWeights& w,
+                                                          int tp, int tokens);
     static void post_mixer(std::span<const Tensor> hidden,
                            std::span<const PostMixerWeights* const> w,
                            std::span<const Tensor> residual,
                            std::span<const Tensor> staging, qwen3_6::TextPhase phase,
                            std::span<WorkspaceArena* const> workspace,
                            const ExecutionContext& ec, const ops::PeerEvents& ev,
-                           const ops::ReplicatedRmsNorm* norm = nullptr);
+                           const ops::ReplicatedRmsNorm* norm = nullptr,
+                           const ops::ReplicatedRmsNorm* published_mixer_norm = nullptr);
 
     [[nodiscard]] static std::vector<GraphExecutionProfile>
     ordinary_graph_profiles(std::uint32_t capacity);

@@ -915,8 +915,27 @@ void Variant::gdn_control_projection(std::span<const Tensor> hidden,
         workspace, g, beta, ec);
 }
 
+bool Variant::gdn_record_accepts_fp16_image(const GdnProjectionWeights& weights,
+                                            int tp, int tokens) {
+    const auto* fused = std::get_if<FusedGdnInputProjectionPayload>(&weights.input_projection);
+    if (!fused || tp != 4 || (tokens != 5 && tokens != 6 && tokens != 8)) return false;
+    const auto& weight = fused->query_key_value_z;
+    return weight.volta_fp32_scale && weight.qtype == QType::NVFP4 &&
+           weight.layout == QuantLayout::VoltaQpnPrepacked;
+}
+
+DType Variant::attention_input_dtype(const FullAttentionProjectionWeights& projection,
+                                      int tp, int tokens) {
+    const auto* fused = std::get_if<FusedAttentionProjectionPayload>(&projection);
+    return fused && tp == 4 && (tokens == 5 || tokens == 6 || tokens == 8) && fused->query_key_gate_value.volta_fp32_scale &&
+           fused->query_key_gate_value.qtype == QType::NVFP4 &&
+           fused->query_key_gate_value.layout == QuantLayout::VoltaQpnPrepacked
+        ? DType::FP16 : DType::BF16;
+}
+
 DType Variant::gdn_output_input_dtype(const Weight& w, int tp, int tokens) {
-    return tp == 4 && tokens >= 1 && tokens <= 8 && w.qtype == QType::NVFP4 &&
+    return tp == 4 && ((tokens >= 1 && tokens <= 8) || tokens == 40) &&
+           w.qtype == QType::NVFP4 &&
            w.layout == QuantLayout::VoltaQpnPrepacked && w.n == 5120 && w.k == 1536
                ? DType::FP16 : DType::BF16;
 }
@@ -928,13 +947,26 @@ DType Variant::post_mixer_input_dtype(const PostMixerWeights& w, int tp, int tok
            w.gate_up.n == 8704 && w.gate_up.k == 5120 ? DType::FP16 : DType::BF16;
 }
 
+bool Variant::post_mixer_uses_owned_residual(const PostMixerWeights& w, int tp, int tokens) {
+    return w.down.volta_fp32_scale && post_mixer_uses_packed_input(w, tp, tokens);
+}
+
+bool Variant::post_mixer_uses_packed_input(const PostMixerWeights& w, int tp, int tokens) {
+    return tp == 4 && tokens == 40 && w.gate_up.qtype == QType::NVFP4 &&
+           w.gate_up.layout == QuantLayout::VoltaQpnPrepacked && w.gate_up.n == 8704 &&
+           w.gate_up.k == 5120 && w.down.qtype == QType::NVFP4 &&
+           w.down.layout == QuantLayout::VoltaQpnPrepacked && w.down.n == 5120 &&
+           w.down.k == 4352;
+}
+
 void Variant::post_mixer(std::span<const Tensor> hidden,
                          std::span<const PostMixerWeights* const> w,
                          std::span<const Tensor> residual,
                          std::span<const Tensor> staging, qwen3_6::TextPhase,
                          std::span<WorkspaceArena* const> workspace,
                          const ExecutionContext& ec, const ops::PeerEvents& ev,
-                         const ops::ReplicatedRmsNorm* norm) {
+                         const ops::ReplicatedRmsNorm* norm,
+                         const ops::ReplicatedRmsNorm* published_mixer_norm) {
     // The activation width is this rank's own gate/up shard, read off the weight rather than
     // assumed: `gate_up` is [2 * intermediate_shard, hidden], so half its rows is the shard.
     const std::int32_t shard_intermediate = w[0]->gate_up.n / 2;
@@ -942,6 +974,13 @@ void Variant::post_mixer(std::span<const Tensor> hidden,
         if (w[rank]->gate_up.n != w[0]->gate_up.n) {
         throw std::logic_error("post_mixer: tp2 gate/up shards disagree on width");
         }
+    }
+    const auto gate_weights = weight_shards(w, &PostMixerWeights::gate_up, ec);
+    const auto down_weights = weight_shards(w, &PostMixerWeights::down, ec);
+    if (norm && ec.device_count == 4 && hidden[0].ne[1] == 40 &&
+        ops::linear_swiglu_add_volta_tp4(hidden, active(gate_weights, ec), active(down_weights, ec),
+                                       residual, staging, workspace, ec, ev, *norm)) {
+        return;
     }
     std::array<Tensor, kMaximumExecutionDevices> activation{};
     auto scopes = workspace_scopes(workspace);
@@ -956,20 +995,27 @@ void Variant::post_mixer(std::span<const Tensor> hidden,
         activation[rank] =
             workspace[rank]->alloc(activation_dtype, {shard_intermediate, hidden[0].ne[1]});
     }
-    ops::linear_swiglu_column_parallel(hidden, active(weight_shards(w, &PostMixerWeights::gate_up, ec), ec), active(activation, ec),
-                                       text_policy(w[0]->gate_up), workspace, ec);
-    ops::linear_add_row_parallel(active(activation, ec), active(weight_shards(w, &PostMixerWeights::down, ec), ec), residual, staging,
+    if (published_mixer_norm) {
+        ops::linear_swiglu_published_norm_column_parallel(residual, active(gate_weights, ec),
+            active(activation, ec), *published_mixer_norm, ec, ev);
+    } else {
+        ops::linear_swiglu_column_parallel(hidden, active(gate_weights, ec), active(activation, ec),
+                                           text_policy(w[0]->gate_up), workspace, ec);
+    }
+    ops::linear_add_row_parallel(active(activation, ec), active(down_weights, ec), residual, staging,
                                  text_policy(w[0]->down), workspace, ec, ev, norm);
 }
 
-void Variant::gdn_input_projection_record(
+bool Variant::gdn_input_projection_record(
     std::span<const Tensor> hidden, std::span<const GdnProjectionWeights* const> w,
     std::span<const Tensor> conv_weight, std::span<const Tensor> conv_states,
     std::span<const Tensor> valid_columns, std::span<const Tensor> initial_slots,
     std::span<const Tensor> conv_record, std::span<const Tensor> query,
     std::span<const Tensor> key, std::span<const Tensor> value,
     std::span<const Tensor> output_gate, qwen3_6::TextPhase,
-    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec) {
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec,
+    const ops::GdnInputNormHandoff* norm_handoff,
+    std::span<const Tensor> g, std::span<const Tensor> beta) {
     // The record twin of `gdn_input_projection_snapshot` above, reached only from the speculative
     // verify round: instead of snapshotting the post-round conv state it writes a per-column
     // `conv_record` that the peer's `ops::gdn_replay_fold` later folds at
@@ -977,19 +1023,37 @@ void Variant::gdn_input_projection_record(
     // form, the per-rank issue -- is the snapshot leaf's.
     const auto input = payload_shards(w, &GdnProjectionWeights::input_projection);
     if (std::holds_alternative<SplitGdnInputProjectionPayload>(*input[0])) {
+        if (norm_handoff) throw std::logic_error("A TP4 GDN norm handoff requires fused input weights");
         const auto split = require_same_alternative<SplitGdnInputProjectionPayload>(active(input, ec), "GDN record projection");
         ops::gdn_input_proj_conv_record_column_parallel(
             hidden, active(weight_shards(split, &SplitGdnInputProjectionPayload::query_key, ec), ec),
             active(weight_shards(split, &SplitGdnInputProjectionPayload::value_z, ec), ec), conv_weight, conv_states, valid_columns,
             initial_slots, conv_record, query, key, value, output_gate, workspace, ec);
-        return;
+        return false;
     }
     const auto fused =
         require_same_alternative<FusedGdnInputProjectionPayload>(active(input, ec), "GDN record projection");
+    std::array<ops::GdnRecordControl, kMaximumExecutionDevices> controls;
+    std::span<const ops::GdnRecordControl> fused_control;
+    std::optional<ops::GdnInputNormHandoff> combined;
+    const auto* control = std::get_if<FusedGdnControlProjectionPayload>(&w[0]->control_projection);
+    if (norm_handoff && hidden[0].ne[1] == 5 && control &&
+        control->a_b_projection.qtype == QType::BF16_CTRL) {
+        const auto shards = require_same_alternative<FusedGdnControlProjectionPayload>(
+            active(payload_shards(w, &GdnProjectionWeights::control_projection), ec), "GDN record control");
+        for (int rank = 0; rank < ec.device_count; ++rank) {
+            controls[rank] = {shards[rank]->a_b_projection, w[rank]->a_log, w[rank]->dt_bias,
+                              g[rank], beta[rank]};
+        }
+        fused_control = active(controls, ec);
+        combined.emplace(norm_handoff->residual, norm_handoff->norm, norm_handoff->events, fused_control);
+    }
     ops::gdn_input_proj_conv_record_column_parallel(
         hidden, active(weight_shards(fused, &FusedGdnInputProjectionPayload::query_key_value_z, ec), ec), conv_weight,
         conv_states, valid_columns, initial_slots, conv_record, query, key, value, output_gate,
-        text_policy(fused[0]->query_key_value_z), workspace, ec);
+        text_policy(fused[0]->query_key_value_z), workspace, ec,
+        combined ? &*combined : norm_handoff);
+    return combined.has_value();
 }
 
 void Variant::mtp_attention_projection(
@@ -1067,17 +1131,9 @@ void Variant::mtp_q_gate_projection(std::span<const Tensor> hidden,
 void Variant::mtp_post_mixer(std::span<const Tensor> hidden,
                              std::span<const MtpPostMixerWeights* const> w,
                              std::span<const Tensor> residual,
-                             std::span<const Tensor> staging,
+                             std::span<const Tensor> staging, const ops::ReplicatedRmsNorm& norm,
                              std::span<WorkspaceArena* const> workspace,
                              const ExecutionContext& ec, const ops::PeerEvents& ev) {
-    // The MTP post-mixer is composed exactly the way the tp1 leaf above composes it -- separate
-    // `linear` / `silu_mul` / `linear` / `residual_add`, NOT the fused linear_swiglu + linear_add
-    // pair the text post-mixer uses. That is not a stylistic choice: neither
-    // `linear_swiglu_column_parallel` nor `linear_add_row_parallel` registers W8G32_F16S, which
-    // is the format of every MTP object, and the tp1 MTP leaf already avoids both fused Ops for
-    // the same reason. `tests/ops/test_mtp_split.cpp`'s Leg A proves this exact composition at
-    // tp2 -- column-parallel gate_up, a shard-local silu_mul over the shard's own gate/up halves,
-    // then row-parallel down plus the all-reduce.
     for (int rank = 1; rank < ec.device_count; ++rank) {
         require_mtp_shard(w[0]->gate_up, w[rank]->gate_up, "MTP post mixer gate/up");
     }
@@ -1086,32 +1142,41 @@ void Variant::mtp_post_mixer(std::span<const Tensor> hidden,
     }
     const std::int32_t shard_intermediate = w[0]->gate_up.n / 2;
     const std::int32_t columns            = hidden[0].ne[1];
+    const auto gate_up_weight = weight_shards(w, &PostMixerWeights::gate_up, ec);
+    const bool fused_w8 = ec.device_count == 4 && columns == 1 &&
+        ec.dev[0]->sm() == 70 &&
+        gate_up_weight[0].qtype == QType::W8G32_F16S &&
+        gate_up_weight[0].layout == QuantLayout::VoltaQpnPrepacked &&
+        !gate_up_weight[0].w8_dflash_projection;
     std::array<Tensor, kMaximumExecutionDevices> gate_up{};
     std::array<Tensor, kMaximumExecutionDevices> activation{};
     std::array<Tensor, kMaximumExecutionDevices> delta{};
     auto scopes = workspace_scopes(workspace);
     for (std::size_t rank = 0; rank < ec.device_count; ++rank) {
-        gate_up[rank]    = workspace[rank]->alloc(DType::BF16, {w[rank]->gate_up.n, columns});
+        if (!fused_w8) {
+            gate_up[rank] = workspace[rank]->alloc(DType::BF16, {w[rank]->gate_up.n, columns});
+        }
         activation[rank] = workspace[rank]->alloc(DType::BF16, {shard_intermediate, columns});
         delta[rank]      = workspace[rank]->alloc(DType::BF16, {TextConfig::hidden, columns});
     }
-    ops::linear_column_parallel(hidden, active(weight_shards(w, &PostMixerWeights::gate_up, ec), ec), active(gate_up, ec), ops::LinearPolicy::A16Only, workspace, ec);
-    // Each rank's gate and up halves are its OWN shard's halves -- the ShardPlan splits gate_up
-    // as two independent column blocks, so rank r holds gate rows [r*I/2 ...] and up rows in the
-    // matching block, and the SiLU pairing is rank-local with nothing to communicate.
-    for_each_rank(ec, [&](int rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        ops::silu_mul(gate_up[r].slice(0, 0, shard_intermediate),
-                      gate_up[r].slice(0, shard_intermediate, shard_intermediate), activation[r],
-                      ec.dev[rank]->stream);
-    });
-    ops::linear_row_parallel(active(activation, ec), active(weight_shards(w, &PostMixerWeights::down, ec), ec), active(delta, ec), staging, ops::LinearPolicy::A16Only, workspace, ec, ev);
-    // `delta` is identical on both ranks after the collective, so the residual fold is replicated
-    // elementwise work and keeps the residual bit-identical across devices.
-    for_each_rank(ec, [&](int rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        ops::residual_add(delta[r], const_cast<Tensor&>(residual[r]), ec.dev[rank]->stream);
-    });
+    if (fused_w8) {
+        ops::linear_swiglu_column_parallel(hidden, active(gate_up_weight, ec), active(activation, ec),
+                                           ops::LinearPolicy::A16Only, workspace, ec);
+    } else {
+        ops::linear_column_parallel(hidden, active(gate_up_weight, ec), active(gate_up, ec), ops::LinearPolicy::A16Only, workspace, ec);
+        // Each rank's gate and up halves are its OWN shard's halves -- the ShardPlan splits gate_up
+        // as two independent column blocks, so rank r holds gate rows [r*I/2 ...] and up rows in the
+        // matching block, and the SiLU pairing is rank-local with nothing to communicate.
+        for_each_rank(ec, [&](int rank) {
+            const auto r = static_cast<std::size_t>(rank);
+            ops::silu_mul(gate_up[r].slice(0, 0, shard_intermediate),
+                          gate_up[r].slice(0, shard_intermediate, shard_intermediate), activation[r],
+                          ec.dev[rank]->stream);
+        });
+    }
+    ops::linear_row_parallel_residual_rmsnorm(
+        active(activation, ec), active(weight_shards(w, &PostMixerWeights::down, ec), ec),
+        active(delta, ec), residual.first(ec.device_count), staging, norm, workspace, ec, ev);
 }
 
 std::size_t Variant::mtp_post_mixer_workspace_capacity_bytes(WeightsProfile profile, int tp, std::int32_t first,

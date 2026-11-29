@@ -340,15 +340,24 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
     }
     require_tensor(norm.weight, DType::BF16, {128}, 4, kOp, "weight");
     require_tensor(norm.z, DType::BF16, {128, 12, q.ne[2], q.ne[3]}, 4, kOp, "z");
-    require_tensor(norm.out, norm.out.dtype, {128, 12, q.ne[2], q.ne[3]}, 4, kOp, "normalized output");
+    if (norm.out.ne[0] == 16 && q.ne[2] == 5 && q.ne[3] == 8) {
+        require_tensor(norm.out, DType::FP16, {16, 40, 96}, 16, kOp, "packed normalized output");
+    } else {
+        require_tensor(norm.out, norm.out.dtype, {128, 12, q.ne[2], q.ne[3]}, 4, kOp,
+                       "normalized output");
+    }
     require_tensor(norm.completion_counts, DType::I32, {12, q.ne[3]}, 4, kOp, "completion counters");
+    if (norm.query_key_inverse.data) {
+        require_tensor(norm.query_key_inverse, DType::FP32, {2, 4, q.ne[2], q.ne[3]}, 8,
+                       kOp, "query/key inverse-norm scratch");
+    }
     std::vector<MemoryRange> ranges;
     for (const Tensor* tensor : {&q, &k, &v, &g, &beta, &ssm_states, &valid_columns,
                                 &initial_state_slots, static_cast<const Tensor*>(&key_record),
                                 static_cast<const Tensor*>(&value_record),
                                 static_cast<const Tensor*>(&gate_record),
                                 static_cast<const Tensor*>(&out), &norm.weight, &norm.z,
-                                &norm.out, &norm.completion_counts}) {
+                                &norm.out, &norm.completion_counts, &norm.query_key_inverse}) {
         if (tensor->data != nullptr) { ranges.push_back(tensor_range(*tensor, kOp)); }
     }
     require_pairwise_disjoint(ranges, "gated_delta_net_replay_record_norm: tensors overlap");
@@ -366,6 +375,25 @@ void gdn_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLay
         validate_fold_rows(records, states, rows);
     detail::gated_delta_net::launch_replay_fold(records, states, packed,
                                                 static_cast<std::int32_t>(rows.size()), stream);
+}
+
+void gdn_replay_fold_candidate(const GdnReplayRecords& records,
+    LinearAttentionStateAllLayersView states, const Tensor& source_slot,
+    const Tensor& licensed_columns, std::int32_t alternate_slot, cudaStream_t stream) {
+    constexpr const char* op = "gdn_replay_fold_candidate";
+    if (records.spec.layers != 48 || records.spec.qk_heads != 4 ||
+        records.spec.value_heads != 12 || records.spec.conv_channels != 2560 ||
+        records.spec.record_capacity != 1 || (records.spec.width != 5 && records.spec.width != 6) ||
+        alternate_slot <= 0 || alternate_slot >= states.spec.slot_count) {
+        throw std::invalid_argument("GDN candidate fold requires TP4 single-row width five or six");
+    }
+    validate_fold_records(records);
+    validate_fold_states(records, states);
+    require_records_disjoint_from_states(records, states);
+    require_tensor(source_slot, DType::I32, {1}, 4, op, "source slot");
+    require_tensor(licensed_columns, DType::I32, {1}, 4, op, "licensed columns");
+    detail::gated_delta_net::launch_replay_fold_candidate(
+        records, states, source_slot, licensed_columns, alternate_slot, stream);
 }
 
 } // namespace ninfer::ops

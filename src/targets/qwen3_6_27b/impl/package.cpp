@@ -3,6 +3,7 @@
 #include <ninfer/targets/qwen3_6/prepared_prompt.h>
 
 #include "artifact/reader.h"
+#include "core/device.h"
 #include "targets/qwen3_6_27b/impl/load/bindings.h"
 #include "targets/qwen3_6_27b/impl/variant.h"
 
@@ -114,10 +115,18 @@ Package::LoadPlan Package::plan_load(artifact::Binder& binder, const EngineOptio
     if (binder.device_count() != options.tp * options.pp) {
         throw std::invalid_argument("artifact binder device count does not match tp * pp");
     }
+    bool map_single_embedding = false;
+    if (weights_profile == WeightsProfile::Qwen38QuasarNvfp4 && options.tp == 1 && options.pp == 1) {
+        const int device = options.devices.empty() ? options.device : options.devices.front();
+        cudaDeviceProp properties{};
+        CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
+        map_single_embedding = options.ram_kv.gpu_tokens != 0 ||
+                               properties.totalGlobalMem <= 16ULL * 1024 * 1024 * 1024;
+    }
     return LoadPlan(std::make_unique<LoadPlan::Impl>(
         weights_profile,
         detail::bind_artifact(binder, weights_profile, qwen3_6::startup_features(options),
-                              options.tp, options.pp),
+                              options.tp, options.pp, map_single_embedding),
         options.tp));
 }
 

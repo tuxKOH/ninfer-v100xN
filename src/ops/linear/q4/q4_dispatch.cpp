@@ -186,8 +186,8 @@ void q4_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
     // geometry exactly where the companion kernel pads its A rows away. Needs no workspace at
     // all, so unlike that route there is nothing to fall back from.
     if ((policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8) &&
-        q4_uses_volta_qpn(out.ne[0], x.ne[0], t)) {
-        launch_q4_volta_qpn(x, w, out, stream);
+        (w.layout == QuantLayout::VoltaQpnPrepacked || q4_uses_volta_qpn(out.ne[0], x.ne[0], t))) {
+        launch_q4_volta_qpn(x, w, out, stream, 0, workspace);
         return;
     }
     if (workspace != nullptr && t >= kVoltaMmaMinT && t <= kVoltaMmaMaxT &&

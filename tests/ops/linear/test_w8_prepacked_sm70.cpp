@@ -1,7 +1,9 @@
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/argmax.h"
 #include "ops/input_projection_test_common.h"
 #ifdef NINFER_VOLTA_BUILD
 #include "ops/linear/w8/w8_prepack_sm70.h"
+#include "ops/linear/w8/w8_launch.h"
 #endif
 
 #include <algorithm>
@@ -109,6 +111,55 @@ int check_shape(int n, int k, std::span<const int> widths, bool exact_baseline =
             failures += fixture::verify_preserved("W8 prepacked changed activation", input,
                                                   changed_bits);
         }
+        if (n == 62080 && k == 5120 && (t == 5 || t == 40)) {
+            GuardedDeviceBuffer values(t * sizeof(float)), ids(t * sizeof(std::int32_t));
+            GuardedDeviceBuffer expected_values(t * sizeof(float)), expected_ids(t * sizeof(std::int32_t));
+            Tensor value(values.data(), DType::FP32, {t});
+            Tensor index(ids.data(), DType::I32, {t});
+            Tensor expected_value(expected_values.data(), DType::FP32, {t});
+            Tensor expected_index(expected_ids.data(), DType::I32, {t});
+            auto scratch = expected.tensor();
+            constexpr int valid_rows = 62080 - 243;
+            const auto compute = [&] {
+                ops::linear_argmax(x, view, scratch, value, index, valid_rows, workspace, 70, stream);
+            };
+            const auto compare = [&] {
+                ops::linear(x, view, result_tensor, ops::LinearPolicy::A16Only, workspace, stream);
+                ops::argmax_with_value(result_tensor, expected_value, expected_index, valid_rows, stream);
+                cuda_synchronize(stream);
+                failures += verify_exact("W8 vocabulary winning score",
+                    from_device<std::uint32_t>(value.data, t),
+                    from_device<std::uint32_t>(expected_value.data, t));
+                failures += verify_exact("W8 vocabulary winning row",
+                    from_device<std::int32_t>(index.data, t),
+                    from_device<std::int32_t>(expected_index.data, t));
+            };
+            compute();
+            compare();
+            cudaGraph_t winner_graph;
+            cudaGraphExec_t winner_exec;
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "winner capture");
+            compute();
+            cuda_check(cudaStreamEndCapture(stream, &winner_graph), "end winner capture");
+            cuda_check(cudaGraphInstantiate(&winner_exec, winner_graph, 0), "instantiate winner");
+            for (unsigned seed : {7531U, 0U}) {
+                auto changed = fixture::make_bf16_activation(k, t, seed);
+                if (seed == 0) std::fill(changed.begin(), changed.end(), 0.0F);
+                const auto bits = fixture::bf16_bits(changed);
+                cuda_check(cudaMemcpyAsync(input.p, bits.data(), input.bytes,
+                    cudaMemcpyHostToDevice, stream), "winner changed input");
+                cuda_check(cudaGraphLaunch(winner_exec, stream), "winner Graph replay");
+                compare();
+                if (seed == 0) {
+                    failures += verify_exact("W8 vocabulary exact zero tie",
+                        from_device<std::int32_t>(index.data, t), std::vector<std::int32_t>(t, 0));
+                }
+            }
+            cuda_check(cudaGraphExecDestroy(winner_exec), "destroy winner executable");
+            cuda_check(cudaGraphDestroy(winner_graph), "destroy winner graph");
+            failures += values.verify_guards("W8 vocabulary value");
+            failures += ids.verify_guards("W8 vocabulary index");
+        }
         failures += result.verify_guards("W8 prepacked output");
         cudaGraphExecDestroy(executable);
         cudaGraphDestroy(graph);
@@ -120,6 +171,36 @@ int check_shape(int n, int k, std::span<const int> widths, bool exact_baseline =
         throw std::runtime_error("W8 prepacked persistent planes changed during inference");
     }
     cudaStreamDestroy(stream);
+    return failures;
+}
+
+int narrow_draft_kv_case() {
+    constexpr int n = 1024, k = 5120;
+    qw::PatternedWeightOptions options;
+    options.decorrelate_coordinates = true;
+    fixture::DevicePackedWeight weights(
+        qw::make_patterned_weight(QType::W8G32_F16S, n, k, 149U, options));
+    int failures = 0;
+    for (int width : {1, 4, 5, 7, 8}) {
+        const auto host = fixture::make_bf16_activation(k, width, 157U + width);
+        const auto input = to_device_bf16(host);
+        Tensor x(input.p, DType::BF16, {k, width});
+        fixture::GuardedBf16Tensor reference(n, width), candidate(n, width);
+        auto expected = reference.tensor();
+        auto actual = candidate.tensor();
+        const auto weight = weights.view();
+        if (width <= 4) ops::detail::launch_w8_simt_r8_c4(x, weight, expected, nullptr);
+        else ops::detail::launch_w8_simt_r8_c8(x, weight, expected, nullptr);
+        ops::linear(x, weight, actual, nullptr);
+        cuda_synchronize();
+        failures += verify_exact("W8 narrow projection BF16", candidate.bits(), reference.bits());
+        const auto oracle = fixture::projection_oracle(weights.host, 0, n, host, k, width, 17);
+        failures += fixture::compare("W8 narrow projection FP64",
+            fixture::gather_rows(candidate.values(), n, 0, n, width, 17), oracle,
+            ReductionCriterion{1.0 / 256, 1.0 / 256, 2.0 / 256});
+        failures += candidate.verify_guards("W8 narrow projection");
+    }
+    std::cout << "Narrow W8 failures=" << failures << '\n';
     return failures;
 }
 
@@ -135,8 +216,10 @@ int main() {
     try {
         const std::array tp2_widths{1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 33};
         const std::array other_widths{1, 2, 5, 9};
-        int failures = check_shape(124160, 5120, tp2_widths);
+        int failures = narrow_draft_kv_case();
+        failures += check_shape(124160, 5120, tp2_widths);
         failures += check_shape(62080, 5120, tp2_widths);
+        failures += check_shape(62080, 5120, std::array{40}, false);
         failures += check_shape(248320, 5120, other_widths);
         const std::array mtp_widths{1, 2, 3, 5, 8, 9, 33};
         for (const auto [n, k] : std::array<std::pair<int, int>, 15>{
@@ -144,6 +227,11 @@ int main() {
                   {5120, 5120}, {7168, 5120}, {17408, 5120}, {5120, 3072}, {5120, 8704},
                   {3584, 5120}, {8704, 5120}, {5120, 1536}, {5120, 2560}, {5120, 4352}}}) {
             failures += check_shape(n, k, mtp_widths, false);
+        }
+        for (const auto [n, k] : std::array<std::pair<int, int>, 6>{
+                 {{3584, 5120}, {5120, 5120}, {8704, 5120},
+                  {5120, 1536}, {5120, 2560}, {5120, 4352}}}) {
+            failures += check_shape(n, k, std::array{40}, false);
         }
         // DFlash's row permutation must preserve the pre-existing four-part
         // reduction as well as its original payload bits, including append T1/2
@@ -153,6 +241,7 @@ int main() {
                  {{4096, 5120}, {34816, 5120}, {5120, 4096}, {5120, 17408}, {5120, 25600}}}) {
             failures += check_shape(n, k, dflash_widths, true, true);
         }
+        failures += check_shape(1280, 17408, std::array{8}, false, true);
         return failures ? 1 : 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

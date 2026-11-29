@@ -1,8 +1,29 @@
-# NInfer PyQt 控制台
+# NInfer 控制台
 
 `tools/v100/ninfer_gui.py` 是一个本地 PyQt 控制台。它只管理由窗口启动的
 `ninfer-serve` 子进程，不修改驱动、IOMMU、GRUB 或系统服务。窗口关闭时会询问是否
 停止它自己启动的 API；已经由其他终端启动的 API 不会被杀掉。
+
+## WebUI
+
+```bash
+python3 tools/v100/ninfer_web.py --port 6201
+```
+
+在浏览器打开 `http://127.0.0.1:6201`。可用 `--binary` 和 `--artifact` 指定默认路径。
+WebUI 只监听本机回环地址，远程主机可通过 SSH 端口转发访问。它包含下面的 PyQt 启动参数、
+具名配置和导入导出、显存预估、加载进度、统计、日志、连接检查和模型热加载。两者共享配置文件，
+API 密钥留在会话内。按 Ctrl+C 结束 Web 控制台会同时停止它启动的服务。
+
+## ESP 残差投影
+
+在 WebUI 或 PyQt 的 **实验 → ESP 残差投影** 设置强度。默认 0%（关闭），首次试用可设
+25%。两个界面都使用随启动器提供的 QUASAR v3 向量，强度随具名配置保存和导出。
+
+使用 QUASAR v3、双卡 TP2 或四卡 TP4 V100、PP1、并发 1、纯文本 None 或 MTP 和完整 GPU KV。
+启用 ESP 前请关闭内置或外置视觉、RAM-KV、快速数值路径和长注意力。设置在服务启动时生效，
+热卸载后重新加载会沿用启动强度。ESP 可能改变普通请求的输出。
+[实验结果](alternatives.md#esp-on-benign-prompt-pairs) · [服务端参数](serving.md#esp-residual-projection)
 
 ## 安装
 
@@ -109,8 +130,8 @@ bash tools/v100/ninfer-gui.sh \
 目前覆盖注册的 27B v2 和已支持的 Qwen3.8 v3 目录。预估按每张卡分别显示：
 
 - 权重：按 TP 分片、复制的 embedding/小控制张量、PP 层归属和可选 MTP/DFlash/Vision 筛选。
-- KV：按64-token页对齐的预留容量，区分 INT8-G64/BF16、MTP headroom 和 RAM-KV GPU window。
-  并发请求共享这份容量，不将整个 KV pool 再乘以并发数。
+- KV：按 64-token 页对齐，区分 INT8-G64/BF16 和 MTP headroom。完整 KV 由并发共享；
+  RAM-KV 按每路 GPU window 乘最大并发预留。
 - 状态、工作区、Graph 与 CUDA 开销：按固定模型形状计算或给出估算区间。
 
 卡片进度条在启动前显示预估占总量的比例，启动后显示 `nvidia-smi` 实际用量；悬停可看分项。
@@ -139,11 +160,16 @@ bash tools/v100/ninfer-gui.sh \
 “推理 → 视觉”默认关闭，对应 `--vision`。打开时加载同一 QUASAR v3 文件里的
 333 个视觉对象：默认 GPU 模式放主卡，CPU 模式只放主机 RAM；关闭时不分配塔权重和视觉工作区。无需重复下载模型。
 “视觉 token 预算”对应 `--vision-max-tokens`，独立于文本上下文容量，按一条请求所有媒体合计。
+
+使用外置视觉时关闭内置视觉，填写“外置视觉 API”和“外置视觉模型”，例如
+`http://127.0.0.1:4114/v1`。可选密钥只用于当前启动。服务把图片发送至该 API，
+再用返回的图片描述进行文本推理。“思考 token 上限”位于服务设置，0 表示不限。
 图片测试用 180K 文本容量、1024 视觉预算；现有五秒视频测试用 98K 容量、4096 视觉预算。
 较小预算可能拒绝视频。开关和预算会保存，重启 API 后生效。
 
-勾选视觉会关闭 fast decode、RAM-KV 及前缀复用，但可保留 long attention；可手动重新启用缓存。QUASAR 的 TP2 / MTP4 /
-4096 容量现有前缀集成检查已通过，包括视觉桥接、媒体变化/追加、停止和恢复。TP4、DFlash、Q4_K_M 和 native FP8 的不支持组合在启动前被阻止。
+QUASAR TP1 支持 CPU 视觉，TP2/TP4 支持 CPU 或 GPU 视觉。三种宽度都可启用 Fast Decode，
+TP2/TP4 完整 INT8 KV 还可启用长注意力。开启 GPU 视觉会关闭 RAM-KV。
+QUASAR 的 TP2 / MTP4 / 4096 容量前缀集成检查覆盖视觉桥接、媒体变化、追加、停止和恢复。
 GUI 是 API 启动器；图片/视频由客户端通过既有 OpenAI/Anthropic 接口传入。
 
 加载命名配置会替换完整参数，包括视觉、数值实验、RAM-KV、采样和网络设置；API key 保留在
@@ -155,9 +181,9 @@ GUI 是 API 启动器；图片/视频由客户端通过既有 OpenAI/Anthropic �
 
 单独分组提供两个默认关闭、会保存选择的启动开关：
 
-- “NVFP4 快速数值路径（MTP / DFlash）”：`--volta-fast-decode`，QUASAR / SM70 / TP2/TP4 / 纯文本 None/MTP，DFlash 仅 TP2；
+- “NVFP4 快速数值路径（MTP / DFlash）”：`--volta-fast-decode`，QUASAR / SM70 / TP1/TP2/TP4 / None/MTP，DFlash 为 TP2/TP4 纯文本；
   NVFP4 全局缩放移到 FP32 K 归约后，并启用 MTP W8 特定分区/归约。
-- “完整历史长注意力（文本 / 图片 / 视频）”：`--volta-long-attention`，SM70 27B / TP2/TP4 / INT8 KV / 实验性并发1–8，视觉和 DFlash 仅 TP2；
+- “完整历史长注意力（文本 / 图片 / 视频）”：`--volta-long-attention`，SM70 27B / TP2/TP4 / 完整 INT8 KV / 实验性并发 1–8。
   保留每个历史 KV，但改变 softmax、PV 和归约顺序。
 
 TP2 DFlash 可单独或同时开启这两项。长注意力作用于目标模型验证，快速数值路径保留
@@ -179,11 +205,15 @@ logits/接受计数与提交前沿检查均通过；这些检查不等于质量�
 “实验 PP”提供已有 `--pp 2` 路径：选择 TP1、填写两个设备 ID、并发1、纯文本 None/MTP；
 “PP prefill chunks”范围 1–8。它不支持视觉、DFlash 和上述两个数值实验，没有确定的本机速度增幅。
 
-“实验 RAM-KV”提供已有近似历史检索路径，默认关闭。启用时 `--kv-capacity` 自动等于 GPU token
-窗口，暂存的普通 KV 容量设置不变；关闭后恢复普通完整 KV 配置。窗口须为64倍数，不超过逻辑
-上下文，至少为 `prefill_chunk+8192`（PP2 为 `prefill_chunk*pipeline_chunks+8192`）。
-预算是 RAM archive 字节数，默认 32000000000，**不是进程 RSS 上限**。仅单请求 Text/None/MTP、
-TP1/TP2/PP2，排斥视觉、DFlash、TP4、长注意力。它在长 prefill 和 decode 都可能舍弃未检索历史，
+“实验 RAM-KV”提供近似历史检索，默认关闭。每路 GPU 窗口随实际上下文增长，
+默认比例 1:1.7。170000 个实际上下文 token 对齐后保留 100032 个 GPU KV token。
+“自动”按每路最大上下文计算上限，手动上限用于限制显存。启动按上限乘最大并发预留。
+上限须为 64 的倍数，至少为 `prefill_chunk+8192`（PP2 为 `prefill_chunk*pipeline_chunks+8192`），
+最高为页对齐后的逻辑上下文。将比例设为 1 并填写数字上限可使用固定窗口。
+归档预算覆盖所有 GPU 分片和请求，默认 32000000000 字节。进程 RSS 另计。
+TP2 PP1 支持 None/MTP 的 1–8 路并发，TP1 和 PP2 支持单路。TP1/TP2 PP1 的 CPU 视觉
+请求只用完整显存窗口。纯文本的长 prefill 和 decode 使用近似历史检索。RAM-KV 与 GPU 视觉、
+DFlash、TP4、长注意力互斥，
 因此可能降低长上下文质量；没有可直接套用到当前组合的速度或 GPQA 数据。
 模型与硬件最终准入仍由 C++ Engine 验证，详见 [RAM-KV 语义](maintainer/paged-kv-cache.md#15-optional-native-ram-kv-experiment)。
 
@@ -252,7 +282,33 @@ Responses 使用 `usage.input_tokens_details.cached_tokens`，Anthropic Messages
 媒体编码结束后上传 BF16 特征；显存区间不再计入塔权重/编码工作区，但仍计 GPU 特征缓冲。
 下方同时显示 CPU 塔权重 RAM 估计，另需媒体工作区与已有缓存 RAM。选项支持设置和配置保存/加载。
 图片/视频会更慢，其他已入队请求可继续解码。CPU 与 GPU 计算的数值差异可能改变输出，未跑新 GPQA。
-开启视觉只自动关闭 fast decode 和 RAM-KV，不再关闭 long attention；该长注意力实验仍默认关闭。
+Fast Decode 和长注意力默认关闭。
 
 CPU 视觉模式下，启动器将 API 的媒体准备/排队超时设为 600000 ms（10 分钟）；
 命令行直接启动服务时，大图或视频需自行提高 `--pending-timeout-ms`，默认 30 秒可能不够。
+
+## 按硬件生成配置
+
+点击 **按硬件生成**，选择 V100 显存组合。Web UI 使用 **V100 硬件 → 生成配置**，
+TUI 使用 `h`。生成器预填 QUASAR NVFP4、MTP4、INT8 KV 和 262,144 tokens
+的单路上下文。设备 ID 可以继续编辑，生成后可以使用现有的保存、导出和启动功能。
+
+| 硬件 | 默认配置 | 并发配置 |
+|---|---|---|
+| 1 × 32 GB | 完整显存 KV，CPU 识图，文本模型权重全部在显存 | — |
+| 1 × 16 GB | KVMem，CPU 识图，GPU KV 窗口上限 9,216 | — |
+| 2 × 16 GB 或 16 + 32 GB | 完整显存 KV，CPU 识图 | 2 路各 262,144 文本上下文，KVMem 每路 GPU 窗口上限 100,032，CPU 识图 |
+| 2 × 32 GB | 完整显存 KV，GPU 识图 | 2 路，显存 KV 池 524,288 tokens |
+| 4 × V100 | 完整显存 KV，GPU 识图 | 4 路，显存 KV 池按可用显存分配 |
+
+生成的配置默认开启 Fast Decode。TP2/TP4 的完整显存 KV 配置开启长注意力。
+单卡和 KVMem 使用标准注意力。Fast Decode 可能改变输出，KVMem 使用近似检索。
+KVMem 配置的 CPU 识图使用完整的显存窗口，图片请求的输入和输出合计约 9K，
+纯文本请求可用满每路 256K。主机 RAM 还要容纳 KV 归档和 CPU 视觉塔。
+四卡并发的 256K 是单路上限。四路同时占满 256K 需要共享池能容纳 1,048,576 tokens。
+双 16 GB 的 KVMem 并发档实测两条 261,994 和 261,996 tokens 的文本请求都完成。
+第一条解码期间，第二条已开始 prefill。
+
+**TODO** · 为 16 + 32 GB 增加 GPU KV 归档后端。每张卡保留本地活跃 KV，
+32 GB 卡剩余显存用于存放两张卡的历史页。验证 NVLink 和 PCIe 的回取延迟、
+并发页归属、显存峰值以及与 RAM 归档的吞吐差异。

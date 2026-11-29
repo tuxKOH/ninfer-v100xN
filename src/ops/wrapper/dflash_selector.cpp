@@ -44,12 +44,12 @@ void dflash2_local_topk(const Tensor& logits, Tensor& partial, Tensor& keys,
 
 void dflash2_select_sharded(const Tensor& keys, const Tensor& gate, const Tensor& predecessor,
                             const Tensor& successor, const Tensor& anchors, Tensor& global_keys,
-                            Tensor& out, cudaStream_t stream) {
+                            Tensor& out, cudaStream_t stream, const DFlashSelectorSampling& sampling) {
     constexpr const char* op = "dflash2_select_sharded";
     const int C = gate.ne[1], B = gate.ne[2], R = gate.ne[0];
     if (keys.dtype != DType::I64 || gate.dtype != DType::BF16 || predecessor.dtype != DType::BF16 ||
         successor.dtype != DType::BF16 || anchors.dtype != DType::I32 ||
-        global_keys.dtype != DType::I64 || out.dtype != DType::I32 || keys.ne[0] != 2 * 16 ||
+        global_keys.dtype != DType::I64 || out.dtype != DType::I32 || (keys.ne[0] != 2 * 16 && keys.ne[0] != 4 * 16) ||
         keys.ne[1] != C * B || keys.ne[2] != 1 || keys.ne[3] != 1 || gate.ne[1] != C ||
         gate.ne[2] != B || predecessor.ne[1] != R || successor.ne[1] != R ||
         predecessor.ne[0] != successor.ne[0] || anchors.ne[0] != B || global_keys.ne[0] != 16 ||
@@ -59,7 +59,22 @@ void dflash2_select_sharded(const Tensor& keys, const Tensor& gate, const Tensor
         !global_keys.is_contiguous() || !out.is_contiguous()) {
         throw std::invalid_argument(std::string(op) + ": invalid tensor shape");
     }
+    if (sampling.configs != nullptr) {
+        const auto valid_support = [C, B](const Tensor& t, DType dtype) {
+            return t.data && t.dtype == dtype && t.is_contiguous() &&
+                   t.ne[0] == kDFlashSelectorCandidates && t.ne[1] == C &&
+                   t.ne[2] == B && t.ne[3] == 1;
+        };
+        const auto& positions = sampling.positions;
+        if (!valid_support(sampling.distribution.ids, DType::I32) ||
+            !valid_support(sampling.distribution.probabilities, DType::FP32) ||
+            !positions.data || positions.dtype != DType::I32 || !positions.is_contiguous() ||
+            positions.numel() != B || sampling.token_domain < 1 ||
+            sampling.token_domain > predecessor.ne[0]) {
+            throw std::invalid_argument(std::string(op) + ": invalid proposal sampling");
+        }
+    }
     detail::dflash2_select_sharded_launch(keys, gate, predecessor, successor, anchors,
-                                          global_keys, out, stream);
+                                          global_keys, out, stream, sampling);
 }
 }

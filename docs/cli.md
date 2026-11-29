@@ -1,13 +1,17 @@
 # NInfer CLI
 
-Experimental native RAM-KV: add `--ram-kv-window 98304` to a 27B SM70 TP1/TP2/PP2 Text/MTP command.
+Experimental native RAM-KV: add `--ram-kv-window auto` to a 27B SM70 TP1/TP2/PP2 None/MTP command.
 This is approximate, training-free Q/K mean-vector retrieval, disabled by default. It keeps packed history
 in RAM but omits unselected pages from attention (including long prefill). `--max-context` remains
-the logical limit; omitted `--kv-capacity` follows the RAM window instead. If explicitly provided,
-KV capacity must equal that window. `--ram-kv-budget-bytes` defaults to 32000000000 and bounds the
-maximum archive across all ranks, not process RSS. Window must be a multiple of 64, at least
-prefill-chunk+8192 (PP2: prefill-chunk*pipeline-chunks+8192), and no larger than max-context.
-Only one active request; no Vision/DFlash/TP4.
+the logical limit. The resident window grows with occupied context at the default ratio of
+1 GPU KV token per 1.7 context tokens. A 170000-token context maps to 100032 GPU tokens after page
+alignment. Auto derives the cap from `--max-context`. An integer provides the cap explicitly and
+must be a multiple of 64 between the minimum prefill window (`prefill-chunk+8192`, or
+`prefill-chunk*pipeline-chunks+8192` on PP2) and the page-aligned logical limit.
+Omitted `--kv-capacity` follows the GPU cap. Use `--ram-kv-ratio R` to set the ratio.
+`--ram-kv-budget-bytes` defaults to 32000000000 and bounds the packed archive. Process RSS
+includes other allocations. CPU Vision with TP1/TP2 PP1 uses only the dense window
+for multimodal requests. [Resident window rules](serving.md#cpu-visual-encoding-012).
 
 `build/apps/ninfer` runs one request against one registered `.ninfer` artifact. Build NInfer and
 download an artifact using the [project README](../README.md) before following this guide.
@@ -39,15 +43,22 @@ template's default. An artifact whose template does not expose effort rejects th
 `--no-thinking` for direct-response prompt rendering; it cannot be combined with
 `--reasoning-effort`. `--greedy` selects exact argmax decoding independently.
 
+`--thinking-budget N` caps generated reasoning tokens in thinking mode. If the model
+is still reasoning at the cap, the next generation step commits `</think>` and generation
+continues in the content channel. The closing token counts against `--max-new`.
+Allow at least two more output tokens than the cap for the close and the first answer token.
+Earlier stops and the total output or context limit still apply.
+
 ## Startup memory profile
 
 `--tp 4 --devices 0,1,2,3` selects the Qwen3.8-27B official NVFP4, experimental QUASAR NVFP4,
 or native FP8 Text/MTP route on SM70. Four-card model/state and occupied-context results are
 recorded in [`tp4.md`](tp4.md); native FP8 TP4 qualification and the measured occupancy
 and capacity controls are complete.
-The native `qwen3.8-27b/fp8` identity requires TP4. TP4 excludes Vision and DFlash.
-SM70 TP4 admits the default-off long-attention profile and, for QUASAR, fast decode.
-Existing TP2 qualification and results remain separate.
+The native `qwen3.8-27b/fp8` identity requires TP4. Experimental TP4 Vision is available for
+QUASAR NVFP4 with None/MTP and supports fast decode. QUASAR also admits experimental
+TP4 text-only DFlash2. TP4 long attention requires text input.
+[Vision validation](tp4.md#quasar-vision).
 
 GPU residency is frozen when the Engine starts:
 
@@ -165,21 +176,31 @@ For the two-V100 NVFP4 v3 DFlash2 profile:
 
 MTP and DFlash cannot be enabled together, and DFlash cannot enable Vision. Qwen3.8 DFlash2's
 lattice selector always consumes the full target vocabulary; the optimized MTP shortlist is not
-its proposal path. The NVFP4 v3 drafter adds about 2.074 GiB of resident weights per TP rank.
-The demonstrated V100X2 configuration fits at 98304 capacity/chunk1024; 180000 capacity does not.
+its proposal path. The draft attention and selector reside on rank 0. TP4 divides the draft
+MLP's output rows among the four ranks. Each rank also projects its vocabulary shard and
+contributes its top 16 to the selector. The measured setup uses a capacity of 98304
+and 1024-token prefill chunks.
 On SM70, its W8 feature, query, attention-output and MLP projections automatically use an exact
 load-time QPN layout permutation. Original codes/scales and one resident copy are retained;
 narrow projections reuse a caller-owned image of the same FP16 input operands. There is no
 additional option or artifact conversion.
-QUASAR TP2 DFlash additionally admits `--volta-long-attention` and
+QUASAR TP4 DFlash currently uses `--max-concurrency 1`. QUASAR TP2 and TP4 DFlash admit `--volta-long-attention` and
 `--volta-fast-decode`, independently or together. Long attention reuses all target
 KV with a seven/eight-query verifier; fast decode changes the target NVFP4 arithmetic,
 while the native W8/BF16 drafter is retained. Both remain default-off and may change
 logits, acceptance and outputs; see the measured profile in the performance reference.
+At TP4, sampling requests draw from the DFlash2 lattice's 16 candidates and use
+target-distribution rejection sampling. This can change seeded continuations.
 See [performance results](performance.md) for measured workloads and limitations. Seven drafts
 are a measured choice, not the 35B-A3B semantic limit.
 
 ## Common options
+
+Adaptive MTP starts at the `--draft-tokens` ceiling. Each request shortens by one after
+two rounds accepting fewer than half its drafts and lengthens by one after three full
+acceptances. The batch runs proposal steps through the longest requested draft length.
+The target still verifies each committed token. Varying verification groups can change
+floating-point rounding and outputs.
 
 | Option | Meaning | Default |
 |---|---|---:|
@@ -191,22 +212,24 @@ are a measured choice, not the 35B-A3B semantic limit.
 | `--prefill-chunk N` | positive text-prefill chunk, in multiples of 128 | `1024` |
 | `--max-new N` | requested output-token limit | `128` |
 | `--device N` | CUDA device index | `0` |
-| `--tp 1\|2` | tensor-parallel width; `2` splits the model across two GPUs | `1` |
+| `--tp 1\|2\|4` | tensor-parallel width in GPUs | `1` |
 | `--pp 1\|2` | layer-pipeline degree; `2` requires SM70 Qwen3.8 NVFP4/QUASAR, TP1 and Text/None/MTP | `1` |
 | `--pipeline-chunks N` | PP prefill wave of `1..8` chunks; `1` is the serial control | `8` |
 | `--devices A,B` | exactly `tp * pp` distinct CUDA device indices; required for parallel execution | `--device` |
 | `--kv-dtype bf16\|int8` | KV-cache storage | `bf16` |
 | `--prefix-cache-tokens N` | historical host KV budget in unique page-rounded Main Text tokens; `0` disables historical branches, preserving current GPU-prefix reuse | `384000` |
-| `--volta-long-attention` | experimental complete-history attention arithmetic; SM70 27B TP2/TP4, PP1, 1–8 active requests, INT8 KV; Vision and DFlash on TP2 only; excludes RAM-KV; floating-point association and output IDs may change | off |
-| `--volta-fast-decode` | experimental QUASAR SM70 TP1/TP2/TP4 Text/None/MTP or TP2 Text/DFlash numeric profile: packed NVFP4 FP32 epilogue and MTP W8 reductions; DFlash retains native W8 drafter; may change logits, acceptance and output; excludes Vision/PP2 | off |
+| `--volta-long-attention` | experimental complete-history attention arithmetic with INT8 KV on SM70 27B TP2/TP4 PP1. Supports 1–8 active requests and applicable Vision and DFlash routes. Excludes RAM-KV. May change output IDs | off |
+| `--volta-fast-decode` | experimental QUASAR SM70 packed NVFP4 FP32 epilogue and MTP W8 reductions. Supports Text and applicable Vision routes with None/MTP on TP1/TP2/TP4 and text-only DFlash on TP2/TP4. May change logits, acceptance and output | off |
 | `--spec mtp\|dflash` | speculative backend | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B | unset |
+| `--mtp-adaptive` | adjust MTP draft length per request, from 1 through `--draft-tokens` | off |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--vision` | enable image/video input and load Vision GPU allocations | off |
 | `--vision-device gpu\|cpu` | visual encoder placement; requires `--vision` for CPU; CPU weights remain in host RAM, final BF16 embeddings upload; may change numerical outputs | `gpu` |
 | `--vision-max-tokens N` | merged visual tokens per prompt and startup Vision reservation, independent of text context (`1..32768`) | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-thinking` | disable thinking in prompt rendering | thinking on |
+| `--thinking-budget N` | cap reasoning tokens and continue with content | unlimited |
 | `--reasoning-effort low\|medium\|xhigh` | select an effort exposed by the loaded chat template | template default |
 | `--greedy` | exact argmax decoding | off |
 | `--ignore-eos` | drop the checkpoint's own end-of-turn token ids from the request stop policy | off |
@@ -362,12 +385,12 @@ execution lock; other requests may continue decoding. Explicit submission deadli
 CPU work; the ordinary Engine default queue timeout begins after encoding. Request references are
 freed after their GPU consumers finish. A Program-local immutable embedding cache retains at most 128 MiB in FIFO order, keyed by media digest, modality and grid;
 repeated images do not rerun the CPU tower. This cache is separate from the text KV history budget. Large media still consumes host scratch
-space in addition to resident tower weights. CPU placement does not enable Vision on unsupported
-artifacts, TP4, PP2, DFlash or sparse RAM-KV.
+space in addition to resident tower weights. Single-card QUASAR supports CPU Vision.
 For serving large CPU media, increase `--pending-timeout-ms` (for example `600000`); the server
 default of 30 seconds still covers preparation and can expire during CPU encoding. GUI/TUI select
 600000 ms when CPU Vision is enabled. The deadline is finite and can still reject oversized work.
 
-`--volta-long-attention` can be combined with GPU or CPU Vision on SM70 27B TP2/PP1, complete
+`--volta-long-attention` can be combined with GPU or CPU Vision on SM70 27B TP2/TP4 PP1, complete
 INT8 group-64 KV, None/MTP and experimental concurrency 1–8. It remains default-off and changes
-floating-point association. `--volta-fast-decode` remains incompatible with Vision.
+floating-point association. QUASAR supports `--volta-fast-decode` with either Vision encoder
+on TP1/TP2/TP4, with CPU Vision on TP1.

@@ -17,13 +17,15 @@ from health_log import HealthLog, durable_json
 
 SOURCE = 'https://modelscope.cn/datasets/AI-ModelScope/gpqa_diamond/resolve/master/train.jsonl'
 DEFAULT_WEIGHTS = '/Models/ninfer-V100X2/quasar-v3/qwen3_8_27b_nvfp4.ninfer'
-BINARY = 'build-v100-tp4/bench/ninfer_v100_gpqa'
+BINARY = os.environ.get('NINFER_GPQA_BINARY', 'build-v100-tp4/bench/ninfer_v100_gpqa')
 PROFILES = {
     'default': DEFAULT_WEIGHTS,
     'long': DEFAULT_WEIGHTS,
+    'fast': DEFAULT_WEIGHTS,
     'nvfp4': '/Models/ninfer-V100X2/qwen3_8_27b_nvfp4.ninfer',
     'q4': '/Models/ninfer-V100X2/qwen3_8_27b_q4_k_m.ninfer',
 }
+DEFAULT_PROFILES = ['default', 'long', 'nvfp4', 'q4']
 SETTINGS = ('benchmark', 'source', 'cases_path', 'prompt_tokens', 'capacity', 'kv',
     'tp', 'drafts', 'chunk', 'greedy', 'thinking', 'reasoning_effort', 'prefix_reuse',
     'max_output_tokens')
@@ -63,9 +65,11 @@ def prepare(root, weights):
         'profiles/bench/v100-code-85000-iommu-pt.ids', str(root / 'cases.json')], check=True)
 
 
-def run(root, profile, count, outputs, capacity):
+def run(root, profile, count, outputs, capacity, streams=1, kv_capacity=None):
     command = [BINARY, 'run', PROFILES[profile], str(root / 'cases.json'),
         str(root / (profile + '.json')), profile, str(count), str(outputs), str(capacity)]
+    if streams != 1 or kv_capacity is not None:
+        command += [str(streams), str(kv_capacity if kv_capacity is not None else capacity)]
     name = profile + '-' + str(time.time_ns())
     with HealthLog(root / (name + '-health')) as health:
         durable_json(root / (name + '.command.json'), command)
@@ -167,7 +171,8 @@ def summarize(root, profiles):
     return result
 
 
-def matrix(root, profiles, total, batch, outputs, capacity, prepared_root):
+def matrix(root, profiles, total, batch, outputs, capacity, prepared_root,
+           streams=1, kv_capacity=None, cooldown=0):
     for name in ('cases.json', 'questions.json'):
         destination = root / name
         if not destination.exists():
@@ -177,6 +182,7 @@ def matrix(root, profiles, total, batch, outputs, capacity, prepared_root):
     questions = json.loads((root / 'questions.json').read_text())['questions']
     if total > len(questions) or total < 1 or batch < 1:
         raise ValueError('invalid question count or batch size')
+    last_batch_end = None
     for limit in range(min(batch, total), total + batch, batch):
         target = {q['id'] for q in questions[:min(limit, total)]}
         for p in profiles:
@@ -185,7 +191,13 @@ def matrix(root, profiles, total, batch, outputs, capacity, prepared_root):
             saved = {r['id'] for r in report['runs']}
             missing = target - saved
             if missing:
-                run(root, p, len(missing), outputs, capacity)
+                if last_batch_end is not None and cooldown:
+                    remaining = last_batch_end + cooldown - time.monotonic()
+                    if remaining > 0:
+                        print(f'Cooldown {remaining:.0f}s', flush=True)
+                        time.sleep(remaining)
+                run(root, p, len(missing), outputs, capacity, streams, kv_capacity)
+                last_batch_end = time.monotonic()
             summarize(root, profiles)
         if limit >= total:
             break
@@ -196,15 +208,22 @@ def main():
     parser.add_argument('stage', choices=['prepare', 'run', 'summary', 'matrix'])
     parser.add_argument('--root', type=Path, default=Path('profiles/bench/quasar-gpqa-85k'))
     parser.add_argument('--profile', choices=PROFILES)
-    parser.add_argument('--profiles', choices=PROFILES, nargs='+', default=list(PROFILES))
+    parser.add_argument('--profiles', choices=PROFILES, nargs='+', default=DEFAULT_PROFILES)
     parser.add_argument('--count', type=int, default=198)
     parser.add_argument('--max-output', type=int, default=32768)
     parser.add_argument('--questions', type=int, default=198)
     parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--streams', type=int, choices=range(1, 9), default=1)
+    parser.add_argument('--kv-capacity', type=int, help='shared KV capacity in tokens')
+    parser.add_argument('--cooldown', type=int, default=0, help='seconds between matrix batches')
     parser.add_argument('--weights', default=DEFAULT_WEIGHTS)
     parser.add_argument('--capacity', type=int, default=180000)
     parser.add_argument('--prepared-root', type=Path, default=Path('profiles/bench/quasar-gpqa-85k'))
     args = parser.parse_args()
+    if args.cooldown < 0 or (args.kv_capacity is not None and args.kv_capacity < args.capacity):
+        parser.error('cooldown must be nonnegative and shared KV capacity must cover one context')
+    if args.stage == 'matrix' and args.cooldown and args.batch_size > args.streams:
+        parser.error('use at most one wave per batch to cool down between waves')
     os.environ['LD_LIBRARY_PATH'] = str(Path('build/_deps/install/lib').resolve()) + \
         ':/usr/local/cuda-12.8/lib64:' + os.environ.get('LD_LIBRARY_PATH', '')
     args.root.mkdir(parents=True, exist_ok=True)
@@ -213,10 +232,11 @@ def main():
     elif args.stage == 'run':
         if args.profile is None:
             parser.error('--profile is required for run')
-        run(args.root, args.profile, args.count, args.max_output, args.capacity)
+        run(args.root, args.profile, args.count, args.max_output, args.capacity,
+            args.streams, args.kv_capacity)
     elif args.stage == 'matrix':
         matrix(args.root, args.profiles, args.questions, args.batch_size, args.max_output,
-            args.capacity, args.prepared_root)
+            args.capacity, args.prepared_root, args.streams, args.kv_capacity, args.cooldown)
     else:
         summarize(args.root, args.profiles)
 

@@ -58,15 +58,21 @@ struct ServeOptions {
     std::uint32_t prefix_cache_tokens = 384000;
     bool volta_long_attention = false;
     bool volta_fast_decode = false;
+    std::string esp_vectors_path;
+    std::optional<float> esp_strength;
     SpeculativeOptions speculative;
     VisionDevice vision_device = VisionDevice::Gpu;
     bool enable_vision      = false;
+    std::string vision_api_base_url;
+    std::string vision_api_model;
+    std::string vision_api_key;
     std::uint32_t vision_max_tokens = kMaximumVisionTokenBudget;
     bool use_cuda_graph     = true;
     bool allow_prefix_reuse = true;
     bool enable_thinking =
         true; // default thinking mode for the generation prompt (--no-thinking opts out)
     bool preserve_thinking = false;
+    std::optional<std::uint32_t> thinking_budget;
     int default_max_tokens = kDefaultMaxTokens;
     int max_output_tokens = 0; // optional server-wide output ceiling
     bool enable_cors       = false; // send permissive CORS headers for browser UIs

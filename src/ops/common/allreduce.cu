@@ -23,6 +23,7 @@
 // expressed through the API that CUDA graph capture accepts.
 #include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/rmsnorm.h"
+#include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/speculative_round.h"
 #include <cmath>
@@ -447,13 +448,27 @@ PeerEvents::PeerEvents(const ExecutionContext& ec, bool direct_peer_access, Host
         const std::size_t channel_bytes = packet_capacity_bytes();
         const std::size_t blocks = channel_bytes / (16 * 64);
         const std::size_t payload_bytes = 2 * channel_bytes * (ec.device_count == 4 ? 4 : 1);
+        const std::size_t local_bytes = blocks * sizeof(unsigned) +
+            (ec.device_count == 4 ? sizeof(detail::Tp4PacketRowNormScratch) : 0);
         for (int rank = 0; rank < ec.device_count; ++rank) {
             CurrentDeviceGuard::set(ec.dev[rank]->device);
-            packets_[rank] = DeviceBuffer(payload_bytes + blocks * sizeof(unsigned));
+            packets_[rank] = DeviceBuffer(payload_bytes + local_bytes);
             CUDA_CHECK(cudaMemsetAsync(packets_[rank].p, 0xff, payload_bytes,
                                        ec.dev[rank]->stream));
             CUDA_CHECK(cudaMemsetAsync(byte_offset(packets_[rank].p, payload_bytes),
-                                       0, blocks * sizeof(unsigned), ec.dev[rank]->stream));
+                                       0, local_bytes, ec.dev[rank]->stream));
+            if (ec.device_count == 4) {
+                using Votes = detail::Tp4WinnerMailboxes;
+                tp4_winner_mailboxes_[rank] = DeviceBuffer(sizeof(Votes));
+                auto* votes = static_cast<Votes*>(tp4_winner_mailboxes_[rank].p);
+                const auto stream = ec.dev[rank]->stream;
+                const auto initialize = [&](detail::Tp4WinnerMailbox& box) {
+                    CUDA_CHECK(cudaMemsetAsync(box.incoming, 0xff, sizeof(box.incoming), stream));
+                    CUDA_CHECK(cudaMemsetAsync(&box.epoch, 0, sizeof(box.epoch), stream));
+                };
+                initialize(votes->proposal);
+                for (auto& box : votes->target) initialize(box);
+            }
         }
     }
     // Create through a local table so a mid-way failure destroys what was already created instead
@@ -505,7 +520,7 @@ PeerEvents::~PeerEvents() {
 
 PeerEvents::PeerEvents(PeerEvents&& other) noexcept
     : inputs_ready_(other.inputs_ready_), pull_done_(other.pull_done_),
-      packets_(std::move(other.packets_)),
+      packets_(std::move(other.packets_)), tp4_winner_mailboxes_(std::move(other.tp4_winner_mailboxes_)),
       host_packets_(std::move(other.host_packets_)),
       host_packet_aliases_(other.host_packet_aliases_),
       host_packet_epochs_(std::move(other.host_packet_epochs_)),
@@ -523,6 +538,7 @@ PeerEvents& PeerEvents::operator=(PeerEvents&& other) noexcept {
     inputs_ready_.swap(other.inputs_ready_);
     pull_done_.swap(other.pull_done_);
     packets_.swap(other.packets_);
+    tp4_winner_mailboxes_.swap(other.tp4_winner_mailboxes_);
     host_packets_.swap(other.host_packets_);
     host_packet_aliases_.swap(other.host_packet_aliases_);
     host_packet_epochs_.swap(other.host_packet_epochs_);
@@ -769,10 +785,26 @@ void validate_sum_to(std::span<const Tensor> input, std::span<const Tensor> outp
 
 static void sum_rmsnorm(std::span<const Tensor> buffer, std::span<const Tensor> staging,
                         const ReplicatedRmsNorm& norm, const ExecutionContext& ec,
-                        const PeerEvents& events, bool published) {
+                        const PeerEvents& events, bool published,
+                        bool add_residual_after_sum = false,
+                        bool standalone_norm = false) {
     validate_sum(buffer, staging, ec, events);
     require(norm.weight.size() == buffer.size() && norm.output.size() == buffer.size() &&
             std::isfinite(norm.eps) && norm.eps > 0.f, "collective norm: invalid profile");
+    require(!add_residual_after_sum ||
+            (published && ec.device_count == 4 && buffer[0].ne[1] == 40),
+            "collective post-sum residual requires TP4 T40");
+    const bool dual_output = !norm.fp16_image.empty();
+    require(!dual_output || (ec.device_count == 4 && events.packet_storage(0) &&
+                buffer[0].ne[0] == 5120 && buffer[0].ne[1] >= 1 && buffer[0].ne[1] <= 8 &&
+                buffer[0].ne[2] == 1 && buffer[0].ne[3] == 1 &&
+                norm.output[0].dtype == DType::BF16 && norm.fp16_image.size() == buffer.size()),
+            "collective norm: dual output requires the SM70 TP4 packet profile at D5120 T1..8");
+    const bool keep_fp32 = !norm.owned_residual.empty();
+    require(!keep_fp32 || (add_residual_after_sum && norm.owned_residual.size() == 4),
+            "collective FP32 residual requires published TP4 T40");
+    const bool packed_output = norm.output[0].dtype == DType::FP16 &&
+        norm.output[0].ne[0] == 16;
     std::uintptr_t addresses = 0;
     for (int rank = 0; rank < ec.device_count; ++rank) {
         const auto& w = norm.weight[rank];
@@ -782,11 +814,42 @@ static void sum_rmsnorm(std::span<const Tensor> buffer, std::span<const Tensor> 
                 n.dtype == norm.output[0].dtype && w.data && n.data &&
                 w.is_contiguous() && n.is_contiguous() && w.numel() == buffer[0].ne[0],
                 "collective norm: invalid weight/output");
-        for (int d = 0; d < 4; ++d) require(n.ne[d] == buffer[0].ne[d],
-            "collective norm: output shape mismatch");
+        if (packed_output) {
+            require(published && ec.device_count == 4 && events.packet_storage(0) &&
+                    buffer[0].ne[0] == 5120 && buffer[0].ne[1] == 40 &&
+                    n.ne[0] == 16 && n.ne[1] == 40 && n.ne[2] == 320 && n.ne[3] == 1,
+                    "collective norm: invalid packed output");
+        } else {
+            for (int d = 0; d < 4; ++d) require(n.ne[d] == buffer[0].ne[d],
+                "collective norm: output shape mismatch");
+        }
         addresses |= reinterpret_cast<std::uintptr_t>(buffer[rank].data) |
                      reinterpret_cast<std::uintptr_t>(w.data) |
                      reinterpret_cast<std::uintptr_t>(n.data);
+        if (dual_output) {
+            const auto& image = norm.fp16_image[rank];
+            require(image.dtype == DType::FP16 && image.data && image.is_contiguous() &&
+                        image.ne[0] == n.ne[0] && image.ne[1] == n.ne[1] &&
+                        image.ne[2] == 1 && image.ne[3] == 1,
+                    "collective norm: invalid additional FP16 output");
+            addresses |= reinterpret_cast<std::uintptr_t>(image.data);
+#ifndef NDEBUG
+            require_resident_on(image.data, ec.dev[rank]->device, "collective FP16 image residency");
+            require_disjoint(image.data, image.bytes(), n.data, n.bytes(), "collective norm image overlap");
+            require_disjoint(image.data, image.bytes(), buffer[rank].data, buffer[rank].bytes(),
+                             "collective FP16 image sum overlap");
+            require_disjoint(image.data, image.bytes(), staging[rank].data, staging[rank].bytes(),
+                             "collective FP16 image staging overlap");
+#endif
+        }
+        if (keep_fp32) {
+            const auto& owned = norm.owned_residual[rank];
+            require(owned.dtype == DType::FP32 && owned.data && owned.is_contiguous() &&
+                    owned.ne[0] == 1280 && owned.ne[1] == 40 && owned.ne[2] == 1 &&
+                    owned.ne[3] == 1, "collective FP32 residual: invalid quarter-row accumulator");
+            addresses |= reinterpret_cast<std::uintptr_t>(owned.data);
+        }
+        if (add_residual_after_sum) addresses |= reinterpret_cast<std::uintptr_t>(staging[rank].data);
 #ifndef NDEBUG
         require_resident_on(w.data, ec.dev[rank]->device, "collective norm weight residency");
         require_resident_on(n.data, ec.dev[rank]->device, "collective norm output residency");
@@ -797,20 +860,40 @@ static void sum_rmsnorm(std::span<const Tensor> buffer, std::span<const Tensor> 
 #endif
     }
     if (ec.device_count == 4 && events.packet_storage(0) && buffer[0].ne[0] == 5120 &&
-        buffer[0].ne[1] >= 1 && buffer[0].ne[1] <= 64 && buffer[0].ne[2] == 1 &&
+        buffer[0].ne[1] >= 1 && buffer[0].ne[1] <= (standalone_norm ? 5 : 64) && buffer[0].ne[2] == 1 &&
         buffer[0].ne[3] == 1 && (addresses & 15U) == 0 &&
-        (norm.output[0].dtype == DType::BF16 || (published && buffer[0].ne[1] <= 8))) {
+        (norm.output[0].dtype == DType::BF16 || packed_output ||
+         (published && buffer[0].ne[1] <= 8))) {
         const CurrentDeviceGuard guard;
         const std::array<void*, 4> storage{events.packet_storage(0), events.packet_storage(1),
                                          events.packet_storage(2), events.packet_storage(3)};
+        bool parallel_row_norm = published && !standalone_norm && !add_residual_after_sum &&
+            buffer[0].ne[1] == 5;
+        constexpr int grid_size = 5 *
+                                  detail::Tp4PacketRowNormScratch::kParts;
+        for (int rank = 0; rank < 4; ++rank) {
+            const auto& properties = ec.dev[rank]->props;
+            parallel_row_norm &= properties.cooperativeLaunch && properties.multiProcessorCount >= grid_size;
+        }
         for (int rank = 0; rank < 4; ++rank) {
             CurrentDeviceGuard::set(ec.dev[rank]->device);
+            if (standalone_norm) {
+                detail::allreduce_packet_sum4_residual_norm_launch(buffer[rank], buffer[rank],
+                    norm.weight[rank], norm.output[rank], norm.eps, norm.unit_offset, storage, rank,
+                    events.packet_capacity_bytes(), ec.dev[rank]->stream, false);
+                continue;
+            }
             detail::allreduce_packet_sum4_rmsnorm_launch(buffer[rank], norm.weight[rank],
                 norm.output[rank], norm.eps, norm.unit_offset, storage, rank,
-                events.packet_capacity_bytes(), ec.dev[rank]->stream, published);
+                events.packet_capacity_bytes(), ec.dev[rank]->stream, published,
+                add_residual_after_sum ? staging[rank].data : nullptr,
+                keep_fp32 ? static_cast<float*>(norm.owned_residual[rank].data) : nullptr,
+                norm.initialize_owned_residual, dual_output ? norm.fp16_image[rank].data : nullptr,
+                parallel_row_norm);
         }
         return;
     }
+    require(!dual_output, "collective FP16 image requires aligned packet operands");
     require(!published, "published TP4 collective requires qualified packet norm geometry");
     require(norm.output[0].dtype == DType::BF16,
             "collective FP16 norm image requires published TP4 D5120 T1..8");
@@ -830,10 +913,67 @@ void allreduce_sum_rmsnorm(std::span<const Tensor> buffer, std::span<const Tenso
     sum_rmsnorm(buffer, staging, norm, ec, events, false);
 }
 
-void detail::allreduce_published_sum_rmsnorm(std::span<const Tensor> buffer,
+void allreduce_sum_residual_rmsnorm(std::span<const Tensor> partial,
+                                   std::span<const Tensor> residual,
+                                   std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+                                   const ExecutionContext& ec, const PeerEvents& events) {
+    validate_sum(partial, staging, ec, events);
+    require(residual.size() == partial.size() && norm.weight.size() == partial.size() &&
+            norm.output.size() == partial.size() && norm.eps > 0.0F && std::isfinite(norm.eps) &&
+            norm.owned_residual.empty(), "sum residual RMSNorm: invalid rank count or norm");
+    std::uintptr_t alignment = 0;
+    for (int rank = 0; rank < ec.device_count; ++rank) {
+        const auto& x = residual[rank];
+        const auto& output = norm.output[rank];
+        const auto& weight = norm.weight[rank];
+        require(x.dtype == DType::BF16 && x.data && x.is_contiguous() &&
+                output.dtype == DType::BF16 && output.data && output.is_contiguous() &&
+                weight.dtype == DType::BF16 && weight.data && weight.is_contiguous() &&
+                weight.numel() == partial[rank].ne[0],
+                "sum residual RMSNorm: invalid residual, weight or norm image");
+        for (int dim = 0; dim < 4; ++dim) {
+            require(x.ne[dim] == partial[rank].ne[dim] && x.ne[dim] == output.ne[dim],
+                    "sum residual RMSNorm: tensor shapes must match");
+        }
+        alignment |= reinterpret_cast<std::uintptr_t>(partial[rank].data) |
+                     reinterpret_cast<std::uintptr_t>(x.data) |
+                     reinterpret_cast<std::uintptr_t>(weight.data) |
+                     reinterpret_cast<std::uintptr_t>(output.data);
+    }
+    const bool fused = ec.device_count == 4 && events.packet_storage(0) &&
+                       partial[0].ne[0] == 5120 && partial[0].ne[1] >= 1 &&
+                       partial[0].ne[1] <= 5 && partial[0].ne[2] == 1 &&
+                       partial[0].ne[3] == 1 && (alignment & 15U) == 0;
+    if (!fused) { allreduce_sum(partial, staging, ec, events); }
+    const CurrentDeviceGuard guard;
+    for (int rank = 0; rank < ec.device_count; ++rank) {
+        const auto& local = *ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        if (fused) {
+            const std::array<void*, 4> storage{events.packet_storage(0), events.packet_storage(1),
+                                             events.packet_storage(2), events.packet_storage(3)};
+            detail::allreduce_packet_sum4_residual_norm_launch(
+                partial[rank], residual[rank], norm.weight[rank], norm.output[rank], norm.eps,
+                norm.unit_offset, storage, rank, events.packet_capacity_bytes(), local.stream);
+        } else {
+            Tensor x = residual[rank];
+            Tensor output = norm.output[rank];
+            residual_add(partial[rank], x, local.stream);
+            rmsnorm(x, norm.weight[rank], norm.eps, norm.unit_offset, output, local.stream);
+        }
+    }
+}
+
+void detail::allreduce_projected_sum_rmsnorm(std::span<const Tensor> buffer,
     std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
     const ExecutionContext& ec, const PeerEvents& events) {
-    sum_rmsnorm(buffer, staging, norm, ec, events, true);
+    sum_rmsnorm(buffer, staging, norm, ec, events, false, false, true);
+}
+
+void detail::allreduce_published_sum_rmsnorm(std::span<const Tensor> buffer,
+    std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+    const ExecutionContext& ec, const PeerEvents& events, bool add_residual_after_sum) {
+    sum_rmsnorm(buffer, staging, norm, ec, events, true, add_residual_after_sum);
 }
 
 void allreduce_sum_to(std::span<const Tensor> input, std::span<const Tensor> output,
@@ -1100,6 +1240,16 @@ void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> par
     }
 #endif
 
+    // Small equal shards can be pulled together on the origin. The same event
+    // edges protect producer completion and shard reuse in both transports.
+    bool direct = ec.device_count == 4 && events.direct_peer_access() &&
+        columns <= 8 && destination.bytes() <= 576 * 1024 && block[0] % 16 == 0 &&
+        (reinterpret_cast<std::uintptr_t>(destination.data) & 15U) == 0;
+    for (int rank = 0; rank < ec.device_count; ++rank) {
+        direct &= block[rank] == block[0] &&
+            (reinterpret_cast<std::uintptr_t>(part[rank].data) & 15U) == 0;
+    }
+
     const CurrentDeviceGuard guard;
     const DeviceContext& rank0 = *ec.dev[0];
     for (int rank = 0; rank < ec.device_count; ++rank) {
@@ -1107,14 +1257,22 @@ void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> par
         CUDA_CHECK(cudaEventRecord(events.inputs_ready(rank), ec.dev[rank]->stream));
     }
     CurrentDeviceGuard::set(rank0.device);
-    for (int source = 0; source < ec.device_count; ++source) {
-        if (source != 0) {
+    if (direct) {
+        for (int source = 1; source < ec.device_count; ++source) {
             CUDA_CHECK(cudaStreamWaitEvent(rank0.stream, events.inputs_ready(source), 0));
         }
-        CUDA_CHECK(cudaMemcpy2DAsync(byte_offset(destination.data, offset[source]), destination_pitch,
-                                     part[source].data, block[source], block[source],
-                                     static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice,
-                                     rank0.stream));
+        const auto packs = static_cast<int>(block[0] / 16);
+        detail::gather_equal_columns_rank0_launch(destination, part, packs, rank0.stream);
+    } else {
+        for (int source = 0; source < ec.device_count; ++source) {
+            if (source != 0) {
+                CUDA_CHECK(cudaStreamWaitEvent(rank0.stream, events.inputs_ready(source), 0));
+            }
+            CUDA_CHECK(cudaMemcpy2DAsync(byte_offset(destination.data, offset[source]), destination_pitch,
+                                         part[source].data, block[source], block[source],
+                                         static_cast<std::size_t>(columns), cudaMemcpyDeviceToDevice,
+                                         rank0.stream));
+        }
     }
     CUDA_CHECK(cudaEventRecord(events.pull_done(0), rank0.stream));
 

@@ -5,6 +5,10 @@ target verify 保留原有的逐 token recurrence，但不保存每个 verify po
 state；它只记录驱动状态转移的 raw inputs。最终接受长度确定后，再从 committed checkpoint
 顺序重放 accepted prefix，得到下一轮 state。
 
+TP4 单流 MTP4 开启长注意力和快速解码时，各 rank 在 GPU 确认可提交的前缀后，
+立即把状态重放到独立槽位，同时计算下一轮草稿。完整提交会切换到该槽位。请求因停止条件
+只提交较短前缀时，仍从旧槽位重放实际提交的长度。取消时丢弃候选状态。
+
 这里的关键问题不只是“能否由 record 重建 state”。GDN recurrence 可以写出多种代数等价形式，
 但不同形式会改变归一化、reduction、乘加结合、Tensor Core 精度和 cast boundary。State 是跨轮持久
 值；很小的重建误差也会进入下一轮并继续传播。因此，本技术的核心要求是：

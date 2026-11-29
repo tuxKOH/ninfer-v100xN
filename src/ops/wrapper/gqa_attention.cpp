@@ -1,5 +1,6 @@
 // ninfer::ops - GQA A1/A2/A3 validation and finite route dispatch.
 #include "ninfer/ops/gqa_attention.h"
+#include "ninfer/ops/sigmoid_mul.h"
 
 #include "core/layout.h"
 #include "ops/launcher/gqa_attention.h"
@@ -408,6 +409,14 @@ GqaAttentionRoute gqa_attention_resolve_route(std::int32_t q_heads, std::int32_t
                                               std::int32_t batch_size, DType cache_dtype,
                                               GqaExecutionEnvelope envelope) {
     if (width >= 1 && width <= kSmallTChunkTokens) { return GqaAttentionRoute::SmallT; }
+#ifdef NINFER_VOLTA_BUILD
+    // TP4 long-profile width six uses one causal tile. Its gate is applied
+    // at the end of the same split reduction as the other narrow verifiers.
+    if (width == 6 && q_heads == 6 && batch_size == 1 && cache_dtype == DType::I8 &&
+        envelope.volta_long_attention) {
+        return GqaAttentionRoute::SmallT;
+    }
+#endif
     if (gqa_attention_uses_wide_long_verify(q_heads, width, cache_dtype, envelope)) {
         return GqaAttentionRoute::SmallT;
     }
@@ -571,37 +580,41 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType c
         }
     }
     if (resident_read) {
-        if (batch_size != 1) { throw std::invalid_argument("resident GQA requires B=1"); }
-        maximum += ((static_cast<std::size_t>(max_width) * sizeof(std::int32_t) + 255) / 256 + 1) * 256;
+        const auto bytes = static_cast<std::size_t>(batch_size) * max_width * sizeof(std::int32_t);
+        maximum += ((bytes + 255) / 256 + 1) * 256;
     }
     return maximum;
 }
 
-void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
-                   const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
-                   PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
-                   WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+namespace {
+
+void gqa_attention_impl(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
+                        const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
+                        PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
+                        WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                        const Tensor* fused_gate, const Tensor* selected_column = nullptr) {
     constexpr const char* op = "gqa_attention";
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        envelope, scale, op);
     if (cache.read_indices.data != nullptr) {
-        if (q.ne[3] != 1 || cache.read_capacity == 0 ||
+        if (cache.read_capacity == 0 ||
             cache.read_indices.dtype != DType::I32 || cache.read_tables.dtype != DType::I32 ||
             cache.read_indices.ne[0] != cache.block_tables.ne[0] ||
-            cache.read_tables.ne[0] != cache.block_tables.ne[0]) {
+            cache.read_tables.ne[0] != cache.block_tables.ne[0] ||
+            cache.read_indices.ne[1] != cache.block_tables.ne[1] ||
+            cache.read_tables.ne[1] != cache.block_tables.ne[1]) {
             throw std::invalid_argument("gqa_attention: invalid chronological resident view");
         }
         auto remap_scope = workspace.scope();
         Tensor compact = workspace.alloc(DType::I32, {positions.ne[0], positions.ne[1]});
-        detail::gqa_remap_positions_launch(positions, cache.read_indices, compact, stream);
+        detail::gqa_remap_positions_launch(positions, cache.read_indices, kv_table_rows, compact, stream);
         cache.block_tables = cache.read_tables;
         cache.read_indices = Tensor{};
         cache.read_tables = Tensor{};
         const auto maximum = std::min(envelope.max_visible_keys, cache.read_capacity);
-        const GqaExecutionEnvelope bounded{
-            envelope.min_visible_keys == envelope.max_visible_keys ? maximum : 1U, maximum};
-        gqa_attention(q, k, v, compact, valid_columns, kv_table_rows, scale, cache, bounded,
-                      workspace, out, stream);
+        const GqaExecutionEnvelope bounded{1U, maximum};
+        gqa_attention_impl(q, k, v, compact, valid_columns, kv_table_rows, scale, cache, bounded,
+                           workspace, out, stream, fused_gate, selected_column);
         return;
     }
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
@@ -650,11 +663,55 @@ void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                     q.ne[1], cache.dtype, envelope, batch, width));
         detail::gqa_attention_small_t_launch(q, k, v, positions, valid_columns, kv_table_rows,
                                              scale, cache, envelope, 0, width, partial.acc,
-                                             partial.m, partial.l, out, stream);
+                                             partial.m, partial.l, out, stream, fused_gate, selected_column);
         return;
     }
     detail::gqa_attention_prompt_launch(q, k, v, positions, valid_columns, kv_table_rows, scale,
                                         cache, out, stream);
+}
+
+} // namespace
+
+void gqa_attention(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& positions,
+                   const Tensor& valid_columns, const Tensor& kv_table_rows, float scale,
+                   PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
+                   WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    gqa_attention_impl(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
+                       envelope, workspace, out, stream, nullptr);
+}
+
+void gqa_attention_gated(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& gate,
+                         const Tensor& positions, const Tensor& valid_columns,
+                         const Tensor& kv_table_rows, float scale, PagedKVBatchLayerView cache,
+                         GqaExecutionEnvelope envelope, WorkspaceArena& workspace, Tensor& out,
+                         cudaStream_t stream, const Tensor* selected_column) {
+    constexpr const char* op = "gqa_attention_gated";
+    if (gate.dtype != DType::BF16) {
+        throw std::invalid_argument("gqa_attention_gated: gate must be BF16");
+    }
+    require_shape(gate, q.ne[0], q.ne[1], q.ne[2], q.ne[3], op, "gate");
+    require_contiguous_nonnull(gate, op, "gate");
+    const Tensor* fused_gate = nullptr;
+#ifdef NINFER_VOLTA_BUILD
+    if (q.ne[1] == 6 && (q.ne[2] == 1 || q.ne[2] == 5 || q.ne[2] == 6) && q.ne[3] == 1 && cache.dtype == DType::I8 &&
+        cache.read_indices.data == nullptr && envelope.volta_long_attention) {
+        // MTP context profiles share one Graph executable. Keep its attention
+        // node count fixed across context ranges, including the staged merge.
+        fused_gate = &gate;
+    }
+#endif
+    if (selected_column != nullptr) {
+        const auto visible = envelope.max_visible_keys;
+        if (q.ne[2] != 5 || fused_gate == nullptr || (visible > 4096 && visible <= 65536) ||
+            valid_columns.data == nullptr || selected_column->dtype != DType::I32) {
+            throw std::invalid_argument("selected-column GQA requires TP4 masked W5 long INT8 attention");
+        }
+        require_shape(*selected_column, 1, 1, 1, 1, op, "selected column");
+        require_contiguous_nonnull(*selected_column, op, "selected column");
+    }
+    gqa_attention_impl(q, k, v, positions, valid_columns, kv_table_rows, scale, cache,
+                       envelope, workspace, out, stream, fused_gate, selected_column);
+    if (fused_gate == nullptr) { sigmoid_mul(gate, out, stream); }
 }
 
 void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
@@ -692,7 +749,7 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
     if (cache.read_indices.data != nullptr) {
         auto remap_scope = workspace.scope();
         Tensor compact = workspace.alloc(DType::I32, {positions.ne[0]});
-        detail::gqa_remap_positions_launch(positions, cache.read_indices, compact, stream);
+        detail::gqa_remap_positions_launch(positions, cache.read_indices, Tensor{}, compact, stream);
         PagedKVLayerView resident = cache;
         resident.block_table = cache.read_table.view({cache.block_table.ne[0]});
         resident.read_indices = Tensor{};

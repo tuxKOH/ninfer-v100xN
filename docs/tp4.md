@@ -4,6 +4,212 @@ The four-card results below belong to a separate NVLink host. Local V100X2 contr
 explicitly. QUASAR and the older official NVFP4/native FP8 measurements use different artifacts
 and draft windows; keep their results separate.
 
+## QUASAR Vision
+
+In source builds, `--vision --volta-fast-decode` enables the experimental language-model
+arithmetic for QUASAR Vision on TP2 and TP4 with None/MTP. The vision tower runs on the
+primary GPU or CPU. With complete INT8 KV, either encoder can be combined with
+`--volta-long-attention`. In the MTP stem, both TP4 embedding
+ranks receive the same Vision-composed BF16 input before they normalize and contract their
+respective slices.
+
+The image fixture uses 2,000 occupied tokens, 129 output tokens, MTP4 with the optimized
+proposal head, INT8 KV and greedy sampling. Decode counts the 128 outputs after the first token.
+
+| Execution | Regular decode | Fast decode, CUDA Graph | Fast decode, eager |
+| --- | ---: | ---: | ---: |
+| TP2 on two V100-SXM2 16 GB | 158.67 tok/s | 192.95 tok/s | 192.94 tok/s |
+| TP4 simulated on the same two V100s | | 73.59 tok/s | 86.77 tok/s |
+
+On both configurations, Graph and eager agree on all 129 fast-profile output IDs and on the
+drafted/accepted counts. Enabling the fast profile changes the TP2 output starting at token 53;
+model quality was unevaluated.
+
+The simulation used four independent model shards and streams on two GPUs with CUDA's
+host-staged transport. The test build allowed colocated ranks and increased the Graph budget
+to accommodate two ranks per GPU. Passing runs took 26–27 s each, including model load.
+On the native 4 × 16 GB NVLink host, TP4 with fast decode, long attention and GPU
+Vision starts at 262,144 context. The four-lane profile resolves 721,408 shared KV
+tokens with automatic sizing and completes four image requests. These are functional
+checks. [Hardware profiles](gui.md#按硬件生成配置).
+
+## QUASAR MTP4 against 1Cat 1.5.4
+
+Four V100-SXM2 16 GB cards with pairwise NV2, CUDA 12.8 and the existing 300 W limits.
+Both engines receive the same eight 8,192-token prompts and generate 1,536 tokens per
+request with greedy MTP4 and prefix reuse disabled. NInfer enables long attention and
+fast decode with CUDA Graphs. Rates count committed tokens while all eight requests decode.
+
+| Engine | Steady decode, tok/s | Full-batch decode, tok/s | Draft acceptance, whole wave |
+| --- | ---: | ---: | ---: |
+| NInfer development build | **1603.66 / 1604.99** | **1610.36 / 1611.62** | 85.26% |
+| 1Cat 1.5.4 | 1470.78 / 1483.20 | 1483.10 / 1493.50 | 81.18% |
+
+The steady rates use executor-round timestamps for NInfer and engine-core timestamps for
+1Cat. The full-batch rates include the edges of the eight-request decode interval. The
+engines use different activation/KV arithmetic, BF16 with INT8-G64 for NInfer and FP16
+with E4M3 KV for 1Cat. The rates use observed draft acceptance. GPQA was unevaluated.
+
+### Single-stream QUASAR MTP4
+
+On the same four GPUs, two greedy 512-output runs with resident draft IDs measure **377.14–377.15
+steady tok/s** at 2,048 occupied tokens and **312.21 tok/s** at 85,000 occupied tokens.
+The full decode intervals measure 379.61–379.62 and 312.79–313.23 tok/s, respectively.
+Both experimental profiles and the optimized MTP proposal head are enabled. The serial
+GDN replay control measures 359.06–359.32 and 303.55–304.45 steady tok/s at 2K and 85K.
+On the same prompts and hardware, 1Cat 1.5.4 measures 325.88–329.59 and 275.18–276.50
+steady tok/s with the FP16/E4M3 KV profile described above.
+
+The single-stream engine folds the GPU-licensed GDN prefix into an alternate state
+slot while MTP computes the next drafts. It adds 36.7 MiB of state per rank. The
+host swaps the committed slot after a full commit, folds from the old slot for a
+shortened stop, and discards the candidate on cancellation. Graph and eager match
+on the 85K state gate, including truncated commit, prefix resume, and cancellation
+followed by restart. The short-context MTP alignment computes attention for the
+selected query while appending every licensed K/V column. The TP4 input-norm
+handoff produces the BF16-rounded FP16 input directly for attention and GDN
+record projections. GDN control still consumes the BF16 activation. These changes
+retain all timed output IDs and MTP counters. The short single-stream verifier skips
+the online rescale when a split contains only one 32-key tile. It improves the 2K
+same-build control by 1.9% and preserves all 512 timed output IDs and speculative
+counters. The MTP schedule uses the alignment IDs already present on each rank
+and publishes the next drafts into their final rank-local buffers. This raises
+the 8K/C8 paired steady mean from 1599.75 to 1604.97 tok/s. All 12,288 output IDs
+and acceptance counters match the control. The current build passes the 85K
+Graph/eager state checks. The isolated attention change also passes the independent
+attention oracle. The earlier short-context attention grouping changes the 2K fixture at token 152 relative to the initial concurrency build. The 85K
+fixture retains its complete output and counters.
+
+The MTP input projection now sends its BF16 rank sum directly through the packet
+RMSNorm kernel, keeping the standalone norm's reduction order and rounding. Paired
+C1 means change from 375.79 to 376.23 tok/s at 2K and from 311.54 to 312.34 at 85K.
+The same build measures 1600.53 and 1603.50 tok/s steady at 8K/C8. Both C1 fixtures
+and all eight C8 continuations retain their complete output IDs and speculative
+counters. The collective oracle and actual-85K Graph/eager state checks pass.
+Model quality was unevaluated.
+
+The long TP4 verifier now shares each softmax merge across 128 output dimensions
+while preserving the ordered split sum and BF16 gate boundary. In consecutive
+paired 85K/C1 runs, steady decode rises from 311.65/311.39 to **312.34/312.83 tok/s**.
+The 8K/C8 repetitions measure 1601.56/1601.49 tok/s. All 512 C1 token IDs,
+12,288 C8 token IDs, and speculative counters match their respective controls.
+The attention oracle and actual-85K Graph/eager state checks pass.
+
+The TP4 width-five packet reduction and RMSNorm use five cooperating blocks
+per row on devices that support cooperative launch. Each block keeps its
+BF16 sums, and the last arriving block publishes the shared RMS multiplier.
+The paired steady means rise from 377.36 to **379.33 tok/s** at 2K/C1 and from
+312.35 to **313.63 tok/s** at 85K/C1. Two 8K/C8 repeats measure 1602.71 and
+1600.60 tok/s. All timed output IDs and MTP counts match the control. The
+collective oracle and 85K Graph/eager state checks pass.
+
+The TP4 single-column MTP MLP fuses its W8 gate and up projections with SwiGLU.
+It keeps the original FP32 accumulation and both BF16 projection rounding
+boundaries. The paired 2K steady mean moves from 378.88 to 379.47 tok/s. The
+85K pair measures 314.73 and 314.94 tok/s steady, with essentially equal full
+decode rates. The timed 512 token IDs and MTP counts match at both lengths.
+The W8 operator oracle and the 85K Graph/eager state gate pass.
+
+The width-five TP4 packet RMSNorm reads all three inbound rank mailboxes
+concurrently, then sums in the same FP32 rank order before the BF16 cast.
+Paired 2K/C1 runs measure 380.76 and 380.89 tok/s steady before the change,
+and 382.52 and 381.60 after it. The 85K/C1 pair measures 315.46 and 316.28
+tok/s steady. All 512 output IDs and MTP counts match for each length.
+The retained route passes the actual-85K Graph/eager, prefix, partial commit,
+and cancellation checks.
+
+For a single-request TP4 MTP4 engine with both experimental profiles, the Q4
+draft head exchanges the four shard winners inside its final reduction. Each
+rank uses the original global row order for ties and maps the winning row to
+its token ID. Paired steady decode rises from 381.40/381.97 to
+**383.92/383.99 tok/s** at 2K/C1 and from 315.97 to **316.72 tok/s** at 85K/C1.
+All 512 fixture IDs and MTP counts match. Four-rank tie/mapping and changed-input
+Graph tests pass, along with the actual-85K Graph/eager state checks.
+
+The TP4 width-five packet RMSNorm also loads its existing BF16 norm weights
+before polling the incoming packets. With the proposal exchange enabled, the
+paired steady decode increases from 382.23/382.65 to **384.88/384.64 tok/s** at
+2K/C1, and from 317.44 to **317.80 tok/s** at 85K/C1. Both lengths retain the
+512 fixture IDs and MTP counts, and the published NVFP4 projection/norm oracle
+and actual-85K Graph/eager state checks pass.
+
+The fast TP4 GDN width-five projection assigns the four-tap convolution
+of each token to separate warps within the same projection block. It reads
+the same BF16-rounded projected history and keeps the convolution FMA order.
+Paired steady decode improves from 384.38/385.19 to **386.42/386.90 tok/s** at
+2K/C1, and from 317.74 to **319.77 tok/s** at 85K/C1. All 512 fixture IDs and
+MTP counts match at both lengths. The GDN FP64/composed projection and record
+checks and the actual-85K Graph/eager state checks pass.
+
+The same single-request profile uses the W8 verifier's final tile reduction
+to exchange the five column winners across four ranks. Scores keep the BF16
+logit boundary and lower global token ID breaks ties. In paired runs, steady
+2K/C1 decode moves from 386.03/386.83 to **387.36/387.22 tok/s**, and 85K/C1
+from 319.38 to **319.80 tok/s**. The 512 output IDs and MTP counts match at both
+lengths. The four-rank tie, vocabulary-boundary and changed-input Graph test
+passes, as do the actual-85K Graph/eager state checks.
+
+In the same TP4 single-request profile, the GDN input projection consumes
+the previous MLP down projection's four-rank packets in one cooperative
+launch. It retains the ordered FP32 rank sum, BF16 residual and normalized
+values, and the FP16 input image used by the projection. Paired steady decode
+moves from 384.82 to **391.56 tok/s** at 2K/C1 and from 319.48 to
+**322.67 tok/s** at 85K/C1. Both 512-token sequences and MTP counts match.
+The four-rank projection check and actual-85K Graph/eager, prefix, partial
+commit, cancellation and restart checks pass.
+
+The same single-request verifier also fuses the mixer-output packet sum and
+RMSNorm with the local MLP gate/up projection. The projection consumes the
+original BF16-rounded FP16 norm image. Paired steady decode rises from 389.42
+to **392.16 tok/s** at 2K and from 322.55 to **323.47 tok/s** at 85K.
+The 512 output IDs and MTP counts match both controls. The four-rank FP64
+SwiGLU oracle, changed-input Graph replay, and actual-85K Graph/eager state
+checks pass.
+
+Single-column MTP attention also merges the split output and sigmoid gate in
+one launch. At long contexts it uses the same ordered merge as the five-column
+verifier. Paired steady decode moves from 392.36 to **392.55 tok/s** at 2K/C1
+and from 323.51 to **324.15 tok/s** at 85K/C1. The two 512-token continuations
+and their MTP counters match. The GQA operator oracle and actual-85K Graph/eager,
+prefix, partial commit, cancellation and restart checks pass.
+
+#### 2K direct-response code fixture
+
+Four NVLink-connected V100-SXM2 16 GB GPUs run the same 2,048 prompt IDs with
+greedy sampling, one request, and a 512-token output budget. NInfer uses QUASAR
+v3, INT8-G64 KV, the optimized MTP proposal head and both Volta profiles.
+1Cat 1.5.4 uses FP16 activations and INT8 per-token-head KV for MTP4, and
+E4M3 KV for DFlash2. Rates count the 511 output tokens after the first. NInfer
+includes state commit in its decode timing. 1Cat uses engine-core timestamps.
+
+| Engine and draft backend | Decode, tok/s | Accepted / drafted |
+| --- | ---: | ---: |
+| NInfer MTP4 | 409.13–410.76, mean 409.99 | 384 / 507 |
+| NInfer MTP5 | 417.72–417.88, mean 417.80 | 397 / 567 |
+| 1Cat 1.5.4 MTP4 | 324.95 | 386 / 508 |
+| 1Cat 1.5.4 DFlash2, seven drafts | 405.94–408.40, mean 407.02 | 419 / 679 |
+
+Short TP4 five-column attention reuses each KV tile's page address and skips
+empty split slots. The merge shares softmax statistics across 128 output
+dimensions. The published five-column RMSNorm polls all three peer packs
+together and sums in rank order. These changes preserve the FP32 reduction
+order and BF16 output boundary. Four MTP4 runs move from a paired mean of
+399.56 to 404.54 tok/s with all 512 output IDs and all draft counts preserved.
+The independent attention and four-rank projection/RMSNorm oracles pass.
+Each NInfer draft width matches its own eager output and counters. The 85K
+MTP4 run measures 322.34 tok/s and retains all output IDs and counters of the
+saved control. The two engines use different KV and activation arithmetic.
+
+The five-column GDN verifier now computes the BF16 control projection in the
+RMSNorm blocks after the grid barrier, while the other blocks project and record
+the NVFP4 channels. This removes a separate control launch from each fused GDN
+layer. The paired MTP4 mean increases from 404.98 to 409.99 tok/s (+1.24%).
+All 512 output IDs, all 127 rounds, and both draft counters match the control.
+Every timed MTP4 run exceeds the recorded 1Cat DFlash2 range for this fixture.
+The independent FP64 control oracle and the four-rank 85K Graph/eager replay,
+partial-commit, and cancellation checks pass. A separate 85K run measures
+326.55 tok/s and retains all output IDs and draft counters of the preceding build.
+
 ## v0.2.1: QUASAR concurrent decode
 
 QUASAR TP4 Text/MTP4 now has qualified C2/C4/C8 batched projections, packet/norm handoff,
@@ -29,7 +235,7 @@ For the benchmark's bounded concurrency configuration:
 requests require queueing at this capacity. Increase `--kv-capacity` only within available
 VRAM; `--kv-capacity auto` resolves capacity at startup. Cold long prefills also stagger
 decode readiness even when there is enough KV. Both numerical flags remain default-off;
-this command opts in and can change generated outputs. TP4 Vision/DFlash remain unsupported.
+this command enables both and can change generated outputs.
 
 ### 1Cat 1.5.2: complete-code MTP4 comparison (2026-11-08)
 
@@ -778,7 +984,7 @@ output head and MTP stem remain BF16. The result is 31.30 GB (decimal). Its iden
 See the [native artifact contract](maintainer/qwen3.8-27b-artifact.md#native-block-128-fp8-textmtp-package).
 
 The selected TP4 domain is Qwen3.8-27B official NVFP4, QUASAR NVFP4 and native FP8 Text/MTP
-on SM70. Native FP8 requires TP4; all three TP4 routes exclude Vision and DFlash. The older
+on SM70. Native FP8 requires TP4. Experimental TP4 Vision uses QUASAR NVFP4 with None or MTP. The older
 official NVFP4/native FP8 graph/eager, MTP commit, prefix-cache, HTTP and occupancy/capacity
 measurements in this section were obtained on the separate four-card host.
 The existing TP2 and 1Cat tables above are not relabeled as TP4 measurements.

@@ -564,6 +564,10 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
         out.enable_thinking = get_bool(body, "enable_thinking", false);
     }
     parse_openai_reasoning_effort(body, out);
+    if (const auto budget = get_int(body, "thinking_budget")) {
+        if (*budget <= 0) { bad_request("thinking_budget must be positive", "thinking_budget"); }
+        out.thinking_budget = static_cast<std::uint32_t>(*budget);
+    }
     out.preserve_thinking = parse_openai_preserve_thinking(body);
 
     std::optional<int> max_tokens = get_int(body, "max_completion_tokens");

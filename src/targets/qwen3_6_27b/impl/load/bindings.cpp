@@ -5,6 +5,7 @@
 #include "ops/common/split_launch.h"
 #include "ops/linear/fp8/fp8_prepack_sm70.h"
 #include "ops/linear/nvfp4/nvfp4_prepack_sm70.h"
+#include "ops/linear/q4/q4_launch.h"
 #include "ops/linear/w8/w8_prepack_sm70.h"
 #endif
 #include "targets/qwen3_6_27b/impl/config.h"
@@ -648,11 +649,15 @@ ShardMapping shard_mapping(std::string_view object, int tp, const TextConfig& co
         return {};
     }
 
-    // DFlash2 is a compact draft model whose hidden state is replicated on both TP ranks.
-    // The primary rank runs proposal generation while target verification remains the normal
-    // split Qwen path; keeping the draft payload replicated avoids inventing a second shard
-    // geometry for its selector/codebooks and costs less than one Q4 target layer per rank.
-    if (object.find("dflash/") != std::string_view::npos) { return {}; }
+    if (object.starts_with("dflash/")) {
+        if (tp == 4 && profile == WeightsProfile::Qwen38QuasarNvfp4 &&
+            (ends("/mlp/gate_up") || ends("/mlp/down"))) {
+            const std::uint64_t rows = ends("/mlp/gate_up") ? 34816 : 5120;
+            append_vocab_rows(plan, rows, tp, object);
+            return by_rows(std::move(plan));
+        }
+        return {};
+    }
 
     // GDN depthwise conv1d weight: channel-split, NOT replicated.
     //
@@ -932,7 +937,8 @@ ShardPlan plan_for(std::string_view object, int tp, const TextConfig& config,
 }
 
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_profile,
-                               qwen3_6::StartupFeatures features, int tp, int pp) {
+                               qwen3_6::StartupFeatures features, int tp, int pp,
+                               bool map_single_embedding) {
     if (tp != 1 && tp != 2 && tp != 4) {
         throw std::invalid_argument("qwen3_6_27b: tp must be 1, 2 or 4");
     }
@@ -951,15 +957,15 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         throw std::invalid_argument("PP2 currently supports Qwen3.8 NVFP4/QUASAR Text/None/MTP only");
     }
     const bool single_quasar = quasar && tp == 1 && pp == 1;
-    if (single_quasar && (features.vision || features.dflash())) {
-        throw std::invalid_argument("single-GPU QUASAR supports Text with None or MTP");
+    if (single_quasar && (features.dflash() ||
+                          (features.vision && features.vision_device != VisionDevice::Cpu))) {
+        throw std::invalid_argument("single-GPU QUASAR supports None/MTP with optional CPU Vision");
     }
-    if (tp == 4 && features.vision) {
-        throw std::invalid_argument("qwen3_6_27b: TP4 does not support Vision");
+    if (tp == 4 && features.vision && !quasar) {
+        throw std::invalid_argument("TP4 Vision requires QUASAR NVFP4");
     }
-    if (features.volta_fast_decode && (!quasar || (tp != 1 && tp != 2 && tp != 4) || pp != 1 ||
-                                       features.vision || (features.dflash() && tp != 2))) {
-        throw std::invalid_argument("volta_fast_decode requires QUASAR SM70 TP1/TP2/TP4 Text/None/MTP, or TP2 Text/DFlash");
+    if (features.volta_fast_decode && (!quasar || pp != 1)) {
+        throw std::invalid_argument("volta_fast_decode requires QUASAR SM70 TP1/TP2/TP4 PP1");
     }
     if (native_fp8 && (tp != 4 || features.vision || features.dflash())) {
         throw std::invalid_argument("qwen3.8-27b/fp8 supports TP4 Text/MTP only");
@@ -968,8 +974,8 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     if (quasar) { throw std::invalid_argument("QUASAR currently requires SM70"); }
     if (tp == 4 || native_fp8) { throw std::invalid_argument("27B TP4 currently requires SM70"); }
 #endif
-    if (tp == 4 && features.dflash()) {
-        throw std::invalid_argument("qwen3_6_27b: TP4 does not support DFlash");
+    if (tp == 4 && features.dflash() && !quasar) {
+        throw std::invalid_argument("TP4 DFlash2 requires QUASAR NVFP4");
     }
     // The binder's arena count and the shard map's device count are two halves of one decision.
     // If they disagree, nothing downstream notices: a tp2 map on a one-device binder would place
@@ -1035,7 +1041,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     // Both target and MTP gather only the requested W8 vocabulary rows.
     out.token_embedding = {
         .object = artifact::bind_tensor(binder, "text/token_embedding", vocabulary_format,
-                                        {248320, 5120}, single_quasar
+                                        {248320, 5120}, single_quasar && map_single_embedding
                                             ? artifact::TensorPlacement::MappedHost
                                             : artifact::TensorPlacement::Device),
         .format = vocabulary_format,
@@ -1114,7 +1120,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         out.dflash.projection_format = (weights_profile == WeightsProfile::Qwen38Nvfp4 || quasar)
                                             ? NumericFormat::W8G32_F16S : NumericFormat::BF16;
         const artifact::TensorPlacement dflash_placement =
-            features.dflash() ? artifact::TensorPlacement::Device
+            features.dflash() ? artifact::TensorPlacement::PrimaryDevice
                                : artifact::TensorPlacement::ValidateOnly;
         const auto bind_dflash = [&](std::string_view name,
                                      std::initializer_list<std::uint64_t> shape) {
@@ -1122,9 +1128,11 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
                                          dflash_placement);
         };
         const auto bind_projection = [&](std::string_view name,
-                                          std::initializer_list<std::uint64_t> shape) {
+                                          std::initializer_list<std::uint64_t> shape,
+                                          bool split_rows = false) {
             return artifact::bind_tensor(binder, name, out.dflash.projection_format, shape,
-                                         dflash_placement);
+                tp == 4 && features.dflash() && split_rows ? artifact::TensorPlacement::Device
+                                                          : dflash_placement);
         };
         out.dflash.feature_projection = bind_projection("dflash/feature_projection", {5120, 25600});
         out.dflash.context_norm       = bind_dflash("dflash/context_norm", {5120});
@@ -1137,8 +1145,8 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
             target.key_norm = bind_dflash(prefix + "attention/key_norm", {128});
             target.attention_output = bind_projection(prefix + "attention/output", {5120, 4096});
             target.post_attention_norm = bind_dflash(prefix + "post_attention_norm", {5120});
-            target.gate_up = bind_projection(prefix + "mlp/gate_up", {34816, 5120});
-            target.down = bind_projection(prefix + "mlp/down", {5120, 17408});
+            target.gate_up = bind_projection(prefix + "mlp/gate_up", {34816, 5120}, true);
+            target.down = bind_projection(prefix + "mlp/down", {5120, 17408}, true);
             target.attention_conv_base_kernel = bind_dflash(
                 prefix + "attention_conv/base_kernel", {5120, 2, 2});
             target.attention_conv_kernel_projection = bind_dflash(
@@ -1158,8 +1166,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
 
     const artifact::TensorPlacement vision_placement =
         features.vision ? (features.vision_device == VisionDevice::Cpu ? artifact::TensorPlacement::Host
-                                 : tp == 2 ? artifact::TensorPlacement::PrimaryDevice
-                                   : artifact::TensorPlacement::Device)
+                                 : artifact::TensorPlacement::PrimaryDevice)
                         : artifact::TensorPlacement::ValidateOnly;
     if (ggml_k) {
         binder.validate_unconsumed_matching("vision/gguf/");
@@ -1303,6 +1310,11 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
         proposal.head =
             artifact::materialized_weight(backing, plan.draft_head, plan.draft_format,
                                           draft_rows, 5120, device);
+#ifdef NINFER_VOLTA_BUILD
+        if (tp == 4 && plan.features.volta_fast_decode && proposal.head.qtype == QType::Q4G64_F16S) {
+            ::ninfer::ops::detail::q4_prepack_proposal_sm70(proposal.head);
+        }
+#endif
         // Replicated: the winning index comes from a GLOBAL argmax over the allgathered proposal
         // logits and can name a row in either half.
         proposal.token_ids = artifact::materialized_tensor(backing, plan.draft_head_token_ids,
@@ -1372,8 +1384,26 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
                                                        NumericFormat::BF16, {5120}, device);
     }
 
-    if (plan.features.dflash()) {
+    if (plan.features.dflash() && (device == 0 || tp == 4)) {
         auto& draft = runtime.dflash.emplace();
+        const int mlp_shards = tp == 4 ? 4 : 1;
+        for (std::size_t layer = 0; layer < draft.layers.size(); ++layer) {
+            const auto& source = plan.dflash.layers[layer];
+            auto& target = draft.layers[layer];
+            target.gate_up = artifact::materialized_weight(backing, source.gate_up,
+                plan.dflash.projection_format, 34816 / mlp_shards, 5120, device);
+            target.down = artifact::materialized_weight(backing, source.down,
+                plan.dflash.projection_format, 5120 / mlp_shards, 17408, device);
+#ifdef NINFER_VOLTA_BUILD
+            if (target.gate_up.qtype == QType::W8G32_F16S) {
+                target.gate_up.w8_dflash_projection = true;
+                target.down.w8_dflash_projection = true;
+                ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.gate_up);
+                ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.down);
+            }
+#endif
+        }
+        if (device != 0) { return; }
         draft.feature_projection = artifact::materialized_weight(
             backing, plan.dflash.feature_projection, plan.dflash.projection_format, 5120, 25600, device);
 #ifdef NINFER_VOLTA_BUILD
@@ -1402,10 +1432,6 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
                 backing, source.attention_output, plan.dflash.projection_format, 5120, 4096, device);
             target.post_attention_norm = artifact::materialized_tensor(
                 backing, source.post_attention_norm, NumericFormat::BF16, {5120}, device);
-            target.gate_up = artifact::materialized_weight(backing, source.gate_up,
-                                                            plan.dflash.projection_format, 34816, 5120, device);
-            target.down = artifact::materialized_weight(backing, source.down,
-                                                        plan.dflash.projection_format, 5120, 17408, device);
 #ifdef NINFER_VOLTA_BUILD
             if (target.query.qtype == QType::W8G32_F16S) {
                 // Q is disjoint from the K/V row views in the same artifact parent.
@@ -1415,10 +1441,6 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
                 ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.query);
                 target.attention_output.w8_dflash_projection = true;
                 ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.attention_output);
-                target.gate_up.w8_dflash_projection = true;
-                ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.gate_up);
-                target.down.w8_dflash_projection = true;
-                ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.down);
             }
 #endif
             target.attention_conv_base_kernel = artifact::materialized_tensor(

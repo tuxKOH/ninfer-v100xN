@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/allreduce.h"
 
 #include <cuda_runtime.h>
 
@@ -21,5 +22,14 @@ namespace ninfer::ops {
 void proposal_argmax(const Tensor& x, const Weight& weight, Tensor& scratch,
                      Tensor& scores, Tensor& indices, WorkspaceArena& workspace,
                      std::int32_t valid_rows, int device_sm, cudaStream_t stream);
+
+// Four coalesced Q4 quarter heads on SM70, one query column. Each rank
+// receives the same token ID, comparing FP32 scores and breaking ties by the
+// original global row before mapping the winner. Returns false on unsupported
+// weight/transport geometry. Workspaces and vote storage belong to the caller.
+bool try_proposal_argmax_tp4_packet(std::span<const Tensor> input,
+    std::span<const Weight> heads, std::span<const std::int32_t* const> id_maps,
+    std::span<const Tensor> tokens, std::span<WorkspaceArena* const> workspace,
+    const ExecutionContext& ec, const PeerEvents& events);
 
 } // namespace ninfer::ops

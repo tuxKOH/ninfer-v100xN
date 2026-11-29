@@ -17,6 +17,7 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeAccept     = 2,
     kSamplePurposeSpeculativeCorrection = 3,
     kSamplePurposeSpeculativeBonus      = 4,
+    kSamplePurposeDraftProposal          = 5,
 };
 
 // Device-resident sampling parameters. token_counts is an optional device I32
@@ -30,6 +31,12 @@ struct SamplingConfig {
     float frequency_penalty    = 0.0f;
     unsigned long long seed    = 0;
     std::int32_t* token_counts = nullptr; // device [token_domain] i32, or null
+    std::int32_t forced_token_plus_one = 0; // nonzero encodes one in-domain forced output token
+};
+
+struct SparseDraftDistribution {
+    Tensor ids;
+    Tensor probabilities;
 };
 
 // Caller-owned transient capacity for every parallel sampling-lane count in the inclusive
@@ -45,6 +52,8 @@ struct SamplingConfig {
  * [physical_rows,B], `out` and `logical_positions` are contiguous I32 [B], and only vocabulary
  * rows v in [0,token_domain) participate. `configs` is a device-resident contiguous
  * SamplingConfig[B] array. Greedy and stochastic rows may coexist in one invocation.
+ * A nonzero forced_token_plus_one selects that vocabulary token directly and updates its
+ * occurrence count once when the caller supplies a count array.
  *
  * For row b with configs[b].temperature<=0:
  *

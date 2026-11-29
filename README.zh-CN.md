@@ -19,18 +19,42 @@ Graph/eager 状态检查已通过。Split-D 和实验数值路径可能改变输
 面向 **双卡 Tesla V100-SXM2 16 GB** 的 Qwen3.8-27B 单请求推理，CUDA 12.8 / SM70。
 本机使用 SXM2 转 PCIe，已启用 PCIe P2P，**没有 NVLink**。
 主推 **QUASAR NVFP4 v3**，采用 TP2、INT8 group-64 KV 和 CUDA Graphs。
-默认纯文本启动不加载视觉权重；可开启 TP2 图片/视频，复用同一模型文件。GUI/TUI 均提供默认关闭的视觉开关。
+同一份 QUASAR 文件可在 TP2 和实验性 TP4 上处理图片与视频。GUI/TUI 的视觉和 Fast Decode 开关均默认关闭。
+[视觉验证](docs/tp4.md#quasar-vision)。
 
 维护者个人实际体验是跟 FP8 一档的。作者公布的源模型 GPQA-D 为 90.91%，BF16 为
 91.41%；AIME'26 两者均为 100%。这些是外部源模型成绩，不是本机转换后的质量分数，
 也不代表数学无损。[公开来源、独立对比和限制](docs/model-quality.md)。
 
+## xhigh 思考代码解码
+
+同一台四卡 NVLink 主机，V100-SXM2 16 GB 每卡限额 300 W，QUASAR NVFP4 单请求。
+两个引擎使用相同的输入 token IDs 和采样参数。
+
+| 路线 | 2K decode（tok/s） | 85K decode（tok/s） |
+|---|---:|---:|
+| NInfer TP2 MTP3 | 132.78 | 99.19 |
+| NInfer TP2 MTP4 | 147.52 | 117.12 |
+| NInfer TP2 DFlash2 / 7 | 113.63 | 87.74 |
+| NInfer TP4 MTP3 | 193.11 | 142.48 |
+| NInfer TP4 MTP4 | 220.24 | 193.89 |
+| NInfer TP4 DFlash2 / 7 | **252.66** | **219.34** |
+| NInfer TP4 DSpine / 15（实验性） | 94.00 | 78.40 |
+| 1Cat 1.5.4 TP4 MTP3 | 183.35 | 152.09 |
+| 1Cat 1.5.4 TP4 MTP4 | 167.34 | 158.23 |
+| 1Cat 1.5.4 TP4 DFlash2 / 7 | 233.87 | 167.35 |
+
+全部样本在思考阶段耗尽 4096 个输出 token。DFlash2 使用 7 个草稿时，
+NInfer 在这组任务的 2K、85K 解码速度分别高 8.0%、31.1%。两套引擎采用不同的 KV 格式和验证算术。
+[接受率与测量方法](docs/performance.md#tp2-and-tp4-xhigh-coding-decode).
+
 ## v0.2.2 · 单张 16 GB V100 运行 QUASAR
 
 单张 V100-SXM2 16 GB 支持 QUASAR NVFP4 纯文本 MTP4。同一份 85,000-token 代码输入上，
-冷 prefill 从单卡开发初版的 **374.5 提高到 939.0 tok/s**，首字后的已提交 decode 从 **87.4 提高到 113.9 tok/s**。
-GPU 保留 9,472-token 窗口，从主存检索历史 KV。近似检索和实验数值路径会改变输出，长上下文质量尚未评测。
-[单卡启动参数](docs/prebuilt.md#single-v100-16-gb)
+v0.2.2 发布构建测得冷 prefill **951.5 tok/s**，首字后的已提交 decode **113.8 tok/s**。
+GPU 保留 9,472-token 窗口，从主存检索历史 KV。相同窗口和 prefill chunk 下，较早的开发版测得
+decode **91.0 tok/s**。近似检索和实验数值路径可能改变输出，该 RAM-KV 配置的质量尚未评测。
+[测量结果](docs/performance.md#v022-single-v100-16-gb) · [单卡启动参数](docs/prebuilt.md#single-v100-16-gb)
 
 ## v0.2.1：双卡 / 四卡并发与服务修复
 
@@ -258,7 +282,8 @@ env LD_LIBRARY_PATH="$PWD/build/_deps/install/lib:/usr/local/cuda-12.8/lib64${LD
 ```
 
 DFlash7 改成容量 98304、chunk 1024、`--spec dflash --draft-tokens 7`，去掉
-`--lm-head-draft`。输出上限仍受剩余上下文限制。
+`--lm-head-draft`。QUASAR 支持 TP2 和实验性 TP4。两者均可开启默认关闭的长注意力和
+快速解码选项，选项会影响输出和草稿接受率。输出上限受剩余上下文限制。
 CLI 用 `build-v100/apps/ninfer`，相同推理参数加 `--prompt TEXT --max-new N`。
 多卡主机可用 `--tp 2 --devices 4,6` 选其中两张；设置
 `CUDA_VISIBLE_DEVICES=4,6` 后设备会重编号，此时填 `0,1`。

@@ -123,9 +123,14 @@ treating packed W8 storage as a BF16 tensor. The source convolution descriptor `
 becomes the execution ne0-fast `[5120,2,2]` channel/tap/side view without transposing bytes.
 Source alias identities and the fixed DFlash2 configuration are validated before binding.
 
-At TP2 the drafter is replicated on both ranks, proposals execute on rank 0, and the target
-verification uses the same TP2 Engine route as MTP. DFlash and MTP are mutually exclusive, as
-are DFlash and Vision. Ordinary/MTP startup does not materialize the DFlash weights. The exact
+The draft attention and selector reside on rank 0. At experimental QUASAR TP4, each rank
+materializes disjoint output rows of the ten draft MLP matrices. Each projection writes a
+rank-local BF16 shard. The direct NVLink route reads the input from rank 0 and gathers
+the completed shards on rank 0, with stream events protecting their lifetimes. The staged
+route uses CUDA copies. All ranks project their vocabulary shards and verify the proposals.
+The TP4 configuration serves one active request. DFlash is mutually exclusive with MTP and
+Vision. Ordinary/MTP startup skips
+DFlash weight materialization. The exact
 payload/startup test independently compares every projected object against its complete source
 file range; W8 and BF16 Ops retain their independent mathematical oracle qualification.
 
@@ -167,10 +172,10 @@ retain the original FP32 SIMT accumulation association; three through eight-colu
 four-partition QPN association, and wider calls decode the same packed planes into the Volta
 MMA staging tiles. No second resident weight copy or request-time repacking is added.
 
-The trial admits SM70 TP2 Text/None/MTP/DFlash, TP2 image/video Vision with None/MTP,
-experimental TP4 Text/None/MTP, and experimental TP1/PP2 Text/None/MTP. Standalone TP1 is
-rejected. TP4 excludes Vision, DFlash and both experimental decode switches. Vision excludes
-DFlash, PP2 and both experimental decode switches. Its 333 stored Vision objects (295,711,648
+QUASAR admits SM70 TP1 Text/None/MTP, TP2 Text/None/MTP/DFlash, TP2 Vision/None/MTP,
+experimental TP4 Text/None/MTP/DFlash and Vision/None/MTP, and experimental PP2 Text/None/MTP. Fast decode
+admits TP2/TP4 Vision. Long attention admits TP2 Vision with complete INT8 KV.
+The 333 stored Vision objects (295,711,648
 bytes) are uploaded only to the primary device when enabled; Text-only loading validates
 them without allocating GPU storage. The same published v3 file supports both startup modes;
 no second download or conversion is required. Vision weights come from the converter's official
@@ -179,13 +184,14 @@ complete immutable parents: layers 0..31 reside on the second device, layers 32.
 and output/MTP on the primary; token embedding is replicated. No TP shard repacking
 or new quantization is performed. See the [runtime ownership contract](concurrent-inference-architecture.md#121-single-request-pp2-experiment).
 The 66 stored
-DFlash2 objects retain W8 projections and BF16 auxiliaries, use the same text-only TP2 runtime
-as the official v3 package, and become resident only when DFlash is selected. MTP and DFlash
+DFlash2 objects retain W8 projections and BF16 auxiliaries. DFlash startup loads these
+according to the placement above. TP2 and experimental TP4 shard the target and vocabulary
+projection across all participating devices. MTP and DFlash
 are mutually exclusive; the DFlash window is at most seven.
 The host-only `ninfer_quasar_load_plan_test` checks every NVFP4 parent's original file range,
-all 256 exact FP32 scale pairs, TP2/TP4 None/MTP placement, TP2 DFlash residency,
+all 256 exact FP32 scale pairs, TP2/TP4 None/MTP placement and DFlash residency,
 per-rank vocabulary/proposal-head placement and zero Vision objects uploaded in Text mode.
-It also checks TP4 Vision/DFlash/fast-decode rejection and TP2 Vision placement. Removing the
+It also checks TP2/TP4 Vision placement with fast decode and rejects incompatible startup combinations. Removing the
 Vision disk payload would not reduce the text-only profile's GPU memory. The public-Engine state gate and trial
 measurements are separate evidence; neither proves BF16-equivalent model quality.
 

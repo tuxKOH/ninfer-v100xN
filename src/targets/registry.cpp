@@ -7,6 +7,7 @@
 #include "runtime/engine/kv_capacity.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -60,6 +61,24 @@ void validate_options(const EngineOptions& options) {
     }
     if (options.media_preprocess_threads > 64) {
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
+    }
+    if (options.esp_projection) {
+        const auto& projection = *options.esp_projection;
+        if (!(projection.strength > 0 && projection.strength <= 1) ||
+            projection.directions.size() != EspProjection::value_count) {
+            throw std::invalid_argument("ESP requires strength in (0,1] and 41 rows of 5120 directions");
+        }
+        for (std::size_t offset = 0; offset < projection.directions.size();
+             offset += EspProjection::hidden_size) {
+            double squared_norm = 0;
+            for (int j = 0; j < EspProjection::hidden_size; ++j) {
+                const double value = projection.directions[offset + j];
+                squared_norm += value * value;
+            }
+            if (!(std::abs(squared_norm - 1.0) <= 1e-4)) {
+                throw std::invalid_argument("ESP directions must be finite unit vectors");
+            }
+        }
     }
 }
 
@@ -288,6 +307,19 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
     artifact::Reader reader = image ? artifact::Reader(std::move(image))
                                    : artifact::Reader(options.artifact_path);
     const auto& identity = reader.identity();
+    if (options.esp_projection &&
+        (identity.model_id != Qwen3_6_27B::qwen3_8_model_id ||
+         identity.weights_id != "quasar-nvfp4" || execution.primary().sm() != 70 ||
+         (options.tp != 2 && options.tp != 4) || options.pp != 1 ||
+         options.max_concurrency != 1 ||
+         options.enable_vision || options.ram_kv.gpu_tokens != 0 ||
+         options.speculative.backend == SpeculativeBackend::DFlash ||
+         options.rope_mode != RopeMode::Native || options.volta_fast_decode ||
+         options.volta_long_attention)) {
+        throw std::invalid_argument(
+            "ESP requires SM70 QUASAR v3 TP2/TP4, concurrency 1, Text/None or MTP, "
+            "native RoPE, complete GPU KV and standard attention/decode");
+    }
     if (identity.model_id == Qwen3_6_27B::model_id) {
         return construct_registered<Qwen3_6_27B, LoadedQwen3_6_27B, Qwen3_6_27BInstance>(
             options, execution, reader, load_start, Qwen3_6_27B::target_key);

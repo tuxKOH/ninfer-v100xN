@@ -4,6 +4,7 @@
 #include "targets/qwen3_6/impl/runtime/workspace_recipe.h"
 
 #include "core/nvtx.h"
+#include <cstdlib>
 #include "targets/qwen3_6/impl/runtime/visual_scatter.h"
 #include "targets/qwen3_6/impl/runtime/vision_context.h"
 #include <ninfer/targets/qwen3_6/vision_control.h>
@@ -27,6 +28,7 @@
 #include "ninfer/ops/position.h"
 #include "ninfer/ops/proposal_argmax.h"
 #include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/residual_projection.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/scatter.h"
@@ -325,13 +327,8 @@ void TextContext::bind() {
             }
             const auto& peer_proposal = *tp_[peer_index].weights->optimized_proposal;
             proposal_head_peer_[peer_index] = &peer_proposal.head;
-            // `draft_head_token_ids` is REPLICATED, so this is the peer's own device copy of
-            // the whole [131072] map, not a 65536-entry slice. Rank 1's copy
-            // is DEAD STORAGE in this build: the remap runs where the argmax runs, which is rank
-            // 0. It is bound anyway, and its presence checked below, because that check is what
-            // proves the loader actually replicated the map rather than sharding it -- 512 KiB
-            // against a ~400 MiB draft head, and the alternative is a loader special case whose
-            // only effect would be to make the placement asymmetric.
+            // Every rank binds the full, replicated [131072] token map. The direct
+            // TP4 proposal exchange uses its own copy to map its shard winner.
             proposal_head_ids_peer_[peer_index] =
                 static_cast<const std::int32_t*>(peer_proposal.token_ids.data);
         }
@@ -1158,6 +1155,7 @@ void TextContext::pipeline_prefill_layers(Tensor& x, const Tensor& positions,
                        *peer.io, *peer.prefill_hidden, prefill_chunk_, text_kv_base_, {}, peer.batch_kv);
     stage.set_linear_state_slots(linear_state_current_slot_, linear_state_rewrite_checkpoint_slot_);
     stage.set_retrieval_query_capture(capture_retrieval_query_);
+    stage.set_retrieval_lane(retrieval_lane_);
     stage.active_cache_positions_ = &peer_positions;
     stage.active_rope_positions_ = &peer_rope;
     stage.active_gqa_envelope_ = &envelope;
@@ -1699,7 +1697,8 @@ const Tensor& TextContext::rank_linear_state_slots(int rank) const {
 void TextContext::attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecutionDevices>& w, std::array<Tensor, kMaximumExecutionDevices>& x,
                                int fidx, Phase ph, const std::array<Tensor, kMaximumExecutionDevices>& staging,
                               const ops::ReplicatedRmsNorm* norm,
-                              const std::array<Tensor, kMaximumExecutionDevices>* normalized_input) {
+                              const std::array<Tensor, kMaximumExecutionDevices>* normalized_input,
+                              const std::array<Tensor, kMaximumExecutionDevices>& rope_images) {
     const ExecutionContext& execution = ec();
     const int T                       = x[0].ne[1];
     if (active_gqa_envelope_ == nullptr) {
@@ -1752,17 +1751,23 @@ void TextContext::attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecu
         cudaStream_t s      = stream_for(rank);
         const Tensor& cache = rank_cache_positions(rank);
         const Tensor& rope  = rank_rope_positions(rank);
-        ops::rmsnorm(q[r], *w[r]->q_norm, kCfg.rms_eps, true, qn[r], s);
-        ops::rmsnorm(k[r], *w[r]->k_norm, kCfg.rms_eps, true, kn[r], s);
+        Tensor rope_for_op = active_sequence_batch_ != 0 ? rope.view({T}) : rope;
         const qwen3_6::PagedKVCache& pages = rank == 0 ? *batch_text_kv_ : *tp_[rank - 1].batch_kv;
         if (pages.retrieval_keys.data && ph == Phase::Prefill && capture_retrieval_query_) {
-            ops::kv_retrieval_query_summary(qn[r], cache.view({T}), pages.retrieval_span,
-                pages.retrieval_query.slice(2, fidx, 1), pages.retrieval_fallback.slice(2, fidx, 1),
-                pages.retrieval_counts.slice(0, fidx, 1), s);
+            const auto layer = retrieval_lane_ * static_cast<int>(pages.layers()) + fidx;
+            ops::rmsnorm(q[r], *w[r]->q_norm, kCfg.rms_eps, true, qn[r], s);
+            ops::rmsnorm(k[r], *w[r]->k_norm, kCfg.rms_eps, true, kn[r], s);
+            ops::kv_retrieval_query_summary(qn[r], cache.view({T}),
+                pages.retrieval_span.slice(1, retrieval_lane_, 1),
+                pages.retrieval_query.slice(2, layer, 1), pages.retrieval_fallback.slice(2, layer, 1),
+                pages.retrieval_counts.slice(0, layer, 1), s);
+            ops::rope(rope_for_op, kCfg.rotary_dim, kCfg.rope_theta, qn[r], kn[r],
+                      rope_frequency_[r], s);
+        } else {
+            ops::qk_rmsnorm_rope(q[r], k[r], *w[r]->q_norm, *w[r]->k_norm, kCfg.rms_eps,
+                                 rope_for_op, kCfg.rotary_dim, kCfg.rope_theta, rope_frequency_[r],
+                                 qn[r], kn[r], s, rope_images[r]);
         }
-        Tensor rope_for_op = active_sequence_batch_ != 0 ? rope.view({T}) : rope;
-        ops::rope(rope_for_op, kCfg.rotary_dim, kCfg.rope_theta, qn[r], kn[r],
-                  rope_frequency_[r], s);
 
         if (active_sequence_batch_ != 0) {
             const std::int32_t width = active_sequence_width_;
@@ -1779,19 +1784,24 @@ void TextContext::attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecu
             Tensor a_batch =
                 a[r].view({kCfg.head_dim, (kCfg.n_q / ec().device_count), width, active_sequence_batch_});
             Tensor position_batch = cache.view({width, active_sequence_batch_});
-            ops::gqa_attention(q_batch, k_batch, v_batch, position_batch, rank_valid_columns(rank),
-                               rank_kv_table_rows(rank), kAttnScale, pages.batch_layer_view(fidx),
-                               attention_envelope(*active_gqa_envelope_), *ws[r], a_batch, s);
+            const Tensor gate_batch = gate[r].view({q_batch.ne[0], q_batch.ne[1], width, active_sequence_batch_});
+            ops::gqa_attention_gated(q_batch, k_batch, v_batch, gate_batch,
+                                    position_batch, rank_valid_columns(rank),
+                                    rank_kv_table_rows(rank), kAttnScale, pages.batch_layer_view(fidx),
+                                    attention_envelope(*active_gqa_envelope_), *ws[r], a_batch, s);
         } else {
-            ops::gqa_attention(qn[r], kn[r], v[r], cache, Tensor{}, rank_kv_table_rows(rank),
-                               kAttnScale, pages.batch_layer_view(fidx), attention_envelope(*active_gqa_envelope_),
-                               *ws[r], a[r], s);
+            ops::gqa_attention_gated(qn[r], kn[r], v[r], gate[r], cache, Tensor{},
+                                    rank_kv_table_rows(rank), kAttnScale, pages.batch_layer_view(fidx),
+                                    attention_envelope(*active_gqa_envelope_), *ws[r], a[r], s);
         }
         if (pages.retrieval_keys.data) {
-            ops::kv_retrieval_key_summary(pages.batch_layer_view(fidx), cache.view({T}),
-                rank_valid_columns(rank), pages.retrieval_keys.slice(3, fidx, 1), rope_frequency_[r], s);
+            const auto positions = active_sequence_batch_ == 0 ? cache.view({T})
+                : cache.view({active_sequence_width_, active_sequence_batch_});
+            const auto means = pages.retrieval_keys.slice(3, fidx, 1);
+            ops::kv_retrieval_key_summary(pages.batch_layer_view(fidx), positions,
+                rank_valid_columns(rank), means, rope_frequency_[r], s,
+                rank_kv_table_rows(rank), means.numel() * pages.layers());
         }
-        ops::sigmoid_mul(gate[r], a[r], s);
     });
 
     Variant::attention_output_projection(active(rank_map([&](int rank) { return a[rank].view({kCfg.q_size / ec().device_count, T}); })),
@@ -1802,7 +1812,8 @@ void TextContext::attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecu
 void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecutionDevices>& w, std::array<Tensor, kMaximumExecutionDevices>& x,
                               int gidx, Phase ph, const std::array<Tensor, kMaximumExecutionDevices>& staging,
                               const ops::ReplicatedRmsNorm* norm,
-                              const std::array<Tensor, kMaximumExecutionDevices>* normalized_input) {
+                              const std::array<Tensor, kMaximumExecutionDevices>* normalized_input,
+                              const std::array<Tensor, kMaximumExecutionDevices>* fp16_input, bool published_input) {
     const ExecutionContext& execution       = ec();
     const int T                             = x[0].ne[1];
     const std::array<WorkspaceArena*, kMaximumExecutionDevices> ws = workspaces();
@@ -1834,7 +1845,12 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
         const auto r = static_cast<std::size_t>(rank);
         ops::rmsnorm(x[r], *w[r]->input_norm, kCfg.rms_eps, true, h[r], stream_for(rank));
     });
-    Variant::gdn_control_projection(active(h), active(rank_map([&](int rank) { return w[rank]->projection; })), active(g), active(beta), active(ws), execution);
+    const auto control_projection = [&] {
+        Variant::gdn_control_projection(active(h),
+            active(rank_map([&](int rank) { return w[rank]->projection; })),
+            active(g), active(beta), active(ws), execution);
+    };
+    if (!published_input) control_projection();
 
     if (ph == Phase::Verify) {
         if (active_sequence_batch_ == 0) {
@@ -1855,7 +1871,8 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
         std::array<Tensor, kMaximumExecutionDevices> slots;
         for (std::size_t r = 0; r < ec().device_count; ++r) {
             const int rank      = static_cast<int>(r);
-            projection_input[r] = h[r].view({kCfg.hidden, width, active_sequence_batch_});
+            const auto& input = fp16_input ? (*fp16_input)[r] : h[r];
+            projection_input[r] = input.view({kCfg.hidden, width, active_sequence_batch_});
             query_output[r]     = qc[r].view({(kCfg.key_dim / ec().device_count), width, active_sequence_batch_});
             key_output[r]       = kc[r].view({(kCfg.key_dim / ec().device_count), width, active_sequence_batch_});
             value_output[r]     = vc[r].view({(kCfg.value_dim / ec().device_count), width, active_sequence_batch_});
@@ -1882,10 +1899,16 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
                 conv_record[r] =
                     records->layer(gidx, active_sequence_batch_).conv;
             }
-            Variant::gdn_input_projection_record(active(projection_input), active(rank_map([&](int rank) { return w[rank]->projection; })),
+            const auto norm_weight = rank_map([&](int rank) { return *w[rank]->input_norm; });
+            const ops::ReplicatedRmsNorm image_norm{active(norm_weight), active(h), kCfg.rms_eps,
+                true, {}, false, fp16_input ? active(*fp16_input) : std::span<const Tensor>{}};
+            const ops::GdnInputNormHandoff handoff{active(x), image_norm, *tp_[0].events};
+            const bool fused_control = Variant::gdn_input_projection_record(active(projection_input), active(rank_map([&](int rank) { return w[rank]->projection; })),
                                                  active(conv_weight), active(conv_states), active(valid), active(slots),
                                                  active(conv_record), active(query_output), active(key_output),
-                                                 active(value_output), active(gate_output), ph, active(ws), execution);
+                                                 active(value_output), active(gate_output), ph, active(ws), execution,
+                                                 published_input ? &handoff : nullptr, active(g), active(beta));
+            if (published_input && !fused_control) control_projection();
         } else {
             Variant::gdn_input_projection_snapshot(
                 active(projection_input), active(rank_map([&](int rank) { return w[rank]->projection; })), active(conv_weight), active(conv_states), active(valid),
@@ -1921,12 +1944,20 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
     for (std::size_t r = 0; r < ec().device_count; ++r) {
         o[r] = workspace_recipe::gdn_recurrent_output<TextConfig>(*ws[r], T, ec().device_count)
                    .view({kCfg.gdn_v_dim, (kCfg.gdn_v_heads / ec().device_count), T});
-        const auto output_dtype = norm && tp_[0].events->packet_storage(0)
+        const auto dtype = norm && tp_[0].events->packet_storage(0)
             ? Variant::gdn_output_input_dtype(*w[r]->out_proj, ec().device_count, T)
             : DType::BF16;
-        on[r] = workspace_recipe::gdn_normalized_output<TextConfig>(*ws[r], T, ec().device_count,
-                                                                    output_dtype)
-                    .view({kCfg.gdn_v_dim, (kCfg.gdn_v_heads / ec().device_count), T});
+        const bool packed = dtype == DType::FP16 && T == 40 && ph == Phase::Verify &&
+            active_sequence_batch_ == 8 && active_sequence_width_ == 5 &&
+            gdn_state_action_ == GdnStateAction::RecordForReplay &&
+            io_for(static_cast<int>(r)).gdn_record_norm_counts.data;
+        if (packed) {
+            on[r] = ws[r]->alloc(DType::FP16, {16, T, kCfg.value_dim / ec().device_count / 16});
+        } else {
+            on[r] = workspace_recipe::gdn_normalized_output<TextConfig>(
+                *ws[r], T, ec().device_count, T == 40 ? DType::BF16 : dtype)
+                    .view({kCfg.gdn_v_dim, kCfg.gdn_v_heads / ec().device_count, T});
+        }
     }
     for_each_rank(execution, [&](int rank) {
         const auto r       = static_cast<std::size_t>(rank);
@@ -1959,9 +1990,17 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
                              counter_storage.data != nullptr;
                 if (fused_norm) {
                     const auto counters = counter_storage.slice(1, 0, active_sequence_batch_);
+                    auto inverse_scope = ws[r]->scope();
+                    Tensor inverse;
+#ifdef NINFER_VOLTA_BUILD
+                    if (width == 5 && active_sequence_batch_ >= 4) {
+                        inverse = ws[r]->alloc(DType::FP32, {2, 4, width, active_sequence_batch_});
+                    }
+#endif
                     const ops::GdnReplayGatedNorm epilogue{
                         *w[r]->gdn_norm, z[r].view({128, 12, width, active_sequence_batch_}), kCfg.rms_eps,
-                        on[r].view({128, 12, width, active_sequence_batch_}), counters};
+                        on[r].ne[0] == 16 ? on[r] : on[r].view({128, 12, width, active_sequence_batch_}),
+                        counters, inverse};
                     ops::gated_delta_net_replay_record(
                         q_batch, k_batch, v_batch, g_batch, beta_batch, kGdnScale, recurrent_states,
                         valid, slots, records.key, records.value, records.gate, out_batch,
@@ -1992,7 +2031,10 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
     });
 
     Variant::gdn_output_projection(
-        active(rank_map([&](int rank) { return on[rank].view({kCfg.value_dim / ec().device_count, T}); })),
+        active(rank_map([&](int rank) {
+            return on[rank].ne[0] == 16 ? on[rank]
+                : on[rank].view({kCfg.value_dim / ec().device_count, T});
+        })),
         active(rank_map([&](int rank) { return *w[rank]->out_proj; })), active(x), active(staging), ph, active(ws), execution, *tp_[0].events, norm);
 }
 
@@ -2002,7 +2044,8 @@ void TextContext::mlp_tail_tp2(
     std::array<Tensor, kMaximumExecutionDevices>& x, Phase phase,
     const std::array<Tensor, kMaximumExecutionDevices>& staging,
     const std::array<Tensor, kMaximumExecutionDevices>* normalized,
-    const ops::ReplicatedRmsNorm* next_input_norm) {
+    const ops::ReplicatedRmsNorm* next_input_norm,
+    const ops::ReplicatedRmsNorm* published_mixer_norm) {
     const auto work = workspaces();
     const auto hidden = normalized != nullptr ? *normalized : rank_map([&](int rank) {
         return workspace_recipe::post_mixer_hidden<TextConfig>(*work[rank], x[rank].ne[1]);
@@ -2013,7 +2056,8 @@ void TextContext::mlp_tail_tp2(
     });
     Variant::post_mixer(active(hidden),
                        active(rank_map([&](int rank) { return mlp[rank]->payload; })),
-                       active(x), active(staging), phase, active(work), ec(), *tp_[0].events, next_input_norm);
+                       active(x), active(staging), phase, active(work), ec(), *tp_[0].events,
+                       next_input_norm, published_mixer_norm);
 }
 
 void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x, Phase phase,
@@ -2022,13 +2066,61 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
     if (sink != nullptr) { sink->begin(x[0]); }
     const bool prefill = phase == Phase::Prefill;
     auto input_norm_scopes = workspace_scopes();
+    std::array<Tensor, kMaximumExecutionDevices> rope_images{};
+#ifdef NINFER_VOLTA_BUILD
+    if (phase == Phase::Verify && ec().device_count == 4 &&
+        (x[0].ne[1] <= 6 || (sink != nullptr && x[0].ne[1] == 8)) &&
+        active_sequence_batch_ != 0 && kCfg.rotary_dim == 64 &&
+        rope_frequency_[0].inv_frequency == nullptr && ec().dev[0]->sm() == 70) {
+        const int tokens = x[0].ne[1];
+        const auto work = workspaces();
+        for_each_rank(ec(), [&](int rank) {
+            rope_images[rank] = work[rank]->alloc(DType::FP32, {2, 32, tokens});
+            const Tensor positions = rank_rope_positions(rank).view({tokens});
+            ops::prepare_rope_r64_image(positions, kCfg.rope_theta, rope_images[rank],
+                                        stream_for(rank));
+        });
+    }
+#endif
     const auto norm_handoff_limit = workspace_recipe::tp_norm_handoff_limit(ec().device_count);
     const bool handoff_norm = x[0].ne[1] <= norm_handoff_limit;
     const auto prepared_input = rank_map([&](int rank) {
         return handoff_norm ? workspace_recipe::post_mixer_hidden<TextConfig>(*workspaces()[rank], x[rank].ne[1]) : Tensor{};
     });
+    auto input_views = prepared_input;
+    const bool prepare_fp16_gdn_input = handoff_norm && phase == Phase::Verify &&
+        active_sequence_batch_ == 1 && gdn_state_action_ == GdnStateAction::RecordForReplay &&
+        tp_[0].events->packet_storage(0) &&
+        Variant::gdn_record_accepts_fp16_image(*gdn_[0].projection, ec().device_count, x[0].ne[1]);
+    const auto gdn_fp16_input = rank_map([&](int rank) {
+        return prepare_fp16_gdn_input
+            ? workspaces()[rank]->alloc(DType::FP16, {kCfg.hidden, x[rank].ne[1]})
+            : Tensor{};
+    });
+    bool has_gdn_fp16_input = false;
+    bool has_published_gdn_input = false;
+    bool has_normalized_input = false;
+    const bool dflash_verify_eight = sink != nullptr && x[0].ne[1] == 8;
+    bool fuse_gdn_input = prepare_fp16_gdn_input &&
+        ((tp4_fast_greedy_mtp_verifier_ && sink == nullptr) || dflash_verify_eight);
+    for (int rank = 0; fuse_gdn_input && rank < ec().device_count; ++rank) {
+        const auto& props = ec().dev[rank]->props;
+        fuse_gdn_input = props.cooperativeLaunch && props.multiProcessorCount >= 80;
+    }
+    const bool fuse_swiglu_input = fuse_gdn_input;
+    const auto* first_mlp = ModelConfig::is_full(0) ? full_[0].mlp.payload : gdn_[0].mlp.payload;
+    const bool store_fp32_residual = phase == Phase::Verify && active_sequence_batch_ == 8 &&
+        active_sequence_width_ == 5 && tp_[0].events->packet_storage(0) &&
+        Variant::post_mixer_uses_owned_residual(*first_mlp, ec().device_count, x[0].ne[1]);
+    const auto owned = rank_map([&](int rank) {
+        return store_fp32_residual
+            ? workspaces()[rank]->alloc(DType::FP32, {kCfg.hidden / ec().device_count, x[0].ne[1]})
+            : Tensor{};
+    });
+    const auto residual_image = store_fp32_residual ? active(owned) : std::span<const Tensor>{};
     for (int layer = 0; layer < kCfg.n_layers; ++layer) {
         auto layer_scopes = workspace_scopes();
+        const bool project_residual = residual_projection_.applies_to(layer);
         const bool normalized_mixer_output = x[0].ne[1] <= norm_handoff_limit;
         const auto normalized = rank_map([&](int rank) {
             if (!normalized_mixer_output) return Tensor{};
@@ -2039,6 +2131,11 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
             } else {
                 const auto i = ModelConfig::gdn_idx(layer);
                 mlp = rank == 0 ? &gdn_[i].mlp : &gdn_peer_[rank - 1][i].mlp;
+            }
+            if (layer + 1 < kCfg.n_layers && tp_[0].events->packet_storage(0) &&
+                Variant::post_mixer_uses_packed_input(*mlp->payload, ec().device_count,
+                                                      x[rank].ne[1])) {
+                return workspaces()[rank]->alloc(DType::FP16, {16, x[rank].ne[1], kCfg.hidden / 16});
             }
             // The FP16 image is consumed by the packet-published TP4 projection.
             // Staged transport composes the BF16 norm and ordinary projection,
@@ -2057,30 +2154,58 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
             const auto index = ModelConfig::gdn_idx(layer + 1);
             return *(rank == 0 ? gdn_[index].input_norm : gdn_peer_[rank - 1][index].input_norm);
         });
-        const ops::ReplicatedRmsNorm next_norm{active(next_weights), active(prepared_input), kCfg.rms_eps, true};
-        const auto* next_input_norm = handoff_norm && layer + 1 < kCfg.n_layers ? &next_norm : nullptr;
-        const auto* input = handoff_norm && layer > 0 ? &prepared_input : nullptr;
+        // A full attention layer may consume the rounded FP16 projection image directly.
+        // It occupies the same storage as the BF16 handoff used by the other mixers.
+        auto next_input = prepared_input;
+        if (handoff_norm && phase == Phase::Verify && layer + 1 < kCfg.n_layers &&
+            ModelConfig::is_full(layer + 1) && tp_[0].events->packet_storage(0)) {
+            const int next_index = ModelConfig::full_idx(layer + 1);
+            for (int rank = 0; rank < ec().device_count; ++rank) {
+                const auto& next_layer = rank == 0 ? full_[next_index] : full_peer_[rank - 1][next_index];
+                const auto dtype = Variant::attention_input_dtype(*next_layer.projection,
+                    ec().device_count, x[rank].ne[1]);
+                next_input[rank] = Tensor(prepared_input[rank].data, dtype,
+                    {kCfg.hidden, x[rank].ne[1]});
+            }
+        }
+        const bool next_gdn_fp16 = !project_residual && prepare_fp16_gdn_input &&
+            layer + 1 < kCfg.n_layers &&
+            !ModelConfig::is_full(layer + 1);
+        // A feature tap has to observe the completed residual before the next GDN layer.
+        const bool capture_feature = sink && std::ranges::find(sink->layers, layer) != sink->layers.end();
+        const ops::ReplicatedRmsNorm next_norm{
+            active(next_weights), active(next_input), kCfg.rms_eps, true, residual_image, false,
+            next_gdn_fp16 ? active(gdn_fp16_input) : std::span<const Tensor>{},
+            fuse_gdn_input && next_gdn_fp16 && !capture_feature};
+        // Projection changes the completed BF16 residual. The following layer must normalize
+        // those projected bytes, so the collective cannot publish its input norm here.
+        const auto* next_input_norm = handoff_norm && !project_residual && layer + 1 < kCfg.n_layers
+            ? &next_norm : nullptr;
+        const auto* input = has_normalized_input ? &input_views : nullptr;
         if (ModelConfig::is_full(layer)) {
             const int index = ModelConfig::full_idx(layer);
             const auto weights = rank_map([&](int rank) -> const FullLayerW* {
                 return rank == 0 ? &full_[index] : &full_peer_[rank - 1][index];
             });
             const auto norm_weights = rank_map([&](int rank) { return *weights[rank]->post_attn_norm; });
-            const ops::ReplicatedRmsNorm norm{active(norm_weights), active(normalized), kCfg.rms_eps, true};
+            const ops::ReplicatedRmsNorm norm{active(norm_weights), active(normalized), kCfg.rms_eps,
+                                               true, residual_image, store_fp32_residual && layer == 0,
+                                               {}, fuse_swiglu_input};
             const auto* norm_output = normalized_mixer_output ? &norm : nullptr;
             nvtx::ScopedRange layer_range(
                 prefill ? nvtx::Name::PrefillLayerFull : nvtx::Name::VerifyLayerFull,
                 nvtx::Category::Attention, layer);
             {
                 auto scopes = workspace_scopes();
-                attn_mix_tp2(weights, x, index, phase, staging, norm_output, input);
+                attn_mix_tp2(weights, x, index, phase, staging, norm_output, input, rope_images);
             }
             {
                 auto scopes = workspace_scopes();
                 mlp_tail_tp2(
                     rank_map([&](int rank) { return weights[rank]->post_attn_norm; }),
                     rank_map([&](int rank) -> const MlpW* { return &weights[rank]->mlp; }),
-                    x, phase, staging, normalized_mixer_output ? &normalized : nullptr, next_input_norm);
+                    x, phase, staging, normalized_mixer_output ? &normalized : nullptr, next_input_norm,
+                    norm.defer_to_projection ? &norm : nullptr);
             }
         } else {
             const int index = ModelConfig::gdn_idx(layer);
@@ -2088,23 +2213,40 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
                 return rank == 0 ? &gdn_[index] : &gdn_peer_[rank - 1][index];
             });
             const auto norm_weights = rank_map([&](int rank) { return *weights[rank]->post_attn_norm; });
-            const ops::ReplicatedRmsNorm norm{active(norm_weights), active(normalized), kCfg.rms_eps, true};
+            const ops::ReplicatedRmsNorm norm{active(norm_weights), active(normalized), kCfg.rms_eps,
+                                               true, residual_image, store_fp32_residual && layer == 0,
+                                               {}, fuse_swiglu_input};
             const auto* norm_output = normalized_mixer_output ? &norm : nullptr;
             nvtx::ScopedRange layer_range(
                 prefill ? nvtx::Name::PrefillLayerGdn : nvtx::Name::VerifyLayerGdn,
                 nvtx::Category::Gdn, layer);
             {
                 auto scopes = workspace_scopes();
-                gdn_mix_tp2(weights, x, index, phase, staging, norm_output, input);
+                gdn_mix_tp2(weights, x, index, phase, staging, norm_output, input,
+                            has_gdn_fp16_input ? &gdn_fp16_input : nullptr,
+                            has_published_gdn_input);
             }
             {
                 auto scopes = workspace_scopes();
                 mlp_tail_tp2(
                     rank_map([&](int rank) { return weights[rank]->post_attn_norm; }),
                     rank_map([&](int rank) -> const MlpW* { return &weights[rank]->mlp; }),
-                    x, phase, staging, normalized_mixer_output ? &normalized : nullptr, next_input_norm);
+                    x, phase, staging, normalized_mixer_output ? &normalized : nullptr, next_input_norm,
+                    norm.defer_to_projection ? &norm : nullptr);
             }
         }
+        if (project_residual) {
+            for_each_rank(ec(), [&](int rank) {
+                const auto direction = residual_projection_.directions[rank].slice(
+                    1, layer - residual_projection_.first_layer, 1);
+                ops::residual_projection(x[rank], direction, residual_projection_.strength,
+                                         stream_for(rank));
+            });
+        }
+        input_views = next_input;
+        has_normalized_input = next_input_norm != nullptr;
+        has_gdn_fp16_input = next_gdn_fp16;
+        has_published_gdn_input = next_norm.defer_to_projection;
         if (sink != nullptr) { sink->capture_layer(layer, x[0], stream_for(0)); }
     }
     if (sink != nullptr) { sink->capture_positions(rank_cache_positions(0), stream_for(0)); }
@@ -2119,19 +2261,25 @@ void TextContext::target_logits(
 
 void TextContext::logits_tp2(
     const std::array<Tensor, kMaximumExecutionDevices>& hidden,
-    const std::array<Tensor, kMaximumExecutionDevices>& logits) {
+    const std::array<Tensor, kMaximumExecutionDevices>& logits, bool origin_only) {
     const int columns = hidden[0].ne[1];
     const int rows = kCfg.vocab / ec().device_count;
     const auto work = workspaces();
     auto scopes = workspace_scopes();
     const auto shards = rank_map([&](int rank) {
         require_tensor_shape(hidden[rank], DType::BF16, {kCfg.hidden, columns}, "head hidden");
-        require_tensor_shape(logits[rank], DType::BF16, {kCfg.vocab, columns}, "head logits");
+        if (!origin_only || rank == 0) {
+            require_tensor_shape(logits[rank], DType::BF16, {kCfg.vocab, columns}, "head logits");
+        }
         return work[rank]->alloc(DType::BF16, {rows, columns});
     });
     ops::linear_column_parallel(active(hidden),
         active(rank_map([&](int rank) { return rank == 0 ? *lm_head_ : *lm_head_peer_[rank - 1]; })),
         active(shards), ops::LinearPolicy::A16Only, active(work), ec());
+    if (origin_only) {
+        ops::gather_columns_rank0(logits[0], active(shards), ec(), *tp_[0].events);
+        return;
+    }
     for (int column = 0; column < columns; ++column) {
         const auto source = rank_map([&](int rank) {
             return shards[rank].slice(1, column, 1).view({1, rows});
@@ -2146,9 +2294,15 @@ void TextContext::logits_tp2(
 void TextContext::target_argmax_tp2(
     const std::array<Tensor, kMaximumExecutionDevices>& hidden,
     const std::array<Tensor, kMaximumExecutionDevices>& target_tokens) {
-    head_argmax_tp(hidden,
-        rank_map([&](int rank) { return rank == 0 ? *lm_head_ : *lm_head_peer_[rank - 1]; }),
-        kCfg.token_domain, target_tokens);
+    const auto heads = rank_map([&](int rank) {
+        return rank == 0 ? *lm_head_ : *lm_head_peer_[rank - 1];
+    });
+    if (tp4_fast_greedy_mtp_verifier_) {
+        const auto workspace = workspaces();
+        if (ops::try_linear_argmax_tp4_packet(active(hidden), active(heads), kCfg.token_domain,
+                active(target_tokens), active(workspace), ec(), *tp_[0].events)) return;
+    }
+    head_argmax_tp(hidden, heads, kCfg.token_domain, target_tokens);
 }
 
 void TextContext::head_argmax_tp(
@@ -2181,14 +2335,14 @@ void TextContext::head_argmax_tp(
                                  stream_for(rank));
         });
     } else {
-        ops::linear_column_parallel(active(hidden), active(heads), active(shards),
-                                    ops::LinearPolicy::A16Only, active(work), ec());
         for_each_rank(ec(), [&](int rank) {
             const int valid = std::min(rows, valid_rows - rank * rows);
             if (valid <= 0) { throw std::logic_error("vocabulary shard does not cover token domain"); }
+            Tensor scratch = shards[rank];
             Tensor value = values[rank].view({columns});
             Tensor index = indices[rank].view({columns});
-            ops::argmax_with_value(shards[rank], value, index, valid, stream_for(rank));
+            ops::linear_argmax(hidden[rank], heads[rank], scratch, value, index, valid,
+                               *work[rank], ec().dev[rank]->sm(), stream_for(rank));
         });
     }
     Tensor gathered_values = work_.alloc(DType::FP32, {ec().device_count, columns});
@@ -2383,9 +2537,9 @@ PrefillChunkResult TextContext::prefill_impl_tp2(std::span<const int> ids,
 
 
         // MTP prompt alignment, chunk by chunk, exactly as the tp1 path drives it: the MTP head
-        // consumes the SHIFTED token stream against the text model's own final hidden, so its KV
-        // is built one column behind the target's. Only rank 0 needs the shifted ids (its fc
-        // shard is the embedding half); rank 1 works from its own copy of the final hidden.
+        // consumes the shifted token stream against the text model's own final hidden, so its KV
+        // is built one column behind the target's. The stem distributes the shifted input to
+        // whichever ranks own the embedding half of its FC projection.
         if (prepare_mtp_prompt) {
             for (const auto& peer : tp_) {
                 if (!peer.io->mtp) {
@@ -2584,12 +2738,13 @@ void TextContext::ordinary_decode_batch_tp2(
 // argmax in lockstep without any further agreement protocol.
 
 void TextContext::mtp_forward_stem_tp2(
-    const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
+    std::span<const Tensor> ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
     std::array<Tensor, kMaximumExecutionDevices>& x,
     std::array<Tensor, kMaximumExecutionDevices>& ah,
     const std::array<Tensor, kMaximumExecutionDevices>& staging,
     const Tensor* input_embeddings) {
-    const int columns = ids.ne[0] * ids.ne[1];
+    const int columns = ids[0].ne[0] * ids[0].ne[1];
+    const bool replicated_ids = ids.size() > 1;
     const int input_rows = kCfg.mtp_fc_in / ec().device_count;
     const auto work = workspaces();
     const int embedding_ranks = ec().device_count / 2;
@@ -2599,15 +2754,25 @@ void TextContext::mtp_forward_stem_tp2(
         return workspace_recipe::mtp_stem<TextConfig>(*work[rank], columns,
                                                       rank < embedding_ranks, ec().device_count);
     });
-    Tensor flat_ids = ids.view({columns});
     const auto rank_ids = rank_map([&](int rank) {
-        return rank == 0 ? flat_ids : embedding_ranks > 1
-            ? work[rank]->alloc(DType::I32, {columns}) : Tensor{};
+        if (replicated_ids || rank == 0) return ids[rank].view({columns});
+        return embedding_ranks > 1 ? work[rank]->alloc(DType::I32, {columns}) : Tensor{};
     });
-    // Ranks 0..TP/2-1 contract normalized embedding slices. Others contract hidden slices.
-    // TP2 has no remote embedding reader; TP4 still needs the rank-0 token broadcast.
-    if (embedding_ranks > 1) {
-        ops::broadcast_rank0(flat_ids, std::span(rank_ids).subspan(1, ec().device_count - 1),
+    // The embedding ranks normalize the complete embedding before contracting their slices.
+    // For multimodal prefill this includes the visual rows already scattered by rank zero.
+    if (input_embeddings != nullptr) {
+        require_tensor_shape(*input_embeddings, DType::BF16, {kCfg.hidden, columns},
+                             "MTP input embeddings");
+        const CurrentDevice restore;
+        auto& events = *tp_[0].events;
+        for (int rank = 1; rank < embedding_ranks; ++rank) {
+            const auto& peer = *ec().dev[rank];
+            peer_copy_begin(ctx_, peer, events.inputs_ready(0));
+            peer_copy(*input_embeddings, roots[rank].embedding, ctx_, peer);
+            peer_copy_end(ctx_, peer, events.pull_done(rank));
+        }
+    } else if (embedding_ranks > 1 && !replicated_ids) {
+        ops::broadcast_rank0(rank_ids[0], std::span(rank_ids).subspan(1, ec().device_count - 1),
                              ec(), *tp_[0].events);
     }
     std::array<Tensor, kMaximumExecutionDevices> inputs{};
@@ -2618,12 +2783,10 @@ void TextContext::mtp_forward_stem_tp2(
                                                    : roots[rank].normalized_hidden;
         if (rank < embedding_ranks) {
             Tensor embedding = roots[rank].embedding;
-            if (rank == 0 && input_embeddings != nullptr) {
-                require_tensor_shape(*input_embeddings, DType::BF16, {kCfg.hidden, columns},
-                                     "MTP input embeddings");
-                embedding = *input_embeddings;
-            } else {
+            if (input_embeddings == nullptr) {
                 ops::embedding(rank_ids[rank], embedding_for(rank), embedding, stream);
+            } else if (rank == 0) {
+                embedding = *input_embeddings;
             }
             ops::rmsnorm(embedding, *mtp_weights_for(rank).pre_fc_norm_embedding,
                          kCfg.rms_eps, true, normalized, stream);
@@ -2632,13 +2795,15 @@ void TextContext::mtp_forward_stem_tp2(
                          *mtp_weights_for(rank).pre_fc_norm_hidden,
                          kCfg.rms_eps, true, normalized, stream);
         }
+        const int offset = (rank % embedding_ranks) * input_rows;
         if (input_rows == kCfg.hidden) {
-            // The complete normalized plane is already contiguous and remains live
-            // through FC. TP4 still materializes each strided half-width slice.
             inputs[rank] = normalized;
+        } else if (columns == 1) {
+            // A single half-width column is contiguous at every rank's FC input.
+            auto* source = static_cast<std::uint16_t*>(normalized.data) + offset;
+            inputs[rank] = Tensor(source, DType::BF16, {input_rows, 1});
         } else {
             inputs[rank] = work[rank]->alloc(DType::BF16, {input_rows, columns});
-            const int offset = (rank % embedding_ranks) * input_rows;
             const auto* source = static_cast<const std::uint16_t*>(normalized.data) + offset;
             CUDA_CHECK(cudaMemcpy2DAsync(inputs[rank].data, input_rows * sizeof(std::uint16_t),
                                          source, kCfg.hidden * sizeof(std::uint16_t),
@@ -2662,12 +2827,10 @@ void TextContext::mtp_forward_stem_tp2(
         const ops::ReplicatedRmsNorm norm{active(norms), active(ah), kCfg.rms_eps, true};
         ops::allreduce_sum_rmsnorm_to(active(partials), active(x), norm, ec(), *tp_[0].events);
     } else {
-        ops::linear_row_parallel(active(inputs), active(weights), active(x), active(staging),
-                                 ec(), *tp_[0].events);
-        for_each_rank(ec(), [&](int rank) {
-            ops::rmsnorm(x[rank], *mtp_weights_for(rank).input_norm, kCfg.rms_eps, true,
-                         ah[rank], stream_for(rank));
-        });
+        const auto norms = rank_map([&](int rank) { return *mtp_weights_for(rank).input_norm; });
+        const ops::ReplicatedRmsNorm norm{active(norms), active(ah), kCfg.rms_eps, true};
+        ops::linear_row_parallel_rmsnorm(active(inputs), active(weights), active(x), active(staging),
+                                        norm, ec(), *tp_[0].events);
     }
 }
 
@@ -2676,7 +2839,9 @@ void TextContext::mtp_forward_tail_tp2(std::array<Tensor, kMaximumExecutionDevic
                                        const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
                                        ops::GqaExecutionEnvelope envelope,
                                        const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden,
-                                       const std::array<Tensor, kMaximumExecutionDevices>& staging) {
+                                       const std::array<Tensor, kMaximumExecutionDevices>& staging,
+                                       std::span<const Tensor> accepted,
+                                       std::span<const Tensor> attention_column) {
     const ExecutionContext& execution       = ec();
     const std::array<WorkspaceArena*, kMaximumExecutionDevices> ws = workspaces();
     const int T                             = x[0].ne[1];
@@ -2720,12 +2885,11 @@ void TextContext::mtp_forward_tail_tp2(std::array<Tensor, kMaximumExecutionDevic
         const auto r    = static_cast<std::size_t>(rank);
         cudaStream_t s  = stream_for(rank);
         const MtpW& mtp = mtp_weights_for(rank);
-        ops::rmsnorm(q[r], *mtp.q_norm, kCfg.rms_eps, true, qn[r], s);
-        ops::rmsnorm(k[r], *mtp.k_norm, kCfg.rms_eps, true, kn[r], s);
         Tensor rope_for_op =
             active_sequence_batch_ != 0 ? rope_positions[r].view({T}) : rope_positions[r];
-        ops::rope(rope_for_op, kCfg.rotary_dim, kCfg.rope_theta, qn[r], kn[r],
-                  rope_frequency_[r], s);
+        ops::qk_rmsnorm_rope(q[r], k[r], *mtp.q_norm, *mtp.k_norm, kCfg.rms_eps,
+                             rope_for_op, kCfg.rotary_dim, kCfg.rope_theta, rope_frequency_[r],
+                             qn[r], kn[r], s);
 
         const qwen3_6::PagedKVCache& pages = rank == 0 ? *batch_mtp_kv_ : *tp_[rank - 1].batch_mtp_kv;
         if (active_sequence_batch_ != 0) {
@@ -2742,65 +2906,87 @@ void TextContext::mtp_forward_tail_tp2(std::array<Tensor, kMaximumExecutionDevic
             Tensor a_batch =
                 a[r].view({kCfg.head_dim, (kCfg.n_q / ec().device_count), width, active_sequence_batch_});
             Tensor position_batch = positions[r].view({width, active_sequence_batch_});
-            ops::gqa_attention(q_batch, k_batch, v_batch, position_batch, rank_valid_columns(rank),
-                               rank_backend_kv_table_rows(rank), kAttnScale,
-                               pages.batch_layer_view(0), attention_envelope(envelope), *ws[r], a_batch, s);
+            const Tensor gate_batch = gate[r].view({q_batch.ne[0], q_batch.ne[1], width, active_sequence_batch_});
+            ops::gqa_attention_gated(q_batch, k_batch, v_batch, gate_batch,
+                                    position_batch, rank_valid_columns(rank),
+                                    rank_backend_kv_table_rows(rank), kAttnScale,
+                                    pages.batch_layer_view(0), attention_envelope(envelope), *ws[r], a_batch, s,
+                                    attention_column.empty() ? nullptr : &attention_column[r]);
         } else {
-            ops::gqa_attention(qn[r], kn[r], v[r], positions[r], Tensor{},
-                               io_for(rank).backend_kv_table_row, kAttnScale,
-                               pages.batch_layer_view(0), attention_envelope(envelope), *ws[r], a[r], s);
+            ops::gqa_attention_gated(qn[r], kn[r], v[r], gate[r], positions[r], Tensor{},
+                                    io_for(rank).backend_kv_table_row, kAttnScale,
+                                    pages.batch_layer_view(0), attention_envelope(envelope), *ws[r], a[r], s);
         }
-        ops::sigmoid_mul(gate[r], a[r], s);
     });
 
-    // The MTP output projection is `linear` + `residual_add`, not the fused `linear_add` the text
-    // layers use -- the tp1 MTP leaf composes it the same way, because W8G32_F16S has no
-    // linear_add profile. So the row-parallel split is `linear_row_parallel` + a replicated
-    // per-rank `residual_add` over the all-reduced result.
+    // All licensed tokens have appended their K/V. Only the last accepted
+    // column per row seeds the next draft and needs the rest of the MTP layer.
+    const int tail_columns = accepted.empty() ? T : active_sequence_batch_;
+    auto tail_x = x;
+    auto tail_attention = a;
+    auto tail_staging = staging;
+    if (!accepted.empty()) {
+        for_each_rank(execution, [&](int rank) {
+            const int attention_rows = kCfg.q_size / ec().device_count;
+            const int width = active_sequence_width_;
+            const auto stream = stream_for(rank);
+            tail_x[rank] = ws[rank]->alloc(DType::BF16, {kCfg.hidden, tail_columns});
+            tail_attention[rank] = ws[rank]->alloc(DType::BF16, {attention_rows, tail_columns});
+            const auto x_rows = x[rank].view({kCfg.hidden, width, tail_columns});
+            const auto attention_rows_view = a[rank].view({attention_rows, width, tail_columns});
+            ops::speculative_select_accepted_hidden(x_rows, accepted[rank], tail_x[rank], stream);
+            ops::speculative_select_accepted_hidden(
+                attention_rows_view, accepted[rank], tail_attention[rank], stream);
+            tail_staging[rank] = staging[rank].slice(1, 0, tail_columns * ec().device_count);
+        });
+    }
+
     std::array<Tensor, kMaximumExecutionDevices> o;
     std::array<Tensor, kMaximumExecutionDevices> mh;
     for (std::size_t r = 0; r < ec().device_count; ++r) {
-        const auto post   = workspace_recipe::mtp_post_attention<TextConfig>(*ws[r], T);
+        const auto post   = workspace_recipe::mtp_post_attention<TextConfig>(*ws[r], tail_columns);
         o[r]              = post.output;
         mh[r]             = post.post_mixer_hidden;
     }
-    ops::linear_row_parallel(active(rank_map([&](int rank) { return a[rank].view({kCfg.q_size / ec().device_count, T}); })),
-                             active(rank_map([&](int rank) { return *mtp_weights_for(rank).o_proj; })), active(o), active(staging),
-                             execution, *tp_[0].events);
-    for_each_rank(execution, [&](int rank) {
-        const auto r   = static_cast<std::size_t>(rank);
-        cudaStream_t s = stream_for(rank);
-        ops::residual_add(o[r], x[r], s);
-        ops::rmsnorm(x[r], *mtp_weights_for(rank).post_attn_norm, kCfg.rms_eps, true, mh[r], s);
+    const auto post_attention_weight = rank_map([&](int rank) {
+        return *mtp_weights_for(rank).post_attn_norm;
     });
-
-    {
-        auto scopes = workspace_scopes();
-        Variant::mtp_post_mixer(
-            active(mh), active(rank_map([&](int rank) { return &mtp_weights_for(rank).payload->post_mixer; })),
-            active(x), active(staging), active(ws), execution, *tp_[0].events);
-    }
-
-    for_each_rank(execution, [&](int rank) {
-        const auto r           = static_cast<std::size_t>(rank);
-        Tensor flat_mtp_hidden = mtp_hidden[r].view({kCfg.hidden, T});
-        ops::rmsnorm(x[r], *mtp_weights_for(rank).norm, kCfg.rms_eps, true, flat_mtp_hidden,
-                     stream_for(rank));
+    const ops::ReplicatedRmsNorm post_attention_norm{
+        active(post_attention_weight), active(mh), kCfg.rms_eps, true};
+    const auto attention = rank_map([&](int rank) {
+        return tail_attention[rank].view({kCfg.q_size / ec().device_count, tail_columns});
     });
+    const auto output_weights = rank_map([&](int rank) { return *mtp_weights_for(rank).o_proj; });
+    const std::array<WorkspaceArena*, kMaximumExecutionDevices> no_scratch{};
+    ops::linear_row_parallel_residual_rmsnorm(active(attention), active(output_weights), active(o),
+        active(tail_x), active(tail_staging), post_attention_norm, active(no_scratch), execution,
+        *tp_[0].events);
+
+    const auto final_weight = rank_map([&](int rank) { return *mtp_weights_for(rank).norm; });
+    const auto final_output = rank_map([&](int rank) {
+        return mtp_hidden[rank].view({kCfg.hidden, tail_columns});
+    });
+    const ops::ReplicatedRmsNorm final_norm{
+        active(final_weight), active(final_output), kCfg.rms_eps, true};
+    auto scopes = workspace_scopes();
+    Variant::mtp_post_mixer(
+        active(mh), active(rank_map([&](int rank) { return &mtp_weights_for(rank).payload->post_mixer; })),
+        active(tail_x), active(tail_staging), final_norm, active(ws), execution, *tp_[0].events);
 }
 
-void TextContext::mtp_forward_core_tp2(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
+void TextContext::mtp_forward_core_tp2(std::span<const Tensor> ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                                        const std::array<Tensor, kMaximumExecutionDevices>& positions,
                                        const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
                                        ops::GqaExecutionEnvelope envelope,
                                        const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden,
-                                       const Tensor* input_embeddings) {
+                                       const Tensor* input_embeddings, std::span<const Tensor> accepted,
+                                       std::span<const Tensor> attention_column) {
     if (batch_mtp_kv_ == nullptr || std::any_of(tp_.begin(), tp_.end(), [](const auto& peer) { return peer.batch_mtp_kv == nullptr; })) {
         throw std::runtime_error("MTP forward is not enabled");
     }
     const std::array<WorkspaceArena*, kMaximumExecutionDevices> ws = workspaces();
     auto scope_all = workspace_scopes();
-    const int T                             = ids.ne[0] * ids.ne[1];
+    const int T                             = ids[0].ne[0] * ids[0].ne[1];
     std::array<Tensor, kMaximumExecutionDevices> staging;
     for (std::size_t r = 0; r < ec().device_count; ++r) {
         staging[r] = ws[r]->alloc(DType::BF16, {kCfg.hidden, T * (ec().device_count == 4 ? 4 : 1)});
@@ -2808,13 +2994,13 @@ void TextContext::mtp_forward_core_tp2(const Tensor& ids, const std::array<Tenso
     std::array<Tensor, kMaximumExecutionDevices> x;
     std::array<Tensor, kMaximumExecutionDevices> ah;
     mtp_forward_stem_tp2(ids, hidden, x, ah, staging, input_embeddings);
-    mtp_forward_tail_tp2(x, ah, positions, rope_positions, envelope, mtp_hidden, staging);
+    mtp_forward_tail_tp2(x, ah, positions, rope_positions, envelope, mtp_hidden, staging,
+                         accepted, attention_column);
 }
 
 void TextContext::proposal_argmax_tp2(
     const std::array<Tensor, kMaximumExecutionDevices>& hidden,
-    const std::array<Tensor, kMaximumExecutionDevices>&, Tensor& tokens) {
-    const int columns = hidden[0].ne[1];
+    const std::array<Tensor, kMaximumExecutionDevices>& destinations, bool packet_proposal) {
     const auto heads = rank_map([&](int rank) {
         if (proposal_head_ == nullptr) {
             return rank == 0 ? *lm_head_ : *lm_head_peer_[rank - 1];
@@ -2825,13 +3011,26 @@ void TextContext::proposal_argmax_tp2(
         }
         return *head;
     });
+    if (packet_proposal && proposal_head_ids_ != nullptr) {
+        const auto maps = rank_map([&](int rank) {
+            return rank == 0 ? proposal_head_ids_ : proposal_head_ids_peer_[rank - 1];
+        });
+        const auto workspace = workspaces();
+        if (ops::try_proposal_argmax_tp4_packet(active(hidden), active(heads), active(maps),
+                active(destinations), active(workspace), ec(), *tp_[0].events)) return;
+    }
     const int total = proposal_head_ == nullptr ? kCfg.token_domain : proposal_head_n_ * ec().device_count;
+    head_argmax_tp(hidden, heads, total, destinations, true);
+}
+
+void TextContext::proposal_argmax_tp2(const std::array<Tensor, kMaximumExecutionDevices>& hidden, Tensor& origin_token) {
+    const int columns = hidden[0].ne[1];
     const auto work = workspaces();
     auto scopes = workspace_scopes();
     const auto destinations = rank_map([&](int rank) {
-        return rank == 0 ? tokens : work[rank]->alloc(DType::I32, {columns});
+        return rank == 0 ? origin_token : work[rank]->alloc(DType::I32, {columns});
     });
-    head_argmax_tp(hidden, heads, total, destinations, true);
+    proposal_argmax_tp2(hidden, destinations);
 }
 
 void TextContext::target_verify_batch(const std::array<Tensor, kMaximumExecutionDevices>& ids,
@@ -3025,38 +3224,43 @@ void TextContext::target_verify_batch(const std::array<Tensor, kMaximumExecution
             target_argmax_tp2(flat_hidden,
                               rank_map([&](int rank) { return target_tokens[rank].view({width * batch}); }));
         } else {
-            logits_tp2(flat_hidden, flat_logits);
-            for_each_rank(execution, [&](int rank) {
-                const auto r = static_cast<std::size_t>(rank);
-                Tensor flat_tokens = target_tokens[r].view({width * batch});
-                ops::argmax(flat_logits[r], flat_tokens, kCfg.token_domain, stream_for(rank));
-            });
+            logits_tp2(flat_hidden, flat_logits, true);
+            Tensor flat_tokens = target_tokens[0].view({width * batch});
+            ops::argmax(flat_logits[0], flat_tokens, kCfg.token_domain, stream_for(0));
         }
     }
     work_.reset();
     for (const PeerExecution& peer : tp_) { peer.work->reset(); }
 }
 
-void TextContext::mtp_forward_decode_batch(const Tensor& ids,
+void TextContext::mtp_forward_decode_batch(const std::array<Tensor, kMaximumExecutionDevices>& ids,
                                            const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                                            const std::array<Tensor, kMaximumExecutionDevices>& cache_positions,
                                            const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
                                            const std::array<Tensor, kMaximumExecutionDevices>& valid_columns,
                                            const std::array<Tensor, kMaximumExecutionDevices>& kv_table_rows,
                                            ops::GqaExecutionEnvelope envelope,
-                                           const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden) {
+                                           const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden,
+                                           std::span<const Tensor> accepted,
+                                       std::span<const Tensor> attention_column) {
     if (!tp2()) { throw std::logic_error("tensor-parallel MTP decode requires a peer"); }
     if (batch_mtp_kv_ == nullptr || std::any_of(tp_.begin(), tp_.end(), [](const auto& peer) { return peer.batch_mtp_kv == nullptr; })) {
         throw std::runtime_error("MTP forward is not enabled");
     }
-    const std::int32_t width = ids.ne[0];
-    const std::int32_t batch = ids.ne[1];
+    const std::int32_t width = ids[0].ne[0];
+    const std::int32_t batch = ids[0].ne[1];
     if (width <= 0 || width > static_cast<std::int32_t>(kMaximumMtpDraftTokens + 1) || batch <= 0 ||
         batch > static_cast<std::int32_t>(kMaximumConcurrency)) {
         throw std::invalid_argument("MTP decode batch shape is outside the supported domain");
     }
-    require_tensor_shape(ids, DType::I32, {width, batch}, "MTP decode batch ids");
+    if (!accepted.empty() && accepted.size() != ec().device_count) {
+        throw std::invalid_argument("MTP alignment selectors must match the active ranks");
+    }
+    if (!attention_column.empty() && attention_column.size() != ec().device_count) {
+        throw std::invalid_argument("MTP attention selectors must match the active ranks");
+    }
     for (std::size_t r = 0; r < ec().device_count; ++r) {
+        require_tensor_shape(ids[r], DType::I32, {width, batch}, "MTP decode batch ids");
         require_tensor_shape(hidden[r], DType::BF16, {kCfg.hidden, width, batch},
                              "MTP decode batch target hidden");
         require_tensor_shape(cache_positions[r], DType::I32, {width, batch},
@@ -3066,8 +3270,14 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids,
         require_tensor_shape(valid_columns[r], DType::I32, {batch},
                              "MTP decode batch valid columns");
         require_tensor_shape(kv_table_rows[r], DType::I32, {batch}, "MTP decode batch KV rows");
-        require_tensor_shape(mtp_hidden[r], DType::BF16, {kCfg.hidden, width, batch},
-                             "MTP decode batch hidden");
+        if (accepted.empty()) {
+            require_tensor_shape(mtp_hidden[r], DType::BF16, {kCfg.hidden, width, batch},
+                                 "MTP decode batch hidden");
+        } else {
+            require_tensor_shape(accepted[r], DType::I32, {batch}, "MTP alignment selectors");
+            require_tensor_shape(mtp_hidden[r], DType::BF16, {kCfg.hidden, batch},
+                                 "MTP alignment hidden");
+        }
     }
 
     ScopedValue<const Tensor*> backend_binding(active_backend_kv_table_rows_, &kv_table_rows[0]);
@@ -3076,22 +3286,15 @@ void TextContext::mtp_forward_decode_batch(const Tensor& ids,
     ScopedValue<std::array<const Tensor*, kMaximumExecutionDevices - 1>> peer_valid_binding(peer_valid_columns_, peer_positions(valid_columns));
     ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, batch);
     ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
-    mtp_forward_core_tp2(ids, hidden, cache_positions, rope_positions, envelope, mtp_hidden);
+    mtp_forward_core_tp2(active(ids), hidden, cache_positions, rope_positions, envelope, mtp_hidden,
+                         nullptr, accepted, attention_column);
 }
 
 void TextContext::mtp_propose_batch(const std::array<Tensor, kMaximumExecutionDevices>& hidden,
-                                    const std::array<Tensor, kMaximumExecutionDevices>& logits, Tensor& draft_tokens) {
+                                    const std::array<Tensor, kMaximumExecutionDevices>& draft_tokens,
+                                    bool packet_proposal) {
     if (!tp2()) { throw std::logic_error("tensor-parallel MTP proposal requires a peer"); }
-    const std::int32_t batch = hidden[0].ne[1];
-    for (std::size_t r = 0; r < ec().device_count; ++r) {
-        require_tensor_shape(hidden[r], DType::BF16, {kCfg.hidden, batch},
-                             "MTP proposal batch hidden");
-        require_tensor_shape(logits[r], DType::BF16, {kCfg.vocab, batch},
-                             "MTP proposal batch logits");
-    }
-    require_tensor_shape(draft_tokens, DType::I32, {batch}, "MTP proposal batch tokens");
-    auto scopes = workspace_scopes();
-    proposal_argmax_tp2(hidden, logits, draft_tokens);
+    proposal_argmax_tp2(hidden, draft_tokens, packet_proposal);
 }
 
 void TextContext::mtp_forward_batch(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
@@ -3132,11 +3335,11 @@ void TextContext::mtp_forward_batch(const Tensor& ids, const std::array<Tensor, 
         require_tensor_shape(*draft_token, DType::I32, {1}, "MTP draft token");
     }
 
-    mtp_forward_core_tp2(ids, hidden, positions, rope_positions, envelope, mtp_hidden,
+    mtp_forward_core_tp2(std::span(&ids, 1), hidden, positions, rope_positions, envelope, mtp_hidden,
                          input_embeddings);
     if (logits_column >= 0) {
         const auto columns = rank_map([&](int rank) { return mtp_hidden[rank].slice(1, logits_column, 1); });
-        proposal_argmax_tp2(columns, *logits, *draft_token);
+        proposal_argmax_tp2(columns, *draft_token);
     }
 }
 
@@ -3169,9 +3372,9 @@ void TextContext::mtp_forward_ar_step(const Tensor& token,
         ops::offset_i32_positions(position[r], io_for(rank).rope_delta, rope_position[r],
                                   stream_for(rank));
     });
-    mtp_forward_core_tp2(token, previous_hidden, position, rope_position, envelope, mtp_hidden);
+    mtp_forward_core_tp2(std::span(&token, 1), previous_hidden, position, rope_position, envelope, mtp_hidden);
     auto logits_scope_all = workspace_scopes();
-    proposal_argmax_tp2(mtp_hidden, logits, draft_token);
+    proposal_argmax_tp2(mtp_hidden, draft_token);
 }
 
 void TextContext::mtp_prefill_chunk_tp2(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
@@ -3230,7 +3433,7 @@ void TextContext::mtp_prefill_chunk_tp2(const Tensor& ids, const std::array<Tens
         auto bulk_scope_all = workspace_scopes();
         std::array<Tensor, kMaximumExecutionDevices> x;
         std::array<Tensor, kMaximumExecutionDevices> ah;
-        mtp_forward_stem_tp2(ids, hidden, x, ah, staging, input_embeddings);
+        mtp_forward_stem_tp2(std::span(&ids, 1), hidden, x, ah, staging, input_embeddings);
 
         std::array<Tensor, kMaximumExecutionDevices> k_flat;
         std::array<Tensor, kMaximumExecutionDevices> v_flat;
@@ -3314,30 +3517,33 @@ void TextContext::mtp_prefill_chunk_tp2(const Tensor& ids, const std::array<Tens
                                   *ws[r], a[r], s);
         ops::sigmoid_mul(gate, a[r], s);
     });
-    ops::linear_row_parallel(active(rank_map([&](int rank) { return a[rank].view({kCfg.q_size / ec().device_count, 1}); })),
-                             active(rank_map([&](int rank) { return *mtp_weights_for(rank).o_proj; })), active(o),
-                             active(last_staging), execution, *tp_[0].events);
-    for_each_rank(execution, [&](int rank) {
-        const auto r   = static_cast<std::size_t>(rank);
-        cudaStream_t s = stream_for(rank);
-        ops::residual_add(o[r], x_last[r], s);
-        ops::rmsnorm(x_last[r], *mtp_weights_for(rank).post_attn_norm, kCfg.rms_eps, true, mh[r],
-                     s);
+    const auto post_attention_weight = rank_map([&](int rank) {
+        return *mtp_weights_for(rank).post_attn_norm;
     });
+    const ops::ReplicatedRmsNorm post_attention_norm{
+        active(post_attention_weight), active(mh), kCfg.rms_eps, true};
+    const auto attention = rank_map([&](int rank) {
+        return a[rank].view({kCfg.q_size / ec().device_count, 1});
+    });
+    const auto output_weights = rank_map([&](int rank) { return *mtp_weights_for(rank).o_proj; });
+    const std::array<WorkspaceArena*, kMaximumExecutionDevices> no_scratch{};
+    ops::linear_row_parallel_residual_rmsnorm(active(attention), active(output_weights), active(o),
+        active(x_last), active(last_staging), post_attention_norm, active(no_scratch), execution,
+        *tp_[0].events);
     {
-        auto post_scope_all = workspace_scopes();
+        auto scopes = workspace_scopes();
+        const auto final_weight = rank_map([&](int rank) { return *mtp_weights_for(rank).norm; });
+        for (int rank = 0; rank < ec().device_count; ++rank) {
+            require_tensor_shape((*final_hidden)[rank], DType::BF16, {kCfg.hidden, 1},
+                                 "MTP final prefill hidden");
+        }
+        const ops::ReplicatedRmsNorm final_norm{
+            active(final_weight), active(*final_hidden), kCfg.rms_eps, true};
         Variant::mtp_post_mixer(
             active(mh), active(rank_map([&](int rank) { return &mtp_weights_for(rank).payload->post_mixer; })),
-            x_last, active(last_staging), active(ws), execution, *tp_[0].events);
+            active(x_last), active(last_staging), final_norm, active(ws), execution, *tp_[0].events);
     }
-    for_each_rank(execution, [&](int rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        require_tensor_shape((*final_hidden)[r], DType::BF16, {kCfg.hidden, 1},
-                             "MTP final prefill hidden");
-        ops::rmsnorm(x_last[r], *mtp_weights_for(rank).norm, kCfg.rms_eps, true,
-                     const_cast<Tensor&>((*final_hidden)[r]), stream_for(rank));
-    });
-    proposal_argmax_tp2(*final_hidden, *logits, *draft_token);
+    proposal_argmax_tp2(*final_hidden, *draft_token);
 }
 
 } // namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS::schedule

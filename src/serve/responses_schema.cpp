@@ -606,6 +606,7 @@ void reject_unknown_top_level(const Json& body) {
         "stream",
         "stream_options",
         "temperature",
+        "thinking_budget",
         "text",
         "tool_choice",
         "tools",
@@ -758,6 +759,10 @@ ResponsesRequest parse_request_impl(const Json& body, const RequestLimits& limit
     parse_tools(body, out);
     parse_tool_choice(body, out);
     parse_reasoning(body, out);
+    if (const auto budget = optional_int(body, "thinking_budget")) {
+        if (*budget <= 0) { bad_request("thinking_budget must be positive", "thinking_budget"); }
+        out.generation.thinking_budget = static_cast<std::uint32_t>(*budget);
+    }
     out.generation.preserve_thinking = parse_openai_preserve_thinking(body);
 
     if (const std::optional<double> temperature = optional_number(body, "temperature")) {

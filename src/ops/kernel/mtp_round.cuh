@@ -11,6 +11,7 @@ __global__ void mtp_prepare_next_round_kernel(
     const std::int32_t* verify_ids, const std::int32_t* next_anchors, const std::int32_t* accepted,
     const std::int32_t* updated_frontiers, const std::int32_t* remaining_budgets,
     const std::int32_t* licensed_counts, const std::int32_t* rope_deltas,
+    const std::int32_t* draft_limits,
     std::int32_t* alignment_ids, std::int32_t* next_extents, std::int32_t* ar_positions,
     std::int32_t* ar_rope_positions, std::int32_t* ar_valid_columns, std::int32_t k,
     std::int32_t ar_step_stride, std::int32_t max_context) {
@@ -28,7 +29,8 @@ __global__ void mtp_prepare_next_round_kernel(
         const int budget_extent  = remaining > 1 ? remaining - 1 : 0;
         const int context_extent = max_context - updated_frontiers[row] - 1;
         int next                 = budget_extent < context_extent ? budget_extent : context_extent;
-        next                     = next < 0 ? 0 : (next > k ? k : next);
+        const int draft_limit    = max(0, min(k, draft_limits[row]));
+        next                     = max(0, min(next, draft_limit));
         next_extents[row]        = next;
         const int steps          = k > 1 ? k - 1 : 1;
         for (int s = 0; s < steps; ++s) {

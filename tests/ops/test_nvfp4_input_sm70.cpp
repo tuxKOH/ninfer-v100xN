@@ -10,6 +10,7 @@
 #include "ops/gdn_input_proj/gdn_projected_conv.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 
+#include <cuda_fp16.h>
 #include <iostream>
 
 using namespace ninfer;
@@ -111,6 +112,36 @@ int exercise(bool attention, int tp) {
             cuda_check(cudaGraphLaunch(exec, stream), "replay input");
             cuda_synchronize(stream);
             failures += verify();
+            if (tp == 4 && tokens == 5 && fp32_scale) {
+                const auto expected_q = query.values(), expected_k = key.values();
+                const auto expected_gate = gate.values(), expected_v = value.values();
+                DeviceBuffer image_storage(x.bytes());
+                Tensor image(image_storage.p, DType::FP16, {5120, tokens});
+                cudaGraph_t image_graph;
+                cudaGraphExec_t image_exec;
+                cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal),
+                           "capture FP16 attention input");
+                ops::detail::attn_input_volta_tp4_launch(image, weight, q, g, k, v,
+                                                        &workspace, stream);
+                cuda_check(cudaStreamEndCapture(stream, &image_graph), "finish FP16 input capture");
+                cuda_check(cudaGraphInstantiate(&image_exec, image_graph, nullptr, nullptr, 0),
+                           "instantiate FP16 input");
+                std::vector<__half> image_host(x_host.size());
+                for (std::size_t i = 0; i < x_host.size(); ++i) {
+                    image_host[i] = __float2half_rn(x_host[i]);
+                }
+                image_storage.copy_from_host(image_host.data(), image.bytes());
+                cuda_check(cudaGraphLaunch(image_exec, stream), "replay FP16 attention input");
+                cuda_synchronize(stream);
+                failures += verify();
+                if (expected_q != query.values() || expected_k != key.values() ||
+                    expected_gate != gate.values() || expected_v != value.values()) {
+                    std::cerr << prefix << ": FP16 input changed the projection\n";
+                    ++failures;
+                }
+                cuda_check(cudaGraphExecDestroy(image_exec), "destroy FP16 input exec");
+                cuda_check(cudaGraphDestroy(image_graph), "destroy FP16 input graph");
+            }
             cuda_check(cudaGraphExecDestroy(exec), "destroy input exec");
             cuda_check(cudaGraphDestroy(graph), "destroy input graph");
         } else {

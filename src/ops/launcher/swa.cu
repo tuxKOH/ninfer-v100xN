@@ -127,7 +127,7 @@ void swa_launch(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
             constexpr int RowWarps = 4;
             const dim3 warp_grid((kBidirectionalGqaQHeads * Tokens + RowWarps - 1) / RowWarps,
                                  plan.split_capacity, q.ne[3]);
-            swa_volta_partial_kernel<Tokens><<<warp_grid, RowWarps * 32, 0, stream>>>(
+            swa_volta_partial_kernel<Tokens, Tokens == 8><<<warp_grid, RowWarps * 32, 0, stream>>>(
                 static_cast<const __nv_bfloat16*>(q.data),
                 static_cast<const __nv_bfloat16*>(query_k.data),
                 static_cast<const __nv_bfloat16*>(query_v.data),

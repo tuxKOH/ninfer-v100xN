@@ -381,6 +381,28 @@ void gdn_input_proj_conv_snapshot_column_parallel(
     std::span<const Tensor> z, std::span<WorkspaceArena* const> workspace,
     const ExecutionContext& ec);
 
+// The fused SM70 TP4 NVFP4 fast profile at B1/T5 also accepts the FP16
+// conversion of the BF16 activation, as consumed by its projection.
+struct ReplicatedRmsNorm;
+class PeerEvents;
+
+struct GdnRecordControl {
+    Weight projection; // Contiguous BF16 [24,5120], with 12 A rows followed by 12 B rows.
+    Tensor a_log;
+    Tensor dt_bias;
+    Tensor g;
+    Tensor beta;
+};
+
+// Consumes the preceding TP4 down projection's published residual and writes
+// the collective sum, normalized images, convolution records and optional controls.
+struct GdnInputNormHandoff {
+    std::span<const Tensor> residual;
+    const ReplicatedRmsNorm& norm;
+    const PeerEvents& events;
+    std::span<const GdnRecordControl> control{};
+};
+
 void gdn_input_proj_conv_record_column_parallel(
     std::span<const Tensor> x, std::span<const Weight> query_key_value_z_weight,
     std::span<const Tensor> conv_weight, std::span<const Tensor> conv_states,
@@ -388,7 +410,8 @@ void gdn_input_proj_conv_record_column_parallel(
     std::span<const Tensor> conv_record, std::span<const Tensor> query,
     std::span<const Tensor> key, std::span<const Tensor> value, std::span<const Tensor> z,
     LinearPolicy policy, std::span<WorkspaceArena* const> workspace,
-    const ExecutionContext& ec);
+    const ExecutionContext& ec,
+    const GdnInputNormHandoff* norm_handoff = nullptr);
 
 /** Q4G64_F16S/Q5G64_F16S split-storage two-weight record form (A16 only). */
 void gdn_input_proj_conv_record_column_parallel(

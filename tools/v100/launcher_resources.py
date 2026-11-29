@@ -9,6 +9,7 @@ from functools import lru_cache
 import csv
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,10 +18,24 @@ import subprocess
 
 MIB = 1024 ** 2
 GIB = 1024 ** 3
+DEFAULT_RAM_RATIO = '1.7'
+QUASAR_V3_ID = bytes.fromhex('39be2299c2b94512abd51ffe079830f2')
+
+
+def ram_kv_cap(context: int, prefill_wave: int, cap: int, ratio: str) -> int:
+    value = float(ratio)
+    if not 1 <= value <= 64:
+        raise ValueError('RAM-KV context:GPU ratio must be in [1,64]')
+    minimum = prefill_wave + 8192
+    maximum = (context + 63) // 64 * 64
+    window = cap or max(minimum, math.ceil(context / value / 64) * 64)
+    if window % 64 or not minimum <= window <= maximum:
+        raise ValueError(f'RAM-KV window must be a multiple of 64 in {minimum}..{maximum}')
+    return window
 
 
 @lru_cache(maxsize=8)
-def _directory(path: str, size: int, modified: int) -> tuple[dict, ...]:
+def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], bool]:
     with Path(path).open('rb') as stream:
         prefix = stream.read(16)
         if len(prefix) != 16:
@@ -31,13 +46,14 @@ def _directory(path: str, size: int, modified: int) -> tuple[dict, ...]:
         prefix_bytes = 32 if magic[-1] == 3 else 16
         if not 0 < length <= min(size - prefix_bytes, 32 * MIB):
             raise ValueError('模型目录长度无效')
-        if magic[-1] == 3:
-            stream.read(16)  # Published v3 framing has a 32-byte prefix.
+        v3_id = stream.read(16) if magic[-1] == 3 else b''
         directory = json.loads(stream.read(length))
     model = directory.get('identity', {}).get('model_id', directory.get('metadata', {}).get('name'))
     if model not in ('qwen3.6-27b', 'qwen3.8-27b'):
         raise ValueError('当前显存预估适用于已注册的 27B 模型')
-    return tuple(dict(obj, name=obj.get('name', obj.get('id'))) for obj in directory['objects'])
+    objects = tuple(dict(obj, name=obj.get('name', obj.get('id'))) for obj in directory['objects'])
+    quasar = v3_id == QUASAR_V3_ID or directory.get('identity', {}).get('weights_id') == 'quasar-nvfp4'
+    return objects, quasar
 
 
 @dataclass(frozen=True)
@@ -56,7 +72,10 @@ class MemoryOptions:
     vision_device: str = "gpu"
     vision_tokens: int = 1024
     graphs: bool = True
+    adaptive_mtp: bool = False
     ram_window: int = 0
+    volta_long_attention: bool = False
+    volta_fast_decode: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,17 +100,18 @@ class MemoryEstimate:
 
 def estimate_memory(path: Path, options: MemoryOptions) -> list[MemoryEstimate]:
     stat = path.stat()
-    objects = _directory(str(path.resolve()), stat.st_size, stat.st_mtime_ns)
+    objects, quasar = _directory(str(path.resolve()), stat.st_size, stat.st_mtime_ns)
     o = options
     if o.tp not in (1, 2, 4) or o.pp not in (1, 2) or (o.pp == 2 and o.tp != 1):
         raise ValueError('请选择 TP1/TP2/TP4 或 TP1/PP2')
     if o.context <= 0 or o.chunk <= 0 or o.concurrency <= 0:
         raise ValueError('上下文、chunk 和并发须为正数')
-    capacity = o.ram_window or (o.context if o.capacity in ('', 'auto') else int(o.capacity))
+    capacity = o.ram_window * o.concurrency or (o.context if o.capacity in ('', 'auto') else int(o.capacity))
     if capacity <= 0:
         raise ValueError('KV 容量须为正数')
     capacity = (capacity + 63) // 64 * 64
     weights = [0] * (o.tp * o.pp)
+    single_quasar = quasar and o.tp == 1 and o.pp == 1
     host_vision_bytes = 0
     for obj in objects:
         name = obj['name']
@@ -108,13 +128,24 @@ def estimate_memory(path: Path, options: MemoryOptions) -> list[MemoryEstimate]:
             continue
         if name.startswith('mtp/') and o.backend != 'mtp':
             continue
-        if name.startswith(('dflash/', 'dflash2/')) and o.backend != 'dflash':
+        if name.startswith(('dflash/', 'dflash2/')):
+            if o.backend == 'dflash':
+                if o.tp == 4 and name.endswith(('/mlp/gate_up', '/mlp/down')):
+                    for rank in range(o.tp):
+                        weights[rank] += (obj['bytes'] + o.tp - 1) // o.tp
+                else:
+                    weights[0] += obj['bytes']
             continue
         if name in ('text/draft_head', 'text/draft_head_token_ids') and not (o.optimized and o.backend != 'none'):
             continue
         if not name.startswith(('text/', 'mtp/', 'dflash/', 'dflash2/')):
             continue
-        if o.pp == 2:
+        if single_quasar and o.ram_window and name == 'text/token_embedding':
+            continue
+        if (single_quasar and o.volta_fast_decode and
+                name in ('text/draft_head', 'text/draft_head_token_ids')):
+            weights[0] += obj['bytes'] * min(65536, obj['shape'][0]) // obj['shape'][0]
+        elif o.pp == 2:
             match = re.match(r'text/layers/(\d+)/', name)
             ranks = [1 if int(match[1]) < 32 else 0] if match else [0]
             if name == 'text/token_embedding':
@@ -122,8 +153,7 @@ def estimate_memory(path: Path, options: MemoryOptions) -> list[MemoryEstimate]:
             for rank in ranks:
                 weights[rank] += obj['bytes']
         else:
-            replicated = (name == 'text/token_embedding' or len(obj.get('shape', [])) < 2 or
-                          name.startswith(('dflash/', 'dflash2/')))
+            replicated = name == 'text/token_embedding' or len(obj.get('shape', [])) < 2
             per_rank = obj['bytes'] if replicated else (obj['bytes'] + o.tp - 1) // o.tp
             for rank in range(o.tp):
                 weights[rank] += per_rank
@@ -131,7 +161,12 @@ def estimate_memory(path: Path, options: MemoryOptions) -> list[MemoryEstimate]:
     main_kv = capacity * token_bytes // (o.tp * o.pp)
     # Persistent GDN matrix/conv state, plus a conservative speculative-record allowance.
     gdn = 48 * (48 * 128 * 128 * 4 + 10240 * 3 * 2) // (o.tp * o.pp)
-    state = gdn * (2 * o.concurrency + bool(o.ram_window))
+    overlaps_replay = (o.tp == 4 and o.concurrency == 1 and o.backend == 'mtp' and
+                       o.drafts == 4 and o.volta_long_attention and o.volta_fast_decode)
+    state = gdn * (2 * o.concurrency + bool(o.ram_window or overlaps_replay))
+    if o.ram_window and o.tp == 2:
+        layers = 16 + (o.backend == 'mtp')
+        state += layers * o.concurrency * ((o.context + 63) // 64 + 2) * 256 * 2 * 4
     if o.backend != 'none':
         state += 64 * MIB * o.concurrency * (o.drafts + 1) // (5 * o.tp * o.pp)
     chunk = min(o.chunk, o.context)
@@ -149,7 +184,8 @@ def estimate_memory(path: Path, options: MemoryOptions) -> list[MemoryEstimate]:
     graph_mib = ((24 if o.context <= 4096 else 94) if o.backend == 'mtp' else
                  (64 if o.context <= 4096 else 96) if o.backend == 'dflash' else
                  20 if o.tp * o.pp > 1 else 12)
-    graph = graph_mib * MIB * o.concurrency if o.graphs else 0
+    graph_slots = o.concurrency + int(o.backend == 'mtp' and o.adaptive_mtp and o.drafts > 1)
+    graph = graph_mib * MIB * graph_slots if o.graphs else 0
     results = []
     for rank, weight in enumerate(weights):
         kv = main_kv

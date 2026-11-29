@@ -9,6 +9,8 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -16,9 +18,10 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 int main(int argc, char** argv) {
     try {
-        if (argc < 7) { throw std::invalid_argument("usage: bench ARTIFACT CORPUS INPUT_TOKENS CONCURRENCY OUTPUT_TOKENS REPORT.json [--tp 2|4] [--kv-capacity TOKENS] [--prefill-decode-rounds N]"); }
+        if (argc < 7) { throw std::invalid_argument("usage: bench ARTIFACT CORPUS INPUT_TOKENS CONCURRENCY OUTPUT_TOKENS REPORT.json [--tp 2|4] [--kv-capacity TOKENS] [--prefill-decode-rounds N] [--warmup-group 0|1] [--prompt-rows 0|1]"); }
         const unsigned length = std::stoul(argv[3]), concurrency = std::stoul(argv[4]), output = std::stoul(argv[5]);
         unsigned tp = 2, kv_capacity = 180000, decode_rounds = 1;
+        bool warmup_group = false, prompt_rows = false;
         for (int i = 7; i < argc; i += 2) {
             if (i + 1 >= argc) { throw std::invalid_argument("benchmark option requires a value"); }
             const std::string option = argv[i];
@@ -26,6 +29,8 @@ int main(int argc, char** argv) {
             if (option == "--tp") { tp = value; }
             else if (option == "--kv-capacity") { kv_capacity = value; }
             else if (option == "--prefill-decode-rounds") { decode_rounds = value; }
+            else if (option == "--warmup-group" && value <= 1) { warmup_group = value != 0; }
+            else if (option == "--prompt-rows" && value <= 1) { prompt_rows = value != 0; }
             else { throw std::invalid_argument("unknown benchmark option: " + option); }
         }
         if (length < 1 || length > 85000 || concurrency < 1 || concurrency > 8 || output < 2) {
@@ -35,11 +40,29 @@ int main(int argc, char** argv) {
         if ((tp != 2 && tp != 4) || kv_capacity < 180000 || length + output + 7 > 180000) {
             throw std::invalid_argument("invalid tensor-parallel width or KV capacity");
         }
-        std::vector<ninfer::TokenId> ids;
         std::ifstream corpus(argv[2]);
-        ninfer::TokenId token;
-        while (corpus >> token && ids.size() < length) { ids.push_back(token); }
-        if (ids.size() != length) { throw std::runtime_error("corpus too short"); }
+        if (!corpus) { throw std::runtime_error("could not open the prompt fixture"); }
+        std::vector<std::vector<ninfer::TokenId>> prompts_ids(concurrency);
+        if (prompt_rows) {
+            std::string line;
+            for (auto& ids : prompts_ids) {
+                if (!std::getline(corpus, line)) {
+                    throw std::runtime_error("expected one prompt row per request");
+                }
+                std::istringstream row(line);
+                ninfer::TokenId token;
+                while (row >> token) { ids.push_back(token); }
+                if (!row.eof() || ids.size() != length) {
+                    throw std::runtime_error("prompt row does not contain the required token IDs");
+                }
+            }
+        } else {
+            auto& ids = prompts_ids.front();
+            ninfer::TokenId token;
+            while (ids.size() < length && corpus >> token) { ids.push_back(token); }
+            if (ids.size() != length) { throw std::runtime_error("corpus too short"); }
+            std::fill(prompts_ids.begin() + 1, prompts_ids.end(), ids);
+        }
         ninfer::EngineOptions options;
         options.artifact_path = argv[1]; options.tp = tp;
         for (unsigned rank = 0; rank < tp; ++rank) { options.devices.push_back(rank); }
@@ -56,6 +79,13 @@ int main(int argc, char** argv) {
         options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
         options.volta_long_attention = true; options.volta_fast_decode = true;
         options.prefix_cache_tokens = 0; // Cold independent requests; no historical RAM transfers.
+        std::vector<std::pair<double, std::uint32_t>> full_batch_samples;
+        full_batch_samples.reserve(output + 32);
+        std::uint64_t full_batch_tokens = 0;
+        options.full_batch_decode_observer = [&](double seconds, std::uint32_t committed) {
+            full_batch_samples.emplace_back(seconds, committed);
+            full_batch_tokens += committed;
+        };
         ninfer::Engine engine(options);
         const auto settled_stats = [&](std::uint64_t expected) {
             const auto deadline = Clock::now() + std::chrono::seconds(5);
@@ -75,13 +105,29 @@ int main(int argc, char** argv) {
         request.execution.sampling.presence_penalty = 0.0F;
         request.execution.sampling.frequency_penalty = 0.0F;
         request.stop.include_model_defaults = false;
-        // Warm the graph execution path outside the group measurement.
-        auto warm = request; warm.execution.requested_output_tokens = 32;
-        (void)engine.generate(engine.prepare_tokens({198, 220, 198, 220}), warm);
+        std::uint64_t warmup_tokens = 31;
+        if (warmup_group) {
+            std::vector<ninfer::GenerationHandle> warm;
+            for (unsigned i = 0; i < concurrency; ++i) {
+                warm.push_back(engine.submit(engine.prepare_tokens(prompts_ids[i]), request));
+            }
+            for (auto& handle : warm) {
+                if (handle.wait().generated_token_ids.size() != output) {
+                    throw std::runtime_error("incomplete warmup output");
+                }
+            }
+            warmup_tokens = std::uint64_t(concurrency) * (output - 1);
+        } else {
+            auto warm = request;
+            warm.execution.requested_output_tokens = 32;
+            (void)engine.generate(engine.prepare_tokens({198, 220, 198, 220}), warm);
+        }
         std::vector<ninfer::PreparedPrompt> prompts;
-        for (unsigned i = 0; i < concurrency; ++i) { prompts.push_back(engine.prepare_tokens(ids)); }
+        for (unsigned i = 0; i < concurrency; ++i) { prompts.push_back(engine.prepare_tokens(prompts_ids[i])); }
         Json rows = Json::array(), samples = Json::array();
-        const auto before = settled_stats(31);
+        const auto before = settled_stats(warmup_tokens);
+        full_batch_samples.clear();
+        full_batch_tokens = 0;
         const auto started = Clock::now();
         const bool profile = std::getenv("NINFER_BENCH_PROFILE") != nullptr;
         if (profile && cudaProfilerStart() != cudaSuccess) {
@@ -130,6 +176,17 @@ int main(int argc, char** argv) {
         const double decode_wall = after.decode_wall_seconds - before.decode_wall_seconds;
         const auto rounds = after.decode_rounds - before.decode_rounds;
         const auto row_rounds = after.decode_row_rounds - before.decode_row_rounds;
+        const auto full_rounds = full_batch_samples.size();
+        std::vector<double> full_batch_seconds;
+        full_batch_seconds.reserve(full_rounds);
+        for (const auto& sample : full_batch_samples) { full_batch_seconds.push_back(sample.first); }
+        const double full_seconds = std::accumulate(full_batch_seconds.begin(), full_batch_seconds.end(), 0.0);
+        double full_median_seconds = 0;
+        if (full_rounds != 0) {
+            std::sort(full_batch_seconds.begin(), full_batch_seconds.end());
+            full_median_seconds = 0.5 * (full_batch_seconds[(full_rounds - 1) / 2] +
+                                          full_batch_seconds[full_rounds / 2]);
+        }
         if (committed != std::uint64_t(concurrency) * (output - 1) || decode_wall <= 0 || rounds == 0) {
             throw std::runtime_error("invalid committed-token timing counters");
         }
@@ -174,19 +231,50 @@ int main(int argc, char** argv) {
             accepted += row.at("accepted").get<std::uint64_t>();
             proposed += row.at("drafted").get<std::uint64_t>();
         }
+        double steady_seconds = 0.0;
+        std::uint64_t steady_tokens = 0;
+        std::vector<double> steady_round_seconds;
+        // Drop the first and last eight full rounds and the first interval, as in 1Cat.
+        for (std::size_t i = 9; i + 8 < full_batch_samples.size(); ++i) {
+            const auto [seconds, count] = full_batch_samples[i];
+            steady_seconds += seconds;
+            steady_tokens += count;
+            steady_round_seconds.push_back(seconds);
+        }
+        std::sort(steady_round_seconds.begin(), steady_round_seconds.end());
+        const double steady_median = steady_round_seconds.empty() ? 0.0 :
+            0.5 * (steady_round_seconds[(steady_round_seconds.size() - 1) / 2]
+                                          + steady_round_seconds[steady_round_seconds.size() / 2]);
         Json report{{"artifact_type", "ninfer_v100_long_concurrency"}, {"input_tokens", length},
             {"prompt_fixture", std::filesystem::path(argv[2]).filename().string()},
+            {"prompt_rows", prompt_rows},
+            {"proposal_head", options.speculative.proposal_head == ninfer::ProposalHead::Optimized
+                                  ? "optimized" : "full"},
             {"concurrency", concurrency}, {"output_tokens_per_request", output},
             {"tp", tp}, {"mtp_drafts", 4}, {"graphs", options.use_cuda_graph},
             {"max_context", options.max_context}, {"kv_capacity", kv_capacity},
             {"prefill_chunk", 1024}, {"prefill_decode_rounds", decode_rounds},
+            {"warmup_group", warmup_group},
             {"long_attention", true}, {"fast_decode", true},
             {"prefix_reuse", false}, {"committed_decode_tokens", committed},
             {"decode_wall_seconds", decode_wall}, {"total_decode_tok_s", committed / decode_wall},
             {"group_makespan_seconds", makespan}, {"group_output_tok_s", double(concurrency * output) / makespan},
             {"decode_rounds", rounds}, {"mean_decode_batch", double(row_rounds) / rounds},
+            {"full_batch_decode_rounds", full_rounds}, {"full_batch_decode_tokens", full_batch_tokens},
+            {"full_batch_decode_seconds", full_seconds},
+            {"full_batch_mean_round_ms", full_rounds ? Json(1000 * full_seconds / full_rounds) : Json(nullptr)},
+            {"full_batch_median_round_ms", full_rounds ? Json(1000 * full_median_seconds) : Json(nullptr)},
+            {"full_batch_measured_tok_s", full_seconds > 0 ? Json(full_batch_tokens / full_seconds) : Json(nullptr)},
+            {"full_batch_mtp4_tok_s_at_70pct", full_median_seconds > 0
+                ? Json(concurrency * 3.8 / full_median_seconds) : Json(nullptr)},
             {"accepted_drafts", accepted}, {"proposed_drafts", proposed},
             {"draft_acceptance_rate", proposed ? double(accepted) / proposed : 0},
+            {"steady_full_batch_decode_rounds", steady_round_seconds.size()},
+            {"steady_full_batch_committed_tokens", steady_tokens},
+            {"steady_full_batch_tok_s", steady_round_seconds.size() >= 16
+                ? Json(steady_tokens / steady_seconds) : Json(nullptr)},
+            {"steady_full_batch_median_round_ms", steady_round_seconds.size() >= 16
+                ? Json(1000 * steady_median) : Json(nullptr)},
             {"committed_tokens_per_round", double(committed) / rounds},
             {"all_live_sampled_wall_seconds", live_wall}, {"all_live_sampled_tokens", live_tokens},
             {"all_live_sampled_tok_s", live_wall > 0 ? Json(live_tokens / live_wall) : Json(nullptr)},

@@ -44,6 +44,7 @@ struct PersistentLayout {
     TensorLayout sampling_config;
     TensorLayout tail_hidden;
     TensorLayout rewrite_checkpoint_hidden;
+    std::optional<TensorLayout> esp_directions;
     std::size_t bytes            = 0;
     std::size_t kv_payload_bytes = 0;
 };
@@ -67,6 +68,7 @@ struct SequencePlanningInputs {
     std::uint32_t prefill_chunk            = 0;
     std::uint32_t draft_window             = 0;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
+    bool adaptive_mtp                      = false;
     DType kv_dtype                         = DType::BF16;
     std::int32_t kv_quant_group            = 0;
     ProposalHead proposal_head             = ProposalHead::Full;
@@ -92,6 +94,7 @@ struct SequencePlanningInputs {
     RamKvOptions ram_kv;
     std::uint32_t prefix_cache_tokens = 384000;
     bool volta_long_attention = false;
+    std::shared_ptr<const EspProjection> esp_projection;
 };
 
 } // namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS
@@ -109,6 +112,7 @@ struct SequencePlanImpl<NINFER_QWEN36_VARIANT> {
     std::uint32_t prefill_chunk            = 0;
     std::uint32_t draft_window             = 0;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
+    bool adaptive_mtp                      = false;
     DType kv_dtype                         = DType::BF16;
     std::int32_t kv_quant_group            = 0;
     ProposalHead proposal_head             = ProposalHead::Full;
@@ -126,6 +130,7 @@ struct SequencePlanImpl<NINFER_QWEN36_VARIANT> {
     RamKvOptions ram_kv;
     std::uint32_t prefix_cache_tokens = 384000;
     bool volta_long_attention = false;
+    std::shared_ptr<const EspProjection> esp_projection;
     NINFER_QWEN36_RUNTIME_NS::PersistentLayout persistent;
     NINFER_QWEN36_RUNTIME_NS::WorkspacePlan workspace;
     std::size_t request_transient_capacity_bytes = 0;

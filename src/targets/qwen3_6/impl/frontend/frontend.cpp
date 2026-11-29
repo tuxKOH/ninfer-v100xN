@@ -688,6 +688,8 @@ public:
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     StopPolicy policy;
     bool preserve_special = false;
+    std::optional<std::uint32_t> thinking_budget;
+    TokenId thinking_close = -1;
     DecoderState state;
     DecoderState preview_state;
     PublishedOutput preview_output;
@@ -770,6 +772,27 @@ OutputSession& OutputSession::operator=(OutputSession&&) noexcept = default;
 
 OutputSession::OutputSession(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
+void OutputSession::validate_output_capacity(std::uint32_t tokens) const {
+    if (impl_->thinking_budget && tokens > *impl_->thinking_budget &&
+        tokens - *impl_->thinking_budget < 2) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           "output capacity after the thinking budget must fit the closing token and an answer token");
+    }
+}
+
+runtime::RoundBudget OutputSession::round_budget(runtime::RoundBudget budget) const {
+    if (!impl_->thinking_budget || !impl_->state.in_reasoning) { return budget; }
+    const auto limit = *impl_->thinking_budget;
+    const auto used = impl_->state.reasoning_tokens;
+    if (used < limit) {
+        budget.generated_tokens_remaining = std::min(budget.generated_tokens_remaining, limit - used);
+    } else if (budget.generated_tokens_remaining != 0) {
+        budget.generated_tokens_remaining = 1;
+        budget.forced_token = impl_->thinking_close;
+    }
+    return budget;
+}
+
 runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                                std::uint32_t budget_remaining,
                                                FinishReason limit_reason) {
@@ -803,7 +826,9 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
                                     std::to_string(token));
         }
 
-        if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
+        if (impl_->preview_state.in_reasoning && token != impl_->thinking_close) {
+            ++impl_->preview_state.reasoning_tokens;
+        }
 
         const bool stop_token =
             std::find(impl_->policy.token_ids.begin(), impl_->policy.token_ids.end(), token) !=
@@ -816,8 +841,8 @@ runtime::OutputDecision OutputSession::preview(std::span<const TokenId> tokens,
         }
 
         StopMatch match;
-        const std::string bytes =
-            impl_->tokenizer->decode_token_bytes(token, !impl_->preserve_special);
+        const std::string bytes = impl_->tokenizer->decode_token_bytes(
+            token, !impl_->preserve_special && token != impl_->thinking_close);
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
                          &match);
 
@@ -1079,12 +1104,25 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
 
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const StopPolicy& caller_stop,
-                                            const OutputOptions& output) const {
+                                            const OutputOptions& output,
+                                            std::optional<std::uint32_t> thinking_budget) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(std::make_unique<OutputSession::Impl>(
-        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning));
+    auto session = std::make_unique<OutputSession::Impl>(
+        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning);
+    if (thinking_budget && prompt.data_->starts_in_reasoning) {
+        if (*thinking_budget == 0 || output.raw) {
+            throw std::invalid_argument("thinking budget requires positive count and parsed output");
+        }
+        const auto ids = impl_->tokenizer->encode(kThinkClose);
+        if (ids.size() != 1 || impl_->tokenizer->decode_token_bytes(ids.front()) != kThinkClose) {
+            throw std::invalid_argument("thinking budget requires a single registered closing token");
+        }
+        session->thinking_budget = thinking_budget;
+        session->thinking_close = ids.front();
+    }
+    return OutputSession(std::move(session));
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

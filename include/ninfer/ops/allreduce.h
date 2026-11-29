@@ -113,11 +113,23 @@ namespace ninfer::ops {
 // one entry per rank; weights are BF16 [D] and outputs are disjoint [D,T]. Outputs
 // are BF16, or (published SM70 TP4 D5120, T1..8 only) the exact FP16 image of
 // that BF16 result. The latter preserves the BF16 rounding before the FP16 cast.
+// Published SM70 TP4 D5120 T40 also admits a contiguous FP16 [16,T,D/16] image
+// for direct consumption by the batch SwiGLU projection.
 struct ReplicatedRmsNorm {
     std::span<const Tensor> weight;
     std::span<const Tensor> output;
     float eps;
     bool unit_offset;
+    // Private [1280,40] FP32 accumulator for the column quarter assigned to each
+    // TP4 verifier rank. Initialize from the represented BF16 residual at entry.
+    std::span<const Tensor> owned_residual{};
+    bool initialize_owned_residual = false;
+    // Optional contiguous FP16 copy of the BF16 norm output for the SM70 TP4
+    // packet sum/norm at D5120, T1..8. It must be disjoint from the primary output.
+    std::span<const Tensor> fp16_image{};
+    // The immediately following TP4 projection consumes the published
+    // packets and produces the norm image it reads.
+    bool defer_to_projection = false;
 };
 
 // Qualifies the actual cross-device copy route at startup. On Linux, first resolve both CUDA
@@ -192,6 +204,10 @@ public:
     [[nodiscard]] void* packet_storage(int rank) const noexcept {
         return packets_[static_cast<std::size_t>(rank)].p;
     }
+    // Independent two-epoch winner exchange for the TP4 proposal head.
+    [[nodiscard]] void* tp4_winner_mailboxes(int rank) const noexcept {
+        return tp4_winner_mailboxes_[static_cast<std::size_t>(rank)].p;
+    }
     static constexpr std::size_t kPacketMaxBytes = 81920;
     static constexpr std::size_t kPacketBlocks = kPacketMaxBytes / (16 * 64);
     static constexpr std::size_t kDevicePacketMaxBytes = 64 * 5120 * sizeof(std::uint16_t);
@@ -214,12 +230,21 @@ private:
     std::array<cudaEvent_t, kMaximumExecutionDevices> inputs_ready_{};
     std::array<cudaEvent_t, kMaximumExecutionDevices> pull_done_{};
     std::array<DeviceBuffer, kMaximumExecutionDevices> packets_{};
+    std::array<DeviceBuffer, kMaximumExecutionDevices> tp4_winner_mailboxes_{};
     std::array<std::unique_ptr<PinnedHostBuffer>, 2> host_packets_{};
     std::array<std::array<void*, 2>, 2> host_packet_aliases_{};
     std::array<DeviceBuffer, 2> host_packet_epochs_{};
     bool direct_peer_access_ = false;
     int ranks_ = 0;
 };
+
+// Reduce BF16 partials in rank order with a BF16 result, then add to each
+// rank's residual and round to BF16 before RMSNorm. Partials may be overwritten.
+// The partial, residual, norm image and staging storage are disjoint.
+void allreduce_sum_residual_rmsnorm(std::span<const Tensor> partial,
+                                   std::span<const Tensor> residual,
+                                   std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+                                   const ExecutionContext& ec, const PeerEvents& events);
 
 /**
  * Summing all-reduce over two or four devices, in place:

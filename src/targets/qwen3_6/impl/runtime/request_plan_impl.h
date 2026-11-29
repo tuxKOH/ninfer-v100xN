@@ -95,8 +95,19 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     auto base                             = std::make_unique<RequestBasePlanImpl>();
     base->summary.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids.size());
     base->summary.requested_output_tokens = options.requested_output_tokens;
-    const std::uint32_t capacity_output =
-        capacity - base->summary.prompt_tokens + static_cast<std::uint32_t>(1);
+    std::uint32_t request_capacity = capacity;
+    const bool resident_vision = prompt.has_media() && ram_kv.gpu_tokens != 0;
+    if (resident_vision) {
+        // Sparse retrieval currently inverts Text1D RoPE. Keep every multimodal
+        // token in the dense resident set, including temporary MTP lookahead.
+        request_capacity = std::min(capacity, RamKvOptions::dense_vision_limit(prefill_chunk, draft_window));
+        if (base->summary.prompt_tokens > request_capacity) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "multimodal prompt exceeds the RAM-KV dense window of " +
+                                   std::to_string(request_capacity) + " tokens");
+        }
+    }
+    const std::uint32_t capacity_output = request_capacity - base->summary.prompt_tokens + 1U;
     base->summary.effective_output_tokens =
         std::min(options.requested_output_tokens, capacity_output);
     base->summary.effective_limit_reason = options.requested_output_tokens <= capacity_output
@@ -105,7 +116,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     base->summary.transient_alignment    = 1;
     base->summary.transient_bytes        = 0;
     base->sampling                       = translate_sampling(options.sampling);
-    base->allow_prefix_reuse             = options.allow_prefix_reuse;
+    base->allow_prefix_reuse             = options.allow_prefix_reuse && !resident_vision;
     base->capture_prefix_checkpoints = options.allow_prefix_reuse && prompt.identity.reusable &&
         !prompt.has_media() && ram_kv.gpu_tokens == 0 &&
         speculative_backend != SpeculativeBackend::DFlash &&
@@ -123,9 +134,10 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
         base->backend_kv_page_entitlement = pages_for_tokens(reserved_context_tokens);
     }
     if (ram_kv.gpu_tokens != 0) {
-        base->text_kv_page_entitlement = decoder->text_kv.pool().page_group_count();
+        base->text_kv_page_entitlement = pages_for_tokens(ram_kv.gpu_tokens);
         base->backend_kv_page_entitlement = decoder->mtp_cache() != nullptr
-            ? std::min(decoder->mtp_cache()->pool().page_group_count(), pages_for_tokens(capacity)) : 0U;
+            ? std::min(decoder->mtp_cache()->pool().page_group_count() / max_concurrency,
+                       pages_for_tokens(capacity)) : 0U;
     }
     base->summary.admission = runtime::AdmissionResources{
         .active_lanes     = 1,

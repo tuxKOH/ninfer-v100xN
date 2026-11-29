@@ -97,6 +97,7 @@ add_library(ninfer_ops STATIC
   ops/launcher/prepare_ragged_prefix.cu
   ops/launcher/prepare_masked_block.cu
   ops/launcher/residual_add.cu
+  ops/launcher/residual_projection.cu
   ops/launcher/rmsnorm.cu
   ops/launcher/rope.cu
   ops/launcher/sampling.cu
@@ -419,6 +420,7 @@ if(NINFER_BUILD_SERVE)
     serve/translate.cpp
     serve/console_log.cpp
     serve/generation_service.cpp
+    serve/external_vision.cpp
     serve/request_log.cpp
     serve/http_server.cpp
     serve/responses_http.cpp
@@ -428,5 +430,5 @@ if(NINFER_BUILD_SERVE)
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
   target_link_libraries(ninfer_serve
     PUBLIC ninfer_engine Threads::Threads
-    PRIVATE ninfer_media_acquire CUDA::cudart)
+    PRIVATE ninfer_media_acquire PkgConfig::LIBCURL CUDA::cudart)
 endif()

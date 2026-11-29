@@ -40,6 +40,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                          std::span(tp).first(state.execution.peers.size()));
         card.set_pipeline(pipeline_execution(state.execution));
         card.set_volta_long_attention(state.execution.volta_long_attention);
+        card.set_residual_projection(state.execution.residual_projection);
 
         Tensor tokens          = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions = ordinary.cache_positions.slice(0, 0, batch_size);

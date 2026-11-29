@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NInfer V100xN</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="mark" aria-hidden="true">N</span> NInfer <small>V100xN</small></div>
+    <div id="state" class="state">未启动</div>
+    <div class="actions">
+      <button id="start" class="primary">启动服务</button>
+      <button id="restart" disabled>重启</button>
+      <button id="stop" disabled>停止</button>
+    </div>
+  </header>
+  <main>
+    <div class="profile">
+      <label for="profiles">配置</label>
+      <select id="profiles" aria-label="已保存的配置"></select>
+      <button id="load-profile">加载</button>
+      <button id="save-profile">另存为</button>
+      <button id="delete-profile">删除</button>
+      <button id="import-profile">导入</button>
+      <button id="export-profile">导出</button>
+      <input id="import-file" type="file" accept=".json,application/json" hidden>
+    </div>
+    <div class="profile">
+      <label for="hardware-profiles">V100 硬件</label>
+      <select id="hardware-profiles"></select>
+      <button id="generate-profile">生成配置</button>
+    </div>
+    <p id="notice" role="status" hidden></p>
+    <div class="layout">
+      <section class="card configuration" aria-label="启动配置">
+        <nav aria-label="设置" id="tabs">
+          <button class="selected" data-tab="engine">推理</button>
+          <button data-tab="generation">生成</button>
+          <button data-tab="media">视觉</button>
+          <button data-tab="experiments">实验</button>
+        </nav>
+        <form id="settings">
+          <fieldset id="engine"></fieldset>
+          <fieldset id="generation" hidden></fieldset>
+          <fieldset id="media" hidden></fieldset>
+          <fieldset id="experiments" hidden></fieldset>
+        </form>
+      </section>
+      <aside class="monitor" aria-label="运行状态">
+        <section class="card padded">
+          <h2>加载进度</h2>
+          <p id="load-label">未启动</p>
+          <progress id="load-progress" max="100" value="0" aria-label="加载进度"></progress>
+          <p id="model-label" class="secondary">—</p>
+          <progress id="model-progress" max="1" value="0" aria-label="模型迁移进度" hidden></progress>
+          <div class="row">
+            <button id="offload" disabled>卸载到内存</button>
+            <button id="reload" disabled>加载回显存</button>
+          </div>
+        </section>
+        <section class="card padded">
+          <h2>显存</h2>
+          <div id="memory" class="secondary">读取中…</div>
+        </section>
+        <section class="card padded">
+          <h2>请求统计</h2>
+          <dl id="metrics">
+            <dt>实时 Prefill</dt><dd id="prefill-rate">—</dd>
+            <dt>实时 Decode</dt><dd id="decode-rate">—</dd>
+            <dt>实时草稿接受率</dt><dd id="draft-rate">—</dd>
+            <dt>最近请求缓存</dt><dd id="latest-cache">—</dd>
+            <dt>累计缓存</dt><dd id="total-cache">—</dd>
+            <dt>上次请求</dt><dd id="last-request">—</dd>
+          </dl>
+        </section>
+      </aside>
+    </div>
+    <section class="card padded console">
+      <div class="console-heading">
+        <h2>服务日志</h2>
+        <div class="row">
+          <button id="health">检查连接</button>
+          <a id="open-api" target="_blank" rel="noopener">打开 API</a>
+          <button id="save-log">保存日志</button>
+          <button id="copy">复制命令</button>
+        </div>
+      </div>
+      <textarea id="command" rows="2" readonly aria-label="启动命令"></textarea>
+      <pre id="log" tabindex="0" aria-label="服务日志"></pre>
+    </section>
+  </main>
+  <dialog id="picker" aria-labelledby="picker-title">
+    <div class="dialog-heading"><h2 id="picker-title">选择文件</h2><button id="close-picker">关闭</button></div>
+    <form id="folder-form" class="row"><input id="folder-path" aria-label="目录路径"><button>前往</button></form>
+    <p id="picker-error" role="status" hidden></p>
+    <div id="files"></div>
+  </dialog>
+</body>
+</html>

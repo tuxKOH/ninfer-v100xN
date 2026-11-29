@@ -1,4 +1,5 @@
 #include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/allreduce.h"
 
 #include "core/layout.h"
 #include "ops/common/split_launch.h"
@@ -81,7 +82,7 @@ ConvGeometry require_snapshot_input(const Tensor& x, std::int32_t hidden) {
     return {width, batch, width * batch};
 }
 
-ConvGeometry require_record_input(const Tensor& x, std::int32_t hidden) {
+ConvGeometry require_record_input(const Tensor& x, std::int32_t hidden, bool fp16_image = false) {
     constexpr std::int32_t kMaximumBatch = 8;
     constexpr std::int32_t kMinimumWidth = 2;
     constexpr std::int32_t kMaximumWidth = 16;
@@ -90,7 +91,14 @@ ConvGeometry require_record_input(const Tensor& x, std::int32_t hidden) {
     if (width < kMinimumWidth || width > kMaximumWidth || batch <= 0 || batch > kMaximumBatch) {
         throw std::invalid_argument("gdn_input_proj_conv_record: unsupported B/T domain");
     }
-    require_conv_tensor(x, hidden, width, batch, "gdn_input_proj_conv_record", "x");
+    if (fp16_image) {
+        if (x.dtype != DType::FP16 || x.ne[0] != hidden || x.ne[3] != 1 ||
+            !x.is_contiguous() || !aligned_to(x.data, 16)) {
+            throw std::invalid_argument("gdn_input_proj_conv_record: invalid FP16 input image");
+        }
+    } else {
+        require_conv_tensor(x, hidden, width, batch, "gdn_input_proj_conv_record", "x");
+    }
     return {width, batch, width * batch};
 }
 
@@ -1548,9 +1556,10 @@ ConvGeometry validate_record_shard_rank(const Tensor& x, const Tensor& conv_weig
                                         const Tensor& conv_states, const Tensor& valid_columns,
                                         const Tensor& initial_state_slots,
                                         const Tensor& conv_record, const Tensor& query,
-                                        const Tensor& key, const Tensor& value, const Tensor& z) {
+                                        const Tensor& key, const Tensor& value, const Tensor& z,
+                                        bool fp16_image = false) {
     constexpr const char* kOp   = "gdn_input_proj_conv_record";
-    const ConvGeometry geometry = require_record_input(x, kShardHidden);
+    const ConvGeometry geometry = require_record_input(x, kShardHidden, fp16_image);
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                             conv_weight.ne[0], geometry);
     require_conv_tensor(conv_record, conv_weight.ne[0], geometry.width, geometry.batch, kOp,
@@ -1790,7 +1799,8 @@ void gdn_input_proj_conv_record_column_parallel(
     std::span<const Tensor> conv_record, std::span<const Tensor> query,
     std::span<const Tensor> key, std::span<const Tensor> value,
     std::span<const Tensor> z, LinearPolicy policy,
-    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec) {
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec,
+    const GdnInputNormHandoff* norm_handoff) {
     constexpr const char* kOp = "gdn_input_proj_conv_record column-parallel";
     require_conv_split_pair(x, ec, kOp);
     require_conv_width(ec, kOp, query_key_value_z_weight, conv_weight, conv_states,
@@ -1800,11 +1810,20 @@ void gdn_input_proj_conv_record_column_parallel(
     require_conv_shard_workspace(workspace, kOp);
     std::array<ConvGeometry, kMaximumExecutionDevices> geometry{};
     for (std::size_t slot = 0; slot < x.size(); ++slot) {
-        validate_fused_shard_weight(query_key_value_z_weight[slot], policy, kOp);
+        const auto& weight = query_key_value_z_weight[slot];
+        validate_fused_shard_weight(weight, policy, kOp);
+        bool fp16_image = false;
+#ifdef NINFER_VOLTA_BUILD
+        fp16_image = x[slot].dtype == DType::FP16 && ec.dev[slot]->sm() == 70 &&
+            ec.device_count == 4 && (x[slot].ne[1] == 5 || x[slot].ne[1] == 6 || x[slot].ne[1] == 8) &&
+            x[slot].ne[2] == 1 &&
+            policy == LinearPolicy::A16Only && weight.volta_fp32_scale && weight.n == 4096 &&
+            weight.qtype == QType::NVFP4 && weight.layout == QuantLayout::VoltaQpnPrepacked;
+#endif
         geometry[slot] = validate_record_shard_rank(
             x[slot], conv_weight[slot], conv_states[slot], valid_columns[slot],
             initial_state_slots[slot], conv_record[slot], query[slot], key[slot], value[slot],
-            z[slot]);
+            z[slot], fp16_image);
     }
     for (int rank = 0; rank < ec.device_count; ++rank) {
         const auto slot = static_cast<std::size_t>(rank);
@@ -1812,6 +1831,77 @@ void gdn_input_proj_conv_record_column_parallel(
             ec, rank, x[slot].data, query_key_value_z_weight[slot].payload, conv_record[slot].data,
             "gdn_input_proj_conv_record column-parallel: every per-rank argument must be resident "
             "on ec.dev[rank]");
+    }
+
+    if (norm_handoff) {
+#ifdef NINFER_VOLTA_BUILD
+        const auto& norm = norm_handoff->norm;
+        const auto residual = norm_handoff->residual;
+        const auto& events = norm_handoff->events;
+        if (ec.device_count != 4 || policy != LinearPolicy::A16Only || !norm.unit_offset ||
+            norm.weight.size() != 4 || norm.output.size() != 4 || norm.fp16_image.size() != 4 ||
+            residual.size() != 4 || !events.packet_storage(0)) {
+            throw std::invalid_argument("TP4 GDN norm handoff: invalid residual or norm ownership");
+        }
+        const auto valid_bf16 = [](const Tensor& tensor, int columns) {
+            return tensor.data && aligned_to(tensor.data, 16) && tensor.is_contiguous() &&
+                tensor.dtype == DType::BF16 && tensor.ne[0] == 5120 && tensor.ne[1] == columns &&
+                tensor.ne[2] == 1 && tensor.ne[3] == 1;
+        };
+        for (int rank = 0; rank < 4; ++rank) {
+            const auto& weight = query_key_value_z_weight[rank];
+            const auto& props = ec.dev[rank]->props;
+            if (ec.dev[rank]->sm() != 70 || !props.cooperativeLaunch || props.multiProcessorCount < 80 ||
+                (geometry[rank].width != 5 && geometry[rank].width != 6 && geometry[rank].width != 8) || geometry[rank].batch != 1 ||
+                !events.packet_storage(rank) || x[rank].dtype != DType::FP16 ||
+                x[rank].data != norm.fp16_image[rank].data ||
+                !valid_bf16(residual[rank], geometry[rank].width) || !valid_bf16(norm.weight[rank], 1) ||
+                !valid_bf16(norm.output[rank], geometry[rank].width) ||
+                weight.qtype != QType::NVFP4 || weight.layout != QuantLayout::VoltaQpnPrepacked ||
+                weight.n != 4096 || weight.k != 5120 || !weight.volta_fp32_scale) {
+                throw std::invalid_argument("TP4 GDN norm handoff: unsupported rank layout");
+            }
+            detail::require_rank_residency(ec, rank, residual[rank].data,
+                norm.weight[rank].data, norm.output[rank].data,
+                "TP4 GDN norm handoff: residual and norm tensors must be rank-local");
+        }
+        const auto control = norm_handoff->control;
+        if (!control.empty()) {
+            require_conv_width(ec, kOp, control);
+            const auto control_weight = [](const Weight& w) {
+                return w.qtype == QType::BF16_CTRL && w.n == 24 && w.k == 5120 &&
+                    w.layout == QuantLayout::Contiguous && w.qdata && aligned_to(w.qdata, 16);
+            };
+            const auto control_tensor = [](const Tensor& t, int columns) {
+                return t.data && t.dtype == DType::FP32 && t.is_contiguous() &&
+                    t.ne[0] == 12 && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1;
+            };
+            for (int rank = 0; rank < 4; ++rank) {
+                const auto& c = control[rank];
+                if (geometry[rank].width != 5 || !control_weight(c.projection) ||
+                    !control_tensor(c.a_log, 1) || !control_tensor(c.dt_bias, 1) ||
+                    !control_tensor(c.g, 5) || !control_tensor(c.beta, 5)) {
+                    throw std::invalid_argument("TP4 GDN norm handoff: invalid BF16 controls");
+                }
+                detail::require_rank_residency(ec, rank, c.a_log.data, c.projection.qdata, c.g.data,
+                    "TP4 GDN norm handoff: controls must be rank-local");
+                detail::require_rank_residency(ec, rank, c.dt_bias.data, nullptr, c.beta.data,
+                    "TP4 GDN norm handoff: controls must be rank-local");
+            }
+        }
+        detail::for_each_rank(ec, [&](int rank) {
+            const auto record = flatten_columns(conv_record[rank], conv_weight[rank].ne[0], geometry[rank]);
+            detail::nvfp4_gdn_input_sm70_published_record_launch(x[rank],
+                query_key_value_z_weight[rank], conv_weight[rank], conv_states[rank],
+                valid_columns[rank], initial_state_slots[rank], record, query[rank], key[rank],
+                value[rank], z[rank], residual[rank], norm.weight[rank], norm.output[rank],
+                events.packet_storage(rank), events.packet_capacity_bytes(), norm.eps, rank,
+                ec.dev[rank]->stream, control.empty() ? nullptr : &control[rank]);
+        });
+        return;
+#else
+        throw std::invalid_argument("TP4 GDN norm handoff requires an SM70 build");
+#endif
     }
 
     std::array<Tensor, kMaximumExecutionDevices> record_dst{};
@@ -1835,7 +1925,8 @@ void gdn_input_proj_conv_record_column_parallel(
         if (ec.dev[rank]->sm() == 70 && w.qtype == QType::NVFP4 &&
             w.layout == QuantLayout::VoltaQpnPrepacked &&
             (w.n == 8192 || w.n == 4096) && w.k == 5120 &&
-            geometry[slot].batch == 1 && geometry[slot].width <= 8) {
+            ((geometry[slot].batch == 1 && geometry[slot].width <= 8) ||
+             (w.n == 4096 && geometry[slot].batch == 8 && geometry[slot].width == 5))) {
             auto input = flatten_columns(x[slot], 5120, geometry[slot]);
             detail::nvfp4_gdn_input_sm70_record_launch(input, w, conv_weight[slot],
                 conv_states[slot], valid_columns[slot], initial_state_slots[slot], record_flat,

@@ -64,7 +64,19 @@ INT8/BF16 KV, bounded concurrency, thinking preservation, CORS, and all seven sa
 (temperature, top-p, top-k, min-p, presence/frequency penalties and seed). Empty sampling fields
 keep model/request defaults. The native context ceiling is 262144; no implicit YaRN is selected.
 
+For experimental residual projection, start from `quasar-mtp4` and edit
+**ESP strength % (0 off)**. Try 25%. The launcher supplies the QUASAR v3 vector file
+and saves the strength with the other settings. ESP requires V100 TP2 or TP4 with PP1,
+one active text request, None or MTP, complete GPU KV and standard attention/decode.
+For four GPUs, set **Tensor parallel** to 4 and provide the four logical CUDA device IDs.
+Restart the service to change strength. [Serving options](serving.md#esp-residual-projection)
+
 ## Presets
+
+Press `h` to generate a hardware profile or pass its ID to `--profile`.
+For example, `--profile v100-16-32-c2` selects TP2 with RAM-KV and
+`--profile v100-x4-c4` selects TP4 with four active lanes and automatic GPU KV sizing.
+Run `--help` for all profiles. [Hardware profile table](gui.md#按硬件生成配置).
 
 | Preset | Configuration |
 |---|---|
@@ -79,8 +91,13 @@ keep model/request defaults. The native context ceiling is 262144; no implicit Y
 `Vision ON / OFF` controls `--vision`; it is off in the default Text profile. `Visual token budget`
 controls `--vision-max-tokens`. Turning Vision on/off requires stopping and restarting the child.
 The same QUASAR v3 artifact contains both Text and Vision; off omits all Vision GPU payloads.
-The Vision preset keeps prefix reuse and numerical experiments off initially. Turning Vision on
-only disables fast decode and RAM-KV; long attention may stay enabled. A 1024 visual
+
+Set `Vision API base URL` and `Vision API model ID` for external image descriptions and
+turn built-in Vision off. The optional Vision key stays in the current session.
+`Thinking token cap (0 off)` sets the server default and applies to requests with thinking enabled.
+The older `quasar-vision` preset starts with prefix reuse and numerical experiments off.
+QUASAR supports fast decode with CPU Vision at TP1 and with either encoder at TP2/TP4.
+TP2/TP4 with complete INT8 KV also support long attention. A 1024 visual
 budget suffices for the chart image; the bundled five-second video requires 4096 in the tested
 98K-capacity profile. This budget is independent of text context and aggregate across request media.
 
@@ -96,7 +113,7 @@ prefix and actual-85K Graph/eager, replay-logit/counter and committed-frontier c
 IQ/task-accuracy impact is unknown; the current combination has no GPQA result. Gains are not
 independent per-switch ratios and do not describe Vision throughput. `Long attention (Text/Vision)`
 also supports TP2 images/video with either GPU or CPU vision encoding and complete INT8 KV;
-`Fast math (Text only)` excludes Vision. TP2 DFlash admits both experiments,
+TP2 DFlash admits both experiments,
 independently or together: long attention changes target verification, while fast math
 changes target NVFP4 arithmetic and retains the native W8/BF16 drafter. Outputs and
 acceptance can change; DFlash measurements are separate from the historical MTP rates.
@@ -112,10 +129,15 @@ NVFP4/QUASAR Text/None/MTP; no Vision, DFlash or either numerical experiment. PP
 are 1..8. There is no established local speed gain to advertise.
 
 `Experimental RAM-KV` is default-off approximate attention, including during long prefill.
-The GPU window replaces `--kv-capacity` while enabled; it must be a multiple of 64, at most the
-logical context, and at least `chunk+8192` (`chunk*pipeline_chunks+8192` under PP2).
-It supports single-request Text/None/MTP on TP1/TP2/PP2, excluding Vision, DFlash, TP4 and long
-attention. RAM archive bytes default to 32000000000 and do **not** impose a process RSS limit.
+The live GPU window grows with each request's occupied context. The default ratio is one GPU KV
+token per 1.7 context tokens, rounded up to whole pages. A cap of 0 lets the server calculate its
+reservation from the configured maximum context. An explicit cap must be a multiple of 64, at most
+the page-aligned logical context and at least `chunk+8192` (`chunk*pipeline_chunks+8192` under PP2).
+Startup reserves the per-request cap times maximum concurrency.
+TP2 PP1 admits 1–8 None/MTP requests. TP1 and PP2 admit one. TP1/TP2 PP1 admit CPU Vision
+within the complete resident window. DFlash, TP4, GPU Vision and long attention are excluded.
+The default 32000000000-byte archive budget covers all ranks and lanes.
+Process RSS includes allocations outside that budget.
 Unretrieved history does not participate in attention, so long-context quality may fall. The
 current combination has no applicable speed/GPQA result. `i` labels these limits; see
 [RAM-KV semantics](maintainer/paged-kv-cache.md#15-optional-native-ram-kv-experiment).
@@ -159,7 +181,7 @@ can run simultaneously. See [concurrency measurements](performance.md#experiment
 in saved settings. CPU keeps tower weights and computation in RAM, uploading only BF16 visual
 embeddings before language prefill. Image/video latency increases; CPU encoding happens before
 joining the GPU FIFO so existing decode can continue. CPU/GPU arithmetic can change output;
-no new GPQA result is available. Long attention admits Vision; fast decode remains text-only.
+no new GPQA result is available.
 
 CPU 视觉模式下，启动器将 API 的媒体准备/排队超时设为 600000 ms（10 分钟）；
 命令行直接启动服务时，大图或视频需自行提高 `--pending-timeout-ms`，默认 30 秒可能不够。

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.v100.launcher_resources import GIB, MIB, LoadStage, MemoryOptions, estimate_memory, query_gpu_memory
-from tools.v100.launcher_configs import ConfigurationLibrary
+from tools.v100.launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
 
 
 class Resources(unittest.TestCase):
@@ -55,7 +55,7 @@ class Resources(unittest.TestCase):
         none = estimate_memory(self.path, replace(options, backend='none'))
         self.assertEqual([e.weights for e in none], [1560, 1560])
         dflash = estimate_memory(self.path, replace(options, backend='dflash', optimized=False))
-        self.assertEqual([e.weights for e in dflash], [2160, 2160])
+        self.assertEqual([e.weights for e in dflash], [2160, 1560])
         self.write_directory(3)
         self.assertEqual([e.weights for e in estimate_memory(self.path, options)], [1876, 1876])
 
@@ -78,6 +78,13 @@ class Resources(unittest.TestCase):
         estimates = estimate_memory(self.path, MemoryOptions(tp=1, pp=2))
         self.assertEqual([e.weights for e in estimates], [2636, 1080])
         self.assertGreater(estimates[0].kv, estimates[1].kv)
+
+    def test_tp4_single_stream_replay_reserves_an_extra_state_slot(self):
+        options = MemoryOptions(tp=4, volta_long_attention=True)
+        regular = estimate_memory(self.path, options)
+        fast = estimate_memory(self.path, replace(options, volta_fast_decode=True))
+        slot_bytes = 48 * (12 * 128 * 128 * 4 + 2560 * 3 * 2)
+        self.assertEqual([f.state - r.state for f, r in zip(fast, regular)], [slot_bytes] * 4)
 
     def test_gpu_memory_respects_cuda_visible_device_order_and_uuid(self):
         output = '0, GPU-alpha, V100, 16384, 512, 15600\n1, GPU-beta, V100, 16384, 256, 15856\n'
@@ -118,11 +125,30 @@ class Resources(unittest.TestCase):
 
 
 class Configurations(unittest.TestCase):
+    def test_hardware_configurations_respect_kv_and_vision_constraints(self):
+        settings = {name: hardware_configuration(name, '/quasar.ninfer')[0]
+                    for name in HARDWARE_PROFILES}
+        self.assertEqual(settings['v100-16x2'], settings['v100-16-32'])
+        self.assertEqual(settings['v100-16x2-c2'], settings['v100-16-32-c2'])
+        self.assertEqual(settings['v100-16x2-c2']['max_concurrency'], 2)
+        self.assertEqual(settings['v100-32x2-c2']['kv_capacity'], '524288')
+        self.assertEqual(settings['v100-x4-c4']['max_concurrency'], 4)
+        self.assertEqual(settings['v100-x4-c4']['kv_capacity'], 'auto')
+        for values in settings.values():
+            self.assertEqual(values['max_context'], 262144)
+            self.assertTrue(values['volta_fast_decode'])
+            self.assertTrue(values['vision'])
+            if values['ram_kv']:
+                self.assertFalse(values['volta_long_attention'])
+                self.assertEqual(values['vision_device'], 'cpu')
+                self.assertGreaterEqual(values['ram_window'], values['prefill_chunk'] + 8192)
+
     def test_named_round_trip_deletion_and_portable_file_exclude_key(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             library = ConfigurationLibrary(path / 'profiles.json')
-            values = {'context': 180000, 'vision': False, 'api_key': 'secret'}
+            values = {'context': 180000, 'vision': False, 'api_key': 'secret',
+                      'vision_api_key': 'vision-secret'}
             library.save('文本 180K', values)
             library.save('视觉', {'context': 98304, 'vision': True})
             self.assertEqual(set(library.entries()), {'文本 180K', '视觉'})

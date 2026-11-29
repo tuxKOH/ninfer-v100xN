@@ -27,12 +27,20 @@ inline int nvfp4_volta_batch_tiles(int tokens) {
 // phases reduce shared memory and thread count without reassociating that sum.
 // K-major, zero-padded FP16 activation supply removes repeated BF16 conversions
 // from every weight CTA. No model weight is expanded or copied.
-template <int Tiles, int PhysicalWarps, bool Paired, bool Fp32Scale, class Output>
+template <int Tiles, int PhysicalWarps, bool Paired, bool Fp32Scale, int FixedK = 0, class Output>
 __global__ __launch_bounds__(PhysicalWarps * 32 * (Paired ? 2 : 1), 2)
 void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
                               const std::uint8_t* __restrict__ scales,
-                              const half* __restrict__ input, int n, int k, int tokens,
-                              int padded, float inverse_divisor, Output output) {
+                              const half* __restrict__ input, int n, int input_rows, int rows,
+                              int input_stride, float inverse_divisor, Output output) {
+    constexpr bool full = FixedK != 0;
+    constexpr bool kStagedOutput = requires(Output epilogue, const __nv_bfloat16* tile) {
+        epilogue.finish(0, tile);
+    };
+    static_assert(!kStagedOutput || (FixedK == 5120 && Tiles == 5 && !Paired));
+    const int k = full ? FixedK : input_rows;
+    const int tokens = full ? 40 : rows;
+    const int padded = full ? 40 : input_stride;
     constexpr int kSplits = 8;
     constexpr int kElements = Tiles * 8 * 32;
     constexpr int kProjections = Paired ? 2 : 1;
@@ -43,8 +51,13 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
     constexpr int kThreads = PhysicalWarps * 32 * kProjections;
     constexpr int kSlots = (kElements + kThreads - 1) / kThreads;
     __shared__ float partial[kProjections][PhysicalWarps + (kRegisterCarry ? 0 : 1)][kElements];
+    __shared__ __align__(16) __nv_bfloat16 staged_output[kStagedOutput ? kElements : 1];
     float carry[kRegisterCarry ? kSlots : 1] = {};
     float carry_up[kRegisterCarry ? kSlots : 1] = {};
+    int column_tile = blockIdx.x;
+    if constexpr (requires { output.column_tile(column_tile); }) {
+        column_tile = output.column_tile(column_tile);
+    }
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int projection = warp / PhysicalWarps;
@@ -53,7 +66,7 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
     const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
     const int groups = k / 16;
     const int quotient = groups / kSplits;
-    const auto base = (static_cast<std::int64_t>(blockIdx.x) + projection * (n / 32)) *
+    const auto base = (column_tile + projection * (n / 32)) *
                       groups * 32 + lane;
     const half2 rebias = __float2half2_rn(16384.0F);
     const half2 divisor = __float2half2_rn(inverse_divisor * 256.0F);
@@ -66,7 +79,7 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
         const int end = logical == kSplits - 1 ? groups : (logical + 1) * quotient;
 #pragma unroll 2
         for (int group = logical * quotient; group < end; ++group) {
-            const auto index = base + static_cast<std::int64_t>(group) * 32;
+            const auto index = base + group * 32;
             const uint2 q = __ldg(reinterpret_cast<const uint2*>(codes) + index);
             const std::uint8_t scale_byte = scales[index];
             const std::uint16_t scale_bits = ((scale_byte & 0x80U) << 8) |
@@ -94,7 +107,7 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
 #pragma unroll
             for (int tile = 0; tile < Tiles; ++tile) {
                 const half* a = input +
-                    (static_cast<std::int64_t>(group) * padded + tile * 8 + r) * 16;
+                    (group * padded + tile * 8 + r) * 16;
                 const uint4 first = *reinterpret_cast<const uint4*>(a);
                 const uint4 second = *reinterpret_cast<const uint4*>(a + 8);
                 const auto* a0 = reinterpret_cast<const unsigned*>(&first);
@@ -131,7 +144,7 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
                     carry[slot] = value;
                     carry_up[slot] = up;
                 } else if (e / 32 < tokens) {
-                    output.store(blockIdx.x * 32 + e % 32, e / 32,
+                    output.store(column_tile * 32 + e % 32, e / 32,
                                  value * epilogue_scale, up * epilogue_scale);
                 }
             }
@@ -151,9 +164,11 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
                     partial[0][PhysicalWarps][e] = value;
                     if constexpr (Paired) { partial[1][PhysicalWarps][e] = up; }
                 } else if (e / 32 < tokens) {
-                    const int channel = blockIdx.x * 32 + e % 32;
+                    const int channel = column_tile * 32 + e % 32;
                     if constexpr (Paired) {
                         output.store(channel, e / 32, value * epilogue_scale, up * epilogue_scale);
+                    } else if constexpr (kStagedOutput) {
+                        staged_output[e] = __float2bfloat16_rn(value * epilogue_scale);
                     } else {
                         output.store(channel, e / 32, value * epilogue_scale);
                     }
@@ -161,22 +176,22 @@ void nvfp4_volta_batch_kernel(const std::uint8_t* __restrict__ codes,
             }
         }
         // Partial planes may be reused only after every output owner has read them.
+        if (phase + 1 < kSplits / PhysicalWarps) { __syncthreads(); }
+    }
+    if constexpr (kStagedOutput) {
         __syncthreads();
+        output.finish(column_tile * 32, staged_output);
     }
 }
 
 template <bool Paired = false, class Output>
-void launch_nvfp4_volta_batch_output(const Tensor& input, const Weight& weight, Output output,
-                                     int output_rows, WorkspaceArena& workspace,
-                                     cudaStream_t stream) {
-    auto scope = workspace.scope();
-    const Tensor packed = nvfp4_volta_batch_pack(input, workspace, stream);
-    const int tokens = input.ne[1];
-    const int k = input.ne[0];
+void launch_nvfp4_volta_batch_packed_output(const Tensor& packed, const Weight& weight,
+    Output output, int output_rows, int tokens, cudaStream_t stream) {
+    const int k = weight.k;
     const int padded = packed.ne[1];
     const auto launch = [&]<bool Fp32Scale>() {
-        const auto issue = [&]<int Tiles, int PhysicalWarps>() {
-            nvfp4_volta_batch_kernel<Tiles, PhysicalWarps, Paired, Fp32Scale>
+        const auto issue = [&]<int Tiles, int PhysicalWarps, int FixedK = 0>() {
+            nvfp4_volta_batch_kernel<Tiles, PhysicalWarps, Paired, Fp32Scale, FixedK>
                 <<<output_rows / 32, PhysicalWarps * 32 * (Paired ? 2 : 1), 0, stream>>>(
                     static_cast<const std::uint8_t*>(weight.qdata),
                     static_cast<const std::uint8_t*>(weight.scales),
@@ -194,7 +209,21 @@ void launch_nvfp4_volta_batch_output(const Tensor& input, const Weight& weight, 
             else if (output_rows == 5120) { issue.template operator()<4, 8>(); }
             else { issue.template operator()<4, 4>(); }
         } else if (tokens <= 40) {
+            if (tokens == 40 && k == 5120) {
+                if constexpr (Paired) {
+                    if (output_rows == 4352) { issue.template operator()<5, 4, 5120>(); return; }
+                } else if (output_rows == 3584 || output_rows == 4096) {
+                    issue.template operator()<5, 8, 5120>();
+                    return;
+                }
+            }
             if constexpr (Paired) { issue.template operator()<5, 4>(); }
+            else if (tokens == 40 && output_rows == 5120 && k == 1536) {
+                issue.template operator()<5, 8, 1536>();
+            }
+            else if (tokens == 40 && output_rows == 5120 && k == 4352) {
+                issue.template operator()<5, 8, 4352>();
+            }
             else if (output_rows == 7168) { issue.template operator()<5, 4>(); }
             else { issue.template operator()<5, 8>(); }
         }
@@ -203,6 +232,16 @@ void launch_nvfp4_volta_batch_output(const Tensor& input, const Weight& weight, 
     if (weight.volta_fp32_scale) { launch.template operator()<true>(); }
     else { launch.template operator()<false>(); }
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool Paired = false, class Output>
+void launch_nvfp4_volta_batch_output(const Tensor& input, const Weight& weight, Output output,
+                                     int output_rows, WorkspaceArena& workspace,
+                                     cudaStream_t stream) {
+    auto scope = workspace.scope();
+    const Tensor packed = nvfp4_volta_batch_pack(input, workspace, stream);
+    launch_nvfp4_volta_batch_packed_output<Paired>(
+        packed, weight, output, output_rows, input.ne[1], stream);
 }
 
 } // namespace ninfer::ops::detail

@@ -42,6 +42,11 @@ std::size_t attn_input_volta_tp4_workspace_bytes(QType type, std::int32_t tokens
         throw std::invalid_argument("SM70 TP4 attention: invalid profile");
     }
     if (tokens < kWideTokens) {
+        if (type == QType::NVFP4 && tokens == 8) {
+            WorkspaceLayoutBuilder layout;
+            (void)layout.alloc(DType::FP16, {5120, tokens});
+            return layout.peak_bytes(1);
+        }
         return type == QType::NVFP4
             ? std::max(nvfp4_volta_qpn_precast_workspace_bytes(kRows, 5120, tokens),
                        nvfp4_volta_batch_workspace_bytes(kRows, 5120, tokens)) : 0;
@@ -95,7 +100,23 @@ void attn_input_volta_tp4_launch(const Tensor& x, const Weight& weight, Tensor& 
             static_cast<__nv_bfloat16*>(gate.data) + begin * kQueryRows,
             static_cast<__nv_bfloat16*>(value.data) + begin * kKvRows};
         if (weight.qtype == QType::NVFP4) {
-            if (workspace && nvfp4_volta_qpn_precast_supported(kRows, 5120, width)) {
+            if ((width == 5 || width == 6 || width == 8) && workspace && weight.volta_fp32_scale &&
+                weight.layout == QuantLayout::VoltaQpnPrepacked) {
+                auto scope = workspace->scope();
+                Tensor image = input;
+                if (input.dtype == DType::BF16) {
+                    image = workspace->alloc(DType::FP16, {5120, width});
+                    nvfp4_volta_qpn_cast_activation(input, image, stream);
+                }
+                nvfp4_volta_qpn_prepacked_kernel<1, 8, 2, HeadLocalOutput, half,
+                                                 false, true, false, true, 4, 16>
+                    <<<kRows / 16, 128, 0, stream>>>(
+                        static_cast<const std::uint8_t*>(weight.qdata),
+                        static_cast<const std::uint8_t*>(weight.scales),
+                        static_cast<const half*>(image.data), kRows, 5120, width,
+                        1.0F / weight.weight_scale_divisor, output);
+                CUDA_CHECK(cudaGetLastError());
+            } else if (workspace && nvfp4_volta_qpn_precast_supported(kRows, 5120, width)) {
                 launch_nvfp4_volta_qpn_with_precast_output(
                     input, weight, output, kRows, *workspace, stream);
             } else {

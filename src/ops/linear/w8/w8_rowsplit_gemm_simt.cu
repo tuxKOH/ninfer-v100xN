@@ -97,7 +97,71 @@ void launch_route(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t st
     });
 }
 
+#ifdef NINFER_VOLTA_BUILD
+template <int Columns>
+__global__ __launch_bounds__(128, 8) void w8_volta_draft_kv_kernel(
+    const __nv_bfloat16* input, const std::int8_t* weight, const half* scales,
+    __nv_bfloat16* output, int columns) {
+    constexpr int K = 5120, N = 1024;
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const auto* code_row = weight + row * K;
+    const auto* scale_row = scales + row * (K / 32);
+    float sum[Columns]{};
+
+    // The row-split projection assigns eight consecutive K values to
+    // each lane. Keep every lane's FMA order and the final warp tree.
+#pragma unroll 2
+    for (int phase = 0; phase < K / 256; ++phase) {
+        const int channel = phase * 256 + lane * 8;
+        const auto code = __ldg(reinterpret_cast<const uint2*>(code_row + channel));
+        const float scale = __half2float(__ldg(scale_row + channel / 32));
+        float w[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned bits = i < 4 ? code.x : code.y;
+            w[i] = float(static_cast<std::int8_t>(bits >> ((i % 4) * 8))) * scale;
+        }
+#pragma unroll
+        for (int token = 0; token < Columns; ++token) {
+            if (token < columns) {
+                const auto x = __ldg(reinterpret_cast<const uint4*>(input + token * K + channel));
+                const float2 pairs[]{bf16x2_bits_to_float2(x.x), bf16x2_bits_to_float2(x.y),
+                                     bf16x2_bits_to_float2(x.z), bf16x2_bits_to_float2(x.w)};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sum[token] = fmaf(w[i * 2], pairs[i].x, sum[token]);
+                    sum[token] = fmaf(w[i * 2 + 1], pairs[i].y, sum[token]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int token = 0; token < Columns; ++token) {
+        if (token < columns) {
+            const float result = warp_reduce_sum(sum[token]);
+            if (lane == 0) output[token * N + row] = __float2bfloat16_rn(result);
+        }
+    }
+}
+#endif
 } // namespace
+
+#ifdef NINFER_VOLTA_BUILD
+void launch_w8_volta_draft_kv(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    const auto input = static_cast<const __nv_bfloat16*>(x.data);
+    const auto codes = static_cast<const std::int8_t*>(w.qdata);
+    const auto scales = static_cast<const half*>(w.scales);
+    auto output = static_cast<__nv_bfloat16*>(out.data);
+    const int columns = x.ne[1];
+    if (columns <= 4) {
+        w8_volta_draft_kv_kernel<4><<<256, 128, 0, stream>>>(input, codes, scales, output, columns);
+    } else {
+        w8_volta_draft_kv_kernel<8><<<256, 128, 0, stream>>>(input, codes, scales, output, columns);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
 
 void launch_w8_simt_r8_c4(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     launch_route<4>(x, w, out, stream);

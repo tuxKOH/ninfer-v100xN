@@ -1,4 +1,5 @@
 #include <ninfer/targets/qwen3_6/round_state.h>
+#include "ninfer/ops/dflash_selector.h"
 
 #include <algorithm>
 #include <limits>
@@ -24,7 +25,7 @@ std::int32_t checked_i32(std::uint64_t value, const char* label) {
 
 void validate_spec(const RoundStateSpec& spec) {
     if (spec.gdn_record_norm_heads != 0 &&
-        (spec.gdn_record_norm_heads != 12 || !spec.enable_mtp)) {
+        (spec.gdn_record_norm_heads != 12 || (!spec.enable_mtp && !spec.enable_dflash))) {
         throw std::invalid_argument("RoundState record-norm counters require MTP with 12 heads");
     }
     if (spec.enable_mtp && spec.enable_dflash) {
@@ -159,9 +160,6 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
                        "MTP decode target logits");
         decode.target_hidden = add_tensor(
             builder, DType::BF16, {layout.spec.hidden, columns, batch}, "MTP decode target hidden");
-        decode.target_continuation_hidden =
-            add_tensor(builder, DType::BF16, {layout.spec.hidden, batch},
-                       "MTP decode target continuation hidden");
         decode.proposal_logits = add_tensor(builder, DType::BF16, {layout.spec.output_rows, batch},
                                             "MTP decode proposal logits");
         decode.alignment_ids =
@@ -196,6 +194,11 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
         decode.append_counts = add_tensor(builder, DType::I32, {batch}, "DFlash append counts");
         decode.draft_tokens =
             add_tensor(builder, DType::I32, {columns - 1, batch}, "DFlash proposal draft tokens");
+        const int support = ops::kDFlashSelectorCandidates;
+        decode.draft_candidate_ids = add_tensor(
+            builder, DType::I32, {support, columns - 1, batch}, "DFlash proposal candidate IDs");
+        decode.draft_candidate_probabilities = add_tensor(
+            builder, DType::FP32, {support, columns - 1, batch}, "DFlash proposal probabilities");
         decode.verify_ids =
             add_tensor(builder, DType::I32, {columns, batch}, "DFlash target verify ids");
         decode.target_argmax =
@@ -205,8 +208,6 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
                        "DFlash target logits");
         decode.target_hidden = add_tensor(
             builder, DType::BF16, {layout.spec.hidden, columns, batch}, "DFlash target hidden");
-        decode.target_continuation_hidden = add_tensor(
-            builder, DType::BF16, {layout.spec.hidden, batch}, "DFlash target continuation hidden");
     }
     layout.complete = true;
 }
@@ -249,6 +250,8 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
         ingress_tensor(offsetof(MtpDecodeIngress, remaining_budgets), DType::I32, {batch});
     current_extents =
         ingress_tensor(offsetof(MtpDecodeIngress, current_extents), DType::I32, {batch});
+    next_draft_limits =
+        ingress_tensor(offsetof(MtpDecodeIngress, next_draft_limits), DType::I32, {batch});
     target_valid_columns =
         ingress_tensor(offsetof(MtpDecodeIngress, target_valid_columns), DType::I32, {batch});
     current_drafts =
@@ -260,6 +263,8 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     mtp_kv_table_rows =
         ingress_tensor(offsetof(MtpDecodeIngress, mtp_kv_table_rows), DType::I32, {batch});
     lanes       = ingress_tensor(offsetof(MtpDecodeIngress, lanes), DType::I32, {batch});
+    linear_state_slots = ingress_tensor(offsetof(MtpDecodeIngress, linear_state_slots),
+                                        DType::I32, {batch});
     rope_deltas = ingress_tensor(offsetof(MtpDecodeIngress, rope_deltas), DType::I32, {batch});
     sampling    = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const unsigned char*>(ingress.data) + offsetof(MtpDecodeIngress, sampling));
@@ -278,7 +283,6 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     target_argmax    = layout.target_argmax.bind(backing);
     target_logits    = layout.target_logits.bind(backing);
     target_hidden    = layout.target_hidden.bind(backing);
-    target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
     proposal_logits            = layout.proposal_logits.bind(backing);
     alignment_ids              = layout.alignment_ids.bind(backing);
     alignment_hidden           = layout.alignment_hidden.bind(backing);
@@ -340,11 +344,12 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     append_positions           = layout.append_positions.bind(backing);
     append_counts              = layout.append_counts.bind(backing);
     draft_tokens               = layout.draft_tokens.bind(backing);
+    draft_distribution         = {layout.draft_candidate_ids.bind(backing),
+                                  layout.draft_candidate_probabilities.bind(backing)};
     verify_ids                 = layout.verify_ids.bind(backing);
     target_argmax              = layout.target_argmax.bind(backing);
     target_logits              = layout.target_logits.bind(backing);
     target_hidden              = layout.target_hidden.bind(backing);
-    target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
 }
 
 RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {

@@ -48,7 +48,8 @@ public:
                            options.max_pending_requests),
           prefill_decode_rounds_(options.prefill_decode_rounds),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
-          admission_capacity_(instance.program->admission_capacity()) {
+          admission_capacity_(instance.program->admission_capacity()),
+          full_batch_decode_observer_(options.full_batch_decode_observer) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
             prefill_decode_rounds_ == 0 || prefill_decode_rounds_ > 64) {
@@ -157,7 +158,8 @@ public:
         std::shared_ptr<Request> request;
         try {
             auto output = instance_.loaded->frontend.make_output_session(prompt, options.stop,
-                                                                         options.output);
+                                                                         options.output,
+                                                                         options.execution.thinking_budget);
             // CPU media work must not hold the device/execution mutex or stall active decode.
             const double host_vision_seconds = instance_.program->prepare_media(
                 prompt, preparation);
@@ -670,7 +672,8 @@ private:
                 throw std::logic_error("decode-ready request has no generation budget");
             }
             membership.lanes[membership.size]   = lane;
-            membership.budgets[membership.size] = request->budget->round_budget();
+            membership.budgets[membership.size] =
+                request->output.round_budget(request->budget->round_budget());
             ++membership.size;
         }
         return membership;
@@ -881,6 +884,7 @@ private:
         const bool needs_prefill = summary.reusable_prompt_tokens < summary.prompt_tokens;
         bool target_started      = false;
         try {
+            request->output.validate_output_capacity(summary.effective_output_tokens);
             request->budget.emplace(summary.effective_output_tokens,
                                     summary.effective_limit_reason);
             request->generated.reserve(summary.effective_output_tokens);
@@ -1197,11 +1201,16 @@ private:
         }
         ++cumulative_stats_.decode_rounds;
         cumulative_stats_.decode_row_rounds += lanes.size();
+        const double elapsed = std::chrono::duration<double>(Clock::now() - round_started).count();
+        cumulative_stats_.decode_wall_seconds += elapsed;
+        std::uint32_t committed = 0;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            if (!cancelled[row]) { cumulative_stats_.committed_decode_tokens += accepted[row]; }
+            if (!cancelled[row]) { committed += accepted[row]; }
         }
-        cumulative_stats_.decode_wall_seconds +=
-            std::chrono::duration<double>(Clock::now() - round_started).count();
+        cumulative_stats_.committed_decode_tokens += committed;
+        if (full_batch_decode_observer_ && lanes.size() == max_concurrency_) {
+            full_batch_decode_observer_(elapsed, committed);
+        }
         publish_runtime_stats();
     }
 
@@ -1313,6 +1322,7 @@ private:
     const std::uint32_t prefill_decode_rounds_;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;
+    const std::function<void(double, std::uint32_t)> full_batch_decode_observer_;
 
     mutable std::mutex execution_mutex_;
     mutable std::mutex queue_mutex_;

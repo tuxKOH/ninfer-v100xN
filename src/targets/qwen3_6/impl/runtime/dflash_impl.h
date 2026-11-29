@@ -186,6 +186,60 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
     }
 }
 
+void dflash_mlp_projection(ExecutionCore& execution, std::size_t layer,
+                           Weight DFlashLayerWeights::* projection, const Tensor& input,
+                           Tensor& output) {
+    const auto& weight = execution.model.dflash->layers[layer].*projection;
+    if (execution.peers.size() != 3) {
+        ops::linear(input, weight, output, ops::LinearPolicy::A16Only,
+                    execution.work, execution.device.stream);
+        return;
+    }
+    const auto& ec = *execution.peers.front().execution;
+    const auto& events = *execution.peers.front().events;
+    const auto work = rank_views(execution, [&](int rank) {
+        return rank == 0 ? &execution.work : execution.peers[rank - 1].work;
+    });
+    const auto weights = rank_views(execution, [&](int rank) {
+        return rank == 0 ? weight : execution.peers[rank - 1].model->dflash->layers[layer].*projection;
+    });
+    std::array<std::optional<WorkspaceArena::Scope>, 4> scopes;
+    for (std::size_t rank = 0; rank < scopes.size(); ++rank) {
+        scopes[rank].emplace(work[rank]->scope());
+    }
+    const auto shards = rank_views(execution, [&](int rank) {
+        return work[rank]->alloc(DType::BF16, {weight.n, input.ne[1]});
+    });
+    if (events.direct_peer_access()) {
+        CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), ec.dev[0]->stream));
+        for_each_rank(ec, [&](int rank) {
+            const auto stream = ec.dev[rank]->stream;
+            if (rank != 0) { CUDA_CHECK(cudaStreamWaitEvent(stream, events.inputs_ready(0), 0)); }
+            Tensor destination = shards[rank];
+            ops::linear(input, weights[rank], destination, ops::LinearPolicy::A16Only,
+                        *work[rank], stream);
+        });
+        ops::gather_columns_rank0(output, shards, ec, events);
+        return;
+    }
+    const auto inputs = rank_views(execution, [&](int rank) {
+        return rank == 0 ? input : work[rank]->alloc(DType::BF16, {input.ne[0], input.ne[1]});
+    });
+    ops::broadcast_rank0(input, std::span(inputs).subspan(1), ec, events);
+    ops::linear_column_parallel(inputs, weights, shards, ops::LinearPolicy::A16Only, work, ec);
+    ops::gather_columns_rank0(output, shards, ec, events);
+}
+
+bool samples_dflash_lattice(const DFlashBatchContext& state) {
+    return !state.greedy_target && state.execution.peers.size() == 3;
+}
+
+ops::SparseDraftDistribution draft_distribution(const qwen3_6::DFlashDecodeState& frame,
+                                                int batch_size) {
+    return {frame.draft_distribution.ids.slice(2, 0, batch_size),
+            frame.draft_distribution.probabilities.slice(2, 0, batch_size)};
+}
+
 template <class V>
 void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& frame,
                         std::int32_t batch_size, std::uint32_t k, DFlashEnvelopes envelopes) {
@@ -283,13 +337,13 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                                   roots.input, state.execution.device.stream);
                 Tensor gate_up = state.execution.work.alloc(
                     DType::BF16, {2 * Config::intermediate, columns});
-                ops::linear(roots.input, weight.gate_up, gate_up, ops::LinearPolicy::A16Only,
-                            state.execution.work, state.execution.device.stream);
+                dflash_mlp_projection(state.execution, layer, &DFlashLayerWeights::gate_up,
+                                      roots.input, gate_up);
                 ops::silu_mul(gate_up.slice(0, 0, Config::intermediate),
                               gate_up.slice(0, Config::intermediate, Config::intermediate),
                               roots.intermediate, state.execution.device.stream);
-                ops::linear(roots.intermediate, weight.down, roots.projected,
-                            ops::LinearPolicy::A16Only, state.execution.work, state.execution.device.stream);
+                dflash_mlp_projection(state.execution, layer, &DFlashLayerWeights::down,
+                                      roots.intermediate, roots.projected);
                 ops::dflash2_conv(roots.projected, roots.dynamic, weight.mlp_conv_base_kernel, 1,
                                   roots.convolved, state.execution.device.stream);
                 ops::residual_add(roots.convolved, residual, state.execution.device.stream);
@@ -312,11 +366,8 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
             DType::BF16, {Config::hidden, static_cast<std::int32_t>(k) * batch_size});
         ops::rmsnorm(packed, state.execution.model.dflash->final_norm, Config::rms_epsilon, false,
                      proposal_hidden, state.execution.device.stream);
-        // DFlash2's selector codebooks are indexed by tokenizer IDs. In TP2, retain the exact
-        // full-vocabulary candidate set while avoiding a full-vocabulary peer transfer: each rank
-        // produces its local top-16 ordered keys and rank 0 merges the two 16-entry lists.
+        // Each vocabulary shard contributes only its top-16 list to the draft's serial selector.
         const std::int32_t selector_columns = static_cast<std::int32_t>(k) * batch_size;
-        const std::int32_t shard   = TextConfig::output_rows / 2;
         if (state.execution.peers.empty()) {
             Tensor logits = state.execution.work.alloc(
                 DType::BF16, {TextConfig::output_rows, selector_columns});
@@ -339,40 +390,43 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                 state.execution.model.dflash->selector_successor_codebook, anchors, partial,
                 selector_topk, drafts, state.execution.device.stream);
         } else {
-            Tensor peer_hidden = state.execution.peers[0].work->alloc(DType::BF16,
-                                                                     {Config::hidden, selector_columns});
-            ops::broadcast_rank0(proposal_hidden, std::span<const Tensor>(&peer_hidden, 1),
-                                 *state.execution.peers[0].execution,
-                                 *state.execution.peers[0].events);
-            Tensor part0 = state.execution.work.alloc(DType::BF16, {shard, selector_columns});
-            Tensor part1 = state.execution.peers[0].work->alloc(DType::BF16, {shard, selector_columns});
-            ops::linear_column_parallel(
-                std::array<Tensor, 2>{proposal_hidden, peer_hidden},
-                std::array<Weight, 2>{state.execution.model.output_head, state.execution.peers[0].model->output_head},
-                std::array<Tensor, 2>{part0, part1}, *state.execution.peers[0].execution);
+            const auto& ec = *state.execution.peers.front().execution;
+            const auto& events = *state.execution.peers.front().events;
+            const auto ranks = static_cast<std::size_t>(ec.device_count);
+            const std::int32_t shard = TextConfig::output_rows / ec.device_count;
+            const auto work = rank_views(state.execution, [&](int rank) {
+                return rank == 0 ? &state.execution.work : state.execution.peers[rank - 1].work;
+            });
+            const auto heads = rank_views(state.execution, [&](int rank) {
+                return rank == 0 ? state.execution.model.output_head
+                                 : state.execution.peers[rank - 1].model->output_head;
+            });
+            const auto hidden = rank_views(state.execution, [&](int rank) {
+                return rank == 0 ? proposal_hidden
+                    : work[rank]->alloc(DType::BF16, {Config::hidden, selector_columns});
+            });
+            ops::broadcast_rank0(proposal_hidden, std::span(hidden).subspan(1, ranks - 1),
+                                 ec, events);
+            const auto logits = rank_views(state.execution, [&](int rank) {
+                return work[rank]->alloc(DType::BF16, {shard, selector_columns});
+            });
+            ops::linear_column_parallel(std::span(hidden).first(ranks), std::span(heads).first(ranks),
+                                        std::span(logits).first(ranks), ec);
+            const auto local_keys = rank_views(state.execution, [&](int rank) {
+                return work[rank]->alloc(DType::I64, {16, selector_columns});
+            });
             const std::int32_t local_parts =
                 (shard + ops::kDFlashSelectorTile - 1) / ops::kDFlashSelectorTile;
-            Tensor partial0 = state.execution.work.alloc(DType::I64,
-                                                         {16, local_parts, selector_columns});
-            Tensor local_keys0 = state.execution.work.alloc(DType::I64, {16, selector_columns});
-            Tensor partial1 = state.execution.peers[0].work->alloc(DType::I64,
-                                                                 {16, local_parts, selector_columns});
-            Tensor local_keys1 = state.execution.peers[0].work->alloc(DType::I64, {16, selector_columns});
-            ops::dflash2_local_topk(part0, partial0, local_keys0, 0,
-                                    state.execution.device.stream);
-            {
-                const CurrentDevice restore;
-                CUDA_CHECK(cudaSetDevice(state.execution.peers[0].device->device));
-                ops::dflash2_local_topk(part1, partial1, local_keys1, shard,
-                                        state.execution.peers[0].device->stream);
-            }
-            // gather_columns_rank0 concatenates the first tensor dimension (the local top-k
-            // entries), so the two [16,C] lists become one [32,C] list.  Keeping columns in the
-            // second dimension preserves the selector's column-major tensor convention.
-            Tensor gathered_keys = state.execution.work.alloc(DType::I64, {32, selector_columns});
-            ops::gather_columns_rank0(
-                gathered_keys, std::array<Tensor, 2>{local_keys0, local_keys1}, *state.execution.peers[0].execution,
-                *state.execution.peers[0].events);
+            for_each_rank(ec, [&](int rank) {
+                auto scratch = work[rank]->scope();
+                Tensor partial = work[rank]->alloc(DType::I64, {16, local_parts, selector_columns});
+                Tensor keys = local_keys[rank];
+                ops::dflash2_local_topk(logits[rank], partial, keys, shard * rank,
+                                        ec.dev[rank]->stream);
+            });
+            Tensor gathered_keys = state.execution.work.alloc(
+                DType::I64, {16 * ec.device_count, selector_columns});
+            ops::gather_columns_rank0(gathered_keys, std::span(local_keys).first(ranks), ec, events);
             Tensor global_keys = state.execution.work.alloc(DType::I64, {16, selector_columns});
             Tensor selector_gate = state.execution.work.alloc(DType::BF16, {256, selector_columns});
             ops::linear(proposal_hidden, state.execution.model.dflash->selector_hidden_projection,
@@ -380,11 +434,15 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
             // Projections flatten K*B columns. The lattice walk must retain each request's
             // independent K-step chain and anchor rather than treating the whole batch as one.
             Tensor gate_batch = selector_gate.view({256, static_cast<std::int32_t>(k), batch_size});
+            const auto sampling = samples_dflash_lattice(state)
+                ? ops::DFlashSelectorSampling{draft_distribution(frame, batch_size), frontiers,
+                                              frame.sampling, TextConfig::token_domain}
+                : ops::DFlashSelectorSampling{};
             ops::dflash2_select_sharded(
                 gathered_keys, gate_batch,
                 state.execution.model.dflash->selector_predecessor_codebook,
                 state.execution.model.dflash->selector_successor_codebook, anchors, global_keys,
-                drafts, state.execution.device.stream);
+                drafts, state.execution.device.stream, sampling);
         }
         state.execution.work.reset();
     }
@@ -404,20 +462,21 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                                    sizeof(qwen3_6::DFlashDecodeIngress), cudaMemcpyHostToDevice,
                                    state.execution.device.stream));
         auto tp_ranks = tp_execution(state.execution);
-        const PeerExecution* tp = state.execution.peers.empty() ? nullptr : &tp_ranks[0];
-        qwen3_6::DFlashDecodeState* peer_frame = nullptr;
-        if (tp) {
-            if (!tp->io->dflash_decode || state.execution.peers[0].dflash_host_ingress == nullptr) {
+        const auto peers = std::span(tp_ranks).first(state.execution.peers.size());
+        const auto frames = rank_views(state.execution, [&](int rank) {
+            if (rank == 0) { return &frame; }
+            const auto& peer = state.execution.peers[rank - 1];
+            if (!peer.io->dflash_decode || peer.dflash_host_ingress == nullptr) {
                 throw std::logic_error("tensor-parallel DFlash decode requires a peer frame and ingress");
             }
-            peer_frame = &*tp->io->dflash_decode;
             const CurrentDevice restore;
-            CUDA_CHECK(cudaSetDevice(tp->device->device));
-            CUDA_CHECK(cudaMemcpyAsync(peer_frame->ingress.data,
-                                       state.execution.peers[0].dflash_host_ingress,
-                                       sizeof(qwen3_6::DFlashDecodeIngress),
-                                       cudaMemcpyHostToDevice, tp->device->stream));
-        }
+            CUDA_CHECK(cudaSetDevice(peer.device->device));
+            auto& peer_frame = *peer.io->dflash_decode;
+            CUDA_CHECK(cudaMemcpyAsync(peer_frame.ingress.data, peer.dflash_host_ingress,
+                                       sizeof(qwen3_6::DFlashDecodeIngress), cudaMemcpyHostToDevice,
+                                       peer.device->stream));
+            return &peer_frame;
+        });
 
         Tensor anchors          = frame.anchors.slice(0, 0, batch_size);
         Tensor frontiers        = frame.execution_frontiers.slice(0, 0, batch_size);
@@ -435,7 +494,6 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         Tensor target_tokens    = frame.target_argmax.slice(1, 0, batch_size);
         Tensor target_logits    = frame.target_logits.slice(2, 0, batch_size);
         Tensor target_hidden    = frame.target_hidden.slice(2, 0, batch_size);
-        Tensor selected_hidden  = frame.target_continuation_hidden.slice(1, 0, batch_size);
         Tensor licensed_tokens  = frame.licensed_tokens.slice(1, 0, batch_size);
         Tensor licensed_counts  = frame.licensed_counts.slice(0, 0, batch_size);
         Tensor accepted         = frame.accepted_drafts.slice(0, 0, batch_size);
@@ -452,31 +510,31 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
         propose_batch_impl<Variant>(state, frame, batch_size, k, envelopes);
         ops::speculative_prepare_verify_ids(anchors, drafts, extents, verify_ids,
                                             state.execution.device.stream);
-        if (peer_frame != nullptr) {
-            Tensor peer_anchors = peer_frame->anchors.slice(0, 0, batch_size);
-            Tensor peer_frontiers = peer_frame->execution_frontiers.slice(0, 0, batch_size);
-            Tensor peer_valid = peer_frame->target_valid_columns.slice(0, 0, batch_size);
-            Tensor peer_ids = peer_frame->proposal_ids.slice(1, 0, batch_size);
-            Tensor peer_positions = peer_frame->proposal_positions.slice(1, 0, batch_size);
-            Tensor peer_drafts = peer_frame->draft_tokens.slice(1, 0, batch_size);
-            const CurrentDevice restore;
-            CUDA_CHECK(cudaSetDevice(tp->device->device));
-            ops::prepare_masked_block(peer_anchors, peer_frontiers, peer_valid,
-                                      Variant::DFlashConfig::mask_token, peer_ids,
-                                      peer_positions, tp->device->stream);
-            ops::broadcast_rank0(drafts, std::span<const Tensor>(&peer_drafts, 1),
-                                 *tp->execution, *tp->events);
-            CUDA_CHECK(cudaSetDevice(tp->device->device));
-            Tensor peer_verify_ids = peer_frame->verify_ids.slice(1, 0, batch_size);
-            ops::speculative_prepare_verify_ids(
-                peer_anchors, peer_drafts, peer_frame->proposal_extents.slice(0, 0, batch_size),
-                peer_verify_ids, tp->device->stream);
+        if (!peers.empty()) {
+            const auto& ec = *peers.front().execution;
+            const auto peer_drafts = rank_views(state.execution, [&](int rank) {
+                return frames[rank]->draft_tokens.slice(1, 0, batch_size);
+            });
+            ops::broadcast_rank0(drafts, std::span(peer_drafts).subspan(1, peers.size()),
+                                 ec, *peers.front().events);
+            for_each_rank(ec, [&](int rank) {
+                if (rank == 0) { return; }
+                auto& peer_frame = *frames[rank];
+                const auto stream = ec.dev[rank]->stream;
+                Tensor peer_verify_ids = peer_frame.verify_ids.slice(1, 0, batch_size);
+                Tensor peer_positions = peer_frame.proposal_positions.slice(1, 0, batch_size);
+                ops::speculative_prepare_verify_inputs(
+                    peer_frame.anchors.slice(0, 0, batch_size), peer_drafts[rank],
+                    peer_frame.execution_frontiers.slice(0, 0, batch_size),
+                    peer_frame.proposal_extents.slice(0, 0, batch_size),
+                    peer_verify_ids, peer_positions, stream);
+            });
         }
         TextContext card(state.execution.device, state.execution.model, state.execution.work,
                          state.execution.rope_frequency, {}, state.execution.linear_attention,
                          state.execution.io, state.execution.prefill_hidden,
                          state.execution.prefill_chunk, 0, {}, &state.text_cache, nullptr,
-                         std::span(tp_ranks).first(state.execution.peers.size()));
+                         peers);
         card.set_volta_long_attention(state.execution.volta_long_attention);
         DFlashFeatureSink sink =
             batch_feature_sink_impl<Variant>(state, lanes, valid_columns, width, batch_size);
@@ -490,6 +548,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 .valid_columns   = f.target_valid_columns.slice(0, 0, batch_size),
                 .kv_table_rows   = f.text_kv_table_rows.slice(0, 0, batch_size),
                 .lanes           = f.lanes.slice(0, 0, batch_size),
+                .linear_state_slots = f.lanes.slice(0, 0, batch_size),
                 .target_hidden   = f.target_hidden.slice(2, 0, batch_size),
                 .target_logits   = f.target_logits.slice(2, 0, batch_size),
                 .target_tokens   = f.target_argmax.slice(1, 0, batch_size),
@@ -500,21 +559,25 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 .licensed_tokens = f.licensed_tokens.slice(1, 0, batch_size),
                 .licensed_counts = f.licensed_counts.slice(0, 0, batch_size),
                 .accepted_drafts = f.accepted_drafts.slice(0, 0, batch_size),
-                .selected_hidden = f.target_continuation_hidden.slice(1, 0, batch_size),
                 .replay_records  = replay,
                 .sampling        = f.sampling,
                 .feature_sink    = feature_sink,
             };
         };
-        if (peer_frame != nullptr) {
-            target_verify_accept(state.execution, state.continuation_hidden_store, card,
-                                 verify_view(frame, state.execution.replay_records, &sink),
-                                 std::array<TargetVerifyFrameView, 1>{
-                                     verify_view(*peer_frame, tp->replay_records, nullptr)},
+        auto origin = verify_view(frame, state.execution.replay_records, &sink);
+        if (samples_dflash_lattice(state)) {
+            origin.draft_distribution = draft_distribution(frame, batch_size);
+        }
+        if (peers.empty()) {
+            target_verify_accept(state.execution, state.continuation_hidden_store, card, origin,
                                  target_envelope, state.greedy_target);
         } else {
-            target_verify_accept(state.execution, state.continuation_hidden_store, card,
-                                 verify_view(frame, state.execution.replay_records, &sink),
+            const auto views = rank_views(state.execution, [&](int rank) {
+                return rank == 0 ? origin
+                    : verify_view(*frames[rank], peers[rank - 1].replay_records, nullptr);
+            });
+            target_verify_accept(state.execution, state.continuation_hidden_store, card, origin,
+                                 std::span(views).subspan(1, peers.size()),
                                  target_envelope, state.greedy_target);
         }
         CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data,

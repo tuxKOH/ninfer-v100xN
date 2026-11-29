@@ -84,4 +84,15 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
           const RopeFrequencyOverride& frequency, cudaStream_t stream);
 
+// Apply offset RMSNorm to Q and K independently, rounding each normalized element to
+// BF16, then apply the same split-half rotation as rope(). Inputs and outputs are contiguous.
+// TP4 Text R64 may reuse the FP32 [sin/cos, rotary pair, token] image between layers.
+void prepare_rope_r64_image(const Tensor& positions, float theta, Tensor& image,
+                            cudaStream_t stream);
+void qk_rmsnorm_rope(const Tensor& q, const Tensor& k, const Tensor& q_weight,
+                    const Tensor& k_weight, float eps, const Tensor& positions,
+                    int rotary_dim, float theta, const RopeFrequencyOverride& frequency,
+                    Tensor& q_out, Tensor& k_out, cudaStream_t stream,
+                    const Tensor& image = {});
+
 } // namespace ninfer::ops

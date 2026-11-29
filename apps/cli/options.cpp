@@ -85,13 +85,13 @@ RopeMode parse_rope_mode(std::string_view text) {
     throw std::invalid_argument("invalid rope: " + std::string(text) + " (expected native|yarn)");
 }
 
-double parse_yarn_factor(const char* text) {
+double parse_ratio(const char* text, std::string_view label) {
     errno              = 0;
     char* end          = nullptr;
     const double value = std::strtod(text, &end);
     if (errno == ERANGE || end == text || *end != '\0' || !std::isfinite(value) || value < 1.0 ||
         value > 64.0) {
-        throw std::invalid_argument(std::string("invalid yarn-factor: ") + text);
+        throw std::invalid_argument("invalid " + std::string(label) + ": " + text);
     }
     return value;
 }
@@ -122,13 +122,13 @@ std::string usage_text(const char* argv0) {
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--rope native|yarn] [--yarn-factor F] [--yarn-origin O]\n"
            "       [--device N] [--tp 1|2|4] [--pp 1|2] [--pipeline-chunks 1..8] [--devices N,...] [--storage-device N]\n"
-           "       [--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N]\n"
-           "       [--ram-kv-window N] [--ram-kv-budget-bytes N]\n"
+           "       [--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] [--mtp-adaptive]\n"
+           "       [--ram-kv-window auto|N] [--ram-kv-ratio R] [--ram-kv-budget-bytes N]\n"
            "       [--lm-head-draft]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
            "       [--presence-penalty F] [--frequency-penalty F] [--seed N] [--greedy]\n"
            "       [--stop-token-id N]... [--stop <text>]... [--reasoning-stop <text>]...\n"
-           "       [--raw-output] [--print-token-ids] [--no-thinking] [--ignore-eos]\n"
+           "       [--raw-output] [--print-token-ids] [--no-thinking] [--thinking-budget N] [--ignore-eos]\n"
            "       [--reasoning-effort low|medium|xhigh] [--vision] [--vision-device gpu|cpu] [--vision-max-tokens N]\n"
            "       [--no-cuda-graph]\n"
            "\n"
@@ -139,7 +139,8 @@ std::string usage_text(const char* argv0) {
            "--prefix-cache-tokens N: historical host KV budget, default 384000; 0 disables history.\n"
            "--volta-long-attention selects experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ.\n"
            "--volta-fast-decode selects experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
-           "--ram-kv-window enables experimental approximate Q/K mean-vector RAM-KV retrieval (SM70, 27B Text/MTP, TP1/TP2/PP2).\n"
+           "--ram-kv-window enables approximate RAM-KV retrieval (SM70 27B None/MTP); auto derives the GPU cap from --max-context. CPU Vision uses the complete resident window on TP1/TP2 PP1.\n"
+           "--ram-kv-ratio sets context tokens per GPU token (default 1.7).\n"
            "It changes long-history attention. Default archive budget: 32000000000 bytes; not a process RSS cap.\n"
            "--vision-max-tokens N bounds merged visual tokens per prompt (1..32768, default 32768),\n"
            "independently of text context; smaller budgets reduce reserved Vision memory.\n"
@@ -153,8 +154,8 @@ std::string usage_text(const char* argv0) {
            "--pp 2 selects SM70 Qwen3.8 NVFP4/QUASAR layer pipeline execution instead "
            "(requires --tp 1 --devices 0,1; Text/None/MTP, one active request). "
            "--pipeline-chunks controls the prefill wave (default 8; 1 is serial).\n"
-           "--tp 4 supports SM70 Qwen3.8-27B NVFP4 and native FP8 Text/MTP; use --devices 0,1,2,3. Vision and DFlash "
-           "remain unsupported at this width.\n"
+           "--tp 4 supports SM70 Qwen3.8-27B NVFP4 and native FP8 Text/MTP; use --devices 0,1,2,3. "
+           "QUASAR also supports experimental Vision/None/MTP and single-request Text/DFlash2.\n"
            "--devices lists --tp * --pp device ids, e.g. --devices 1 for --tp 1, or "
            "--devices 0,1 for --tp 2. When given together with --device they must agree on the "
            "primary device.\n"
@@ -184,6 +185,7 @@ Options parse_options(int argc, char** argv) {
     if (argc < 2) { throw std::invalid_argument(".ninfer model path is required"); }
     options.artifact_path     = argv[1];
     bool kv_capacity_explicit = false;
+    bool ram_kv_auto          = false;
     bool device_explicit      = false;
     bool devices_explicit     = false;
 
@@ -205,7 +207,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--rope") {
             options.rope_mode = parse_rope_mode(value(arg));
         } else if (arg == "--yarn-factor") {
-            options.yarn_factor = parse_yarn_factor(value(arg));
+            options.yarn_factor = parse_ratio(value(arg), "yarn-factor");
         } else if (arg == "--yarn-origin") {
             options.yarn_origin = parse_u32(value(arg), "yarn-origin");
         } else if (arg == "--kv-capacity") {
@@ -218,7 +220,11 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--volta-long-attention") {
             options.volta_long_attention = true;
         } else if (arg == "--ram-kv-window") {
-            options.ram_kv.gpu_tokens = parse_u32(value(arg), "ram-kv-window");
+            const char* window = value(arg);
+            ram_kv_auto = std::string_view(window) == "auto";
+            options.ram_kv.gpu_tokens = ram_kv_auto ? 0U : parse_u32(window, "ram-kv-window");
+        } else if (arg == "--ram-kv-ratio") {
+            options.ram_kv.context_per_gpu_token = parse_ratio(value(arg), "ram-kv-ratio");
         } else if (arg == "--ram-kv-budget-bytes") {
             options.ram_kv.budget_bytes = parse_u64(value(arg), "ram-kv-budget-bytes");
         } else if (arg == "--prefill-chunk") {
@@ -247,6 +253,8 @@ Options parse_options(int argc, char** argv) {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
         } else if (arg == "--draft-tokens") {
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
+        } else if (arg == "--mtp-adaptive") {
+            options.speculative.adaptive_mtp = true;
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--raw-output") {
@@ -255,6 +263,8 @@ Options parse_options(int argc, char** argv) {
             options.print_token_ids = true;
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
+        } else if (arg == "--thinking-budget") {
+            options.thinking_budget = parse_u32(value(arg), "thinking-budget");
         } else if (arg == "--ignore-eos") {
             options.ignore_eos = true;
         } else if (arg == "--reasoning-effort") {
@@ -312,6 +322,11 @@ Options parse_options(int argc, char** argv) {
         }
     }
 
+    if (ram_kv_auto) {
+        const auto minimum = RamKvOptions::minimum_window(options.prefill_chunk,
+            options.pp == 2 ? options.pipeline_chunks : 1U);
+        options.ram_kv.gpu_tokens = options.ram_kv.resident_window(options.max_context, minimum);
+    }
     if (!kv_capacity_explicit) {
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(
             options.ram_kv.gpu_tokens != 0 ? options.ram_kv.gpu_tokens : options.max_context);
@@ -353,6 +368,10 @@ Options parse_options(int argc, char** argv) {
     }
     if (!options.enable_thinking && options.reasoning_effort) {
         throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
+    }
+    if (options.thinking_budget && (*options.thinking_budget == 0 ||
+                                    !options.enable_thinking || options.raw_output)) {
+        throw std::invalid_argument("--thinking-budget requires a positive count, thinking and parsed output");
     }
     if (options.greedy) { options.sampling.temperature = 0.0F; }
     return options;

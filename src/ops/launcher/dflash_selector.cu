@@ -1,5 +1,6 @@
 #include "ops/launcher/dflash_selector.h"
 #include "core/device.h"
+#include "ops/kernel/sampling_device.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
 #include <cuda_bf16.h>
@@ -9,7 +10,7 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kTop = 16;
+constexpr int kTop = kDFlashSelectorCandidates;
 constexpr int kThreads = 256;
 constexpr int kItems = 8;
 constexpr int kTile = kDFlashSelectorTile;
@@ -141,14 +142,13 @@ __device__ __forceinline__ int key_id(std::uint64_t key) {
     return static_cast<int>(~static_cast<std::uint32_t>(key));
 }
 
-__global__ void dflash2_merge_sharded_keys(const std::uint64_t* local, std::uint64_t* global) {
+__global__ void dflash2_merge_sharded_keys(const std::uint64_t* local, std::uint64_t* global,
+                                           int gathered_width) {
     const int col = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     std::uint64_t key[1] = {0ULL};
-    // gather_columns_rank0 lays out rank 0 and rank 1 as [32,C]: each column owns
-    // two adjacent 16-entry candidate lists.
-    if (tid < 2 * kTop) {
-        key[0] = local[col * (2 * kTop) + tid];
+    if (tid < gathered_width) {
+        key[0] = local[col * gathered_width + tid];
     }
     __shared__ MergeSort::TempStorage storage;
     MergeSort(storage).SortDescending(key);
@@ -207,13 +207,16 @@ __global__ void dflash2_walk(const __nv_bfloat16* logits, const __nv_bfloat16* g
 __global__ void dflash2_walk_keys(const std::uint64_t* global_keys, const __nv_bfloat16* gate,
                                   const __nv_bfloat16* predecessor,
                                   const __nv_bfloat16* successor, const int* anchors,
-                                  int* out, int steps, int rank) {
+                                  int* out, int steps, int rank, const int* positions,
+                                  const SamplingConfig* configs, int token_domain,
+                                  int* proposal_ids, float* proposal_probabilities) {
     const int batch = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     __shared__ float scores[kTop];
     __shared__ int selected;
+    const float temperature = configs == nullptr ? 0.0f : configs[batch].temperature;
     if (tid == 0) { selected = anchors[batch]; }
     __syncthreads();
     for (int step = 0; step < steps; ++step) {
@@ -233,7 +236,12 @@ __global__ void dflash2_walk_keys(const std::uint64_t* global_keys, const __nv_b
             for (int offset = 16; offset > 0; offset >>= 1) {
                 subtotal += __shfl_down_sync(0xffffffffu, subtotal, offset);
             }
-            if (lane == 0) { scores[candidate] = key_value(key) + subtotal; }
+            if (lane == 0) {
+                scores[candidate] = key_value(key) + subtotal;
+                if (temperature > 0.0f && (id >= token_domain || !isfinite(scores[candidate]))) {
+                    scores[candidate] = -CUDART_INF_F;
+                }
+            }
         }
         __syncthreads();
         if (tid == 0) {
@@ -241,7 +249,38 @@ __global__ void dflash2_walk_keys(const std::uint64_t* global_keys, const __nv_b
             for (int candidate = 1; candidate < kTop; ++candidate) {
                 if (scores[candidate] > scores[best]) { best = candidate; }
             }
-            selected = key_id(global_keys[col * kTop + best]);
+            const auto* keys = global_keys + col * kTop;
+            if (temperature > 0.0f) {
+                auto* ids = proposal_ids + col * kTop;
+                auto* probability = proposal_probabilities + col * kTop;
+                float mass = 0.0f;
+                for (int candidate = 0; candidate < kTop; ++candidate) {
+                    ids[candidate] = key_id(keys[candidate]);
+                    const float value = isfinite(scores[candidate])
+                        ? expf((scores[candidate] - scores[best]) / temperature) : 0.0f;
+                    probability[candidate] = value;
+                    mass += value;
+                }
+                if (mass > 0.0f) {
+                    const float draw = sampling_uniform(configs[batch].seed, positions[batch] + step + 1,
+                                                        kSamplePurposeDraftProposal, 0u);
+                    float cumulative = 0.0f;
+                    for (int candidate = 0; candidate < kTop; ++candidate) {
+                        probability[candidate] /= mass;
+                        const float previous = cumulative;
+                        cumulative += probability[candidate];
+                        if (draw >= previous && probability[candidate] > 0.0f) {
+                            best = candidate;
+                        }
+                    }
+                    selected = ids[best];
+                } else {
+                    ids[0] = selected;
+                    probability[0] = 1.0f;
+                }
+            } else {
+                selected = key_id(keys[best]);
+            }
             out[col] = selected;
         }
         __syncthreads();
@@ -292,17 +331,20 @@ void dflash2_local_topk_launch(const Tensor& logits, Tensor& partial, Tensor& ke
 void dflash2_select_sharded_launch(const Tensor& keys, const Tensor& gate,
                                    const Tensor& predecessor, const Tensor& successor,
                                    const Tensor& anchors, Tensor& global_keys, Tensor& out,
-                                   cudaStream_t stream) {
+                                   cudaStream_t stream, const DFlashSelectorSampling& sampling) {
     const int columns = gate.ne[1] * gate.ne[2];
     dflash2_merge_sharded_keys<<<columns, kThreads, 0, stream>>>(
-        static_cast<const std::uint64_t*>(keys.data), static_cast<std::uint64_t*>(global_keys.data));
+        static_cast<const std::uint64_t*>(keys.data), static_cast<std::uint64_t*>(global_keys.data), keys.ne[0]);
     CUDA_CHECK(cudaGetLastError());
     dflash2_walk_keys<<<gate.ne[2], kThreads, 0, stream>>>(
         static_cast<const std::uint64_t*>(global_keys.data),
         static_cast<const __nv_bfloat16*>(gate.data),
         static_cast<const __nv_bfloat16*>(predecessor.data),
         static_cast<const __nv_bfloat16*>(successor.data), static_cast<const int*>(anchors.data),
-        static_cast<int*>(out.data), gate.ne[1], gate.ne[0]);
+        static_cast<int*>(out.data), gate.ne[1], gate.ne[0],
+        static_cast<const int*>(sampling.positions.data), sampling.configs, sampling.token_domain,
+        static_cast<int*>(sampling.distribution.ids.data),
+        static_cast<float*>(sampling.distribution.probabilities.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

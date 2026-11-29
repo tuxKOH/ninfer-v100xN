@@ -428,6 +428,67 @@ void issue_plain_rank(const Tensor& x, const Weight& w, Tensor& residual, Linear
 
 } // namespace
 
+bool linear_swiglu_add_volta_tp4(
+    std::span<const Tensor> hidden, std::span<const Weight> gate_up, std::span<const Weight> down,
+    std::span<const Tensor> residual, std::span<const Tensor> staging,
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec,
+    const PeerEvents& events, const ReplicatedRmsNorm& norm) {
+#ifdef NINFER_VOLTA_BUILD
+    if (ec.device_count != 4 || hidden.size() != 4 || hidden[0].ne[1] != 40 ||
+        gate_up.size() != 4 || down.size() != 4 || !events.packet_storage(0) ||
+        norm.weight.size() != 4 || norm.output.size() != 4) {
+        return false;
+    }
+    validate_add_split_widths(residual, staging, workspace, ec, events);
+    for (int rank = 0; rank < 4; ++rank) {
+        const auto& gate = gate_up[rank];
+        const auto& projection = down[rank];
+        if (ec.dev[rank]->sm() != 70 || gate.qtype != QType::NVFP4 ||
+            gate.layout != QuantLayout::VoltaQpnPrepacked || gate.n != 8704 || gate.k != 5120 ||
+            projection.qtype != QType::NVFP4 ||
+            projection.layout != QuantLayout::VoltaQpnPrepacked ||
+            projection.n != 5120 || projection.k != 4352 ||
+            !aligned_to(residual[rank].data, 16) || !aligned_to(norm.weight[rank].data, 16) ||
+            !aligned_to(norm.output[rank].data, 16) || norm.output[rank].dtype != DType::BF16) {
+            return false;
+        }
+        const auto& input = hidden[rank];
+        if (input.dtype == DType::FP16) {
+            if (!input.data || !input.is_contiguous() || !aligned_to(input.data, 16) ||
+                input.ne[0] != 16 || input.ne[1] != 40 || input.ne[2] != 320 || input.ne[3] != 1) {
+                throw std::invalid_argument("packed TP4 SwiGLU: invalid K16 input");
+            }
+        } else {
+            require_tensor(input, DType::BF16, 5120, 40, "SwiGLU input");
+        }
+        require_tensor(residual[rank], DType::BF16, 5120, 40, "residual");
+        detail::validate_nvfp4_weight(gate, "packed TP4 SwiGLU");
+        detail::validate_nvfp4_weight(projection, "packed TP4 down projection");
+        if (workspace[rank] == nullptr) {
+            throw std::invalid_argument("packed TP4 SwiGLU requires workspace");
+        }
+    }
+    validate_add_split_residency(hidden, gate_up, residual, ec);
+    validate_add_split_residency(hidden, down, residual, ec);
+    const std::array<void*, 4> storage{events.packet_storage(0), events.packet_storage(1),
+                                       events.packet_storage(2), events.packet_storage(3)};
+    const bool post_sum = down[0].volta_fp32_scale;
+    detail::for_each_rank(ec, [&](int rank) {
+        detail::nvfp4_linear_swiglu_down_publish4(hidden[rank], gate_up[rank], down[rank],
+            post_sum ? Tensor{} : residual[rank],
+            post_sum ? Tensor(staging[rank].data, DType::BF16, {5120, 40}) : residual[rank],
+            *workspace[rank], storage, rank, events.packet_capacity_bytes(),
+            ec.dev[rank]->stream);
+    });
+    detail::allreduce_published_sum_rmsnorm(residual, staging, norm, ec, events, post_sum);
+    return true;
+#else
+    (void)hidden; (void)gate_up; (void)down; (void)residual; (void)staging;
+    (void)workspace; (void)ec; (void)events; (void)norm;
+    return false;
+#endif
+}
+
 void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
                              std::span<const Tensor> residual,
                              std::span<const Tensor> staging, LinearPolicy policy,
@@ -457,7 +518,14 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
             if (x[rank].dtype == DType::FP16) {
                 // Gated norm and SwiGLU can carry their BF16-rounded FP16 images directly
                 // into the published quarter-shard output/down projection.
-                require_tensor(x[rank], DType::FP16, w[rank].k, x[rank].ne[1], "x");
+                if (x[rank].ne[0] == 16 && x[rank].ne[1] == 40 && w[rank].k == 1536) {
+                    if (!x[rank].data || !x[rank].is_contiguous() ||
+                        x[rank].ne[2] != 96 || x[rank].ne[3] != 1) {
+                        throw std::invalid_argument("TP4 GDN projection: invalid K16 input");
+                    }
+                } else {
+                    require_tensor(x[rank], DType::FP16, w[rank].k, x[rank].ne[1], "x");
+                }
                 detail::validate_nvfp4_weight(w[rank], "NVFP4 TP4 FP16-image projection");
                 if (!aligned_to(x[rank].data, 16) || overlaps(x[rank], residual[rank])) {
                     throw std::invalid_argument("NVFP4 TP4 FP16-image projection: invalid input");
@@ -469,13 +537,21 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
         }
         const std::array<void*, 4> storage{events.packet_storage(0), events.packet_storage(1),
                                          events.packet_storage(2), events.packet_storage(3)};
+        const bool post_sum = x[0].ne[1] == 40 && w[0].volta_fp32_scale;
         detail::for_each_rank(ec, [&](int rank) {
             detail::nvfp4_linear_add_qpn_publish4(x[rank], w[rank],
-                rank == 0 ? residual[rank] : Tensor{}, residual[rank], *workspace[rank],
+                rank == 0 && !post_sum ? residual[rank] : Tensor{},
+                post_sum ? Tensor(staging[rank].data, DType::BF16, {5120, 40}) : residual[rank],
+                *workspace[rank],
                 storage, rank, events.packet_capacity_bytes(), ec.dev[rank]->stream);
         });
-        detail::allreduce_published_sum_rmsnorm(residual, staging, *norm, ec, events);
+        if (!norm->defer_to_projection) {
+            detail::allreduce_published_sum_rmsnorm(residual, staging, *norm, ec, events, post_sum);
+        }
         return;
+    }
+    if (norm && norm->defer_to_projection) {
+        throw std::logic_error("Deferred normalization requires a TP4 published residual");
     }
     bool out_of_place_qpn = ec.device_count == 2 && policy == LinearPolicy::A16Only &&
                             x[0].ne[1] <= 64;

@@ -12,7 +12,8 @@ using namespace ninfer::test;
 
 namespace {
 
-int run_case(int k, const std::vector<std::int32_t>& accepted) {
+int run_case(int k, const std::vector<std::int32_t>& accepted,
+             const std::vector<std::int32_t>& draft_limits) {
     const int batch           = static_cast<int>(accepted.size());
     const int T               = k + 1;
     constexpr int max_context = 128;
@@ -51,7 +52,7 @@ int run_case(int k, const std::vector<std::int32_t>& accepted) {
         const int context_extent =
             std::max(max_context - frontiers[static_cast<std::size_t>(b)] - 1, 0);
         expected_extents[static_cast<std::size_t>(b)] =
-            std::min({k, budget_extent, context_extent});
+            std::min({draft_limits[static_cast<std::size_t>(b)], budget_extent, context_extent});
         for (int s = 0; s < steps; ++s) {
             const std::size_t offset   = static_cast<std::size_t>(s * batch + b);
             expected_positions[offset] = frontiers[static_cast<std::size_t>(b)] + s;
@@ -68,6 +69,7 @@ int run_case(int k, const std::vector<std::int32_t>& accepted) {
     DeviceBuffer d_budgets     = to_device(budgets);
     DeviceBuffer d_licensed    = to_device(licensed);
     DeviceBuffer d_rope_deltas = to_device(rope_deltas);
+    DeviceBuffer d_draft_limits = to_device(draft_limits);
     GuardedDeviceBuffer d_alignment(expected_alignment.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer d_extents(expected_extents.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer d_positions(expected_positions.size() * sizeof(std::int32_t));
@@ -86,13 +88,14 @@ int run_case(int k, const std::vector<std::int32_t>& accepted) {
     Tensor t_budgets(d_budgets.p, DType::I32, {batch});
     Tensor t_licensed(d_licensed.p, DType::I32, {batch});
     Tensor t_rope_deltas(d_rope_deltas.p, DType::I32, {batch});
+    Tensor t_draft_limits(d_draft_limits.p, DType::I32, {batch});
     Tensor t_alignment(d_alignment.data(), DType::I32, {T, batch});
     Tensor t_extents(d_extents.data(), DType::I32, {batch});
     Tensor t_positions(d_positions.data(), DType::I32, {batch, steps});
     Tensor t_rope_positions(d_rope_positions.data(), DType::I32, {batch, steps});
     Tensor t_valid(d_valid.data(), DType::I32, {batch, steps});
     ops::mtp_prepare_next_round(t_verify, t_anchors, t_accepted, t_frontiers, t_budgets, t_licensed,
-                                t_rope_deltas, t_alignment, t_extents, t_positions,
+                                t_rope_deltas, t_draft_limits, t_alignment, t_extents, t_positions,
                                 t_rope_positions, t_valid, max_context, nullptr);
     cuda_synchronize();
 
@@ -133,8 +136,9 @@ int main() {
     }
 
     int failures = 0;
-    failures += run_case(1, {0});
-    failures += run_case(5, {0, 2, 5});
+    failures += run_case(1, {0}, {1});
+    failures += run_case(5, {0, 2, 5}, {5, 5, 5});
+    failures += run_case(5, {0, 2, 5}, {1, 2, 4});
 
     if (failures != 0) {
         std::cerr << "mtp_round failures=" << failures << '\n';

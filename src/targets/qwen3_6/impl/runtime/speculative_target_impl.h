@@ -1,7 +1,6 @@
 #include "targets/qwen3_6/impl/runtime/instance.h"
 #include "targets/qwen3_6/impl/runtime/schedule.h"
 
-#include "ninfer/ops/scatter.h"
 #include "ninfer/ops/speculative_round.h"
 
 namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS::schedule {
@@ -15,12 +14,12 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     card.set_gdn_state_action(GdnStateAction::RecordForReplay, frame.replay_records);
     if (frame.feature_sink != nullptr) {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
-                                 frame.valid_columns, frame.kv_table_rows, frame.lanes, envelope,
+                                 frame.valid_columns, frame.kv_table_rows, frame.linear_state_slots, envelope,
                                  frame.target_hidden, frame.target_logits, frame.target_tokens,
                                  *frame.feature_sink, greedy_target);
     } else {
         card.target_verify_batch(frame.ids, frame.cache_positions, frame.rope_positions,
-                                 frame.valid_columns, frame.kv_table_rows, frame.lanes, envelope,
+                                 frame.valid_columns, frame.kv_table_rows, frame.linear_state_slots, envelope,
                                  frame.target_hidden, frame.target_logits, frame.target_tokens,
                                  greedy_target);
     }
@@ -30,16 +29,14 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
             frame.anchors, frame.licensed_tokens, frame.licensed_counts, frame.accepted_drafts,
             TextConfig::token_domain, frame.sampling, execution.device.stream);
     } else {
-        ops::speculative_accept_greedy_drafts(
+        ops::speculative_accept_drafts(
             frame.target_tokens, frame.target_logits, frame.drafts, frame.current_extents,
             frame.frontiers, frame.anchors, frame.licensed_tokens, frame.licensed_counts,
             frame.accepted_drafts, TextConfig::token_domain, frame.sampling, execution.work,
-            execution.device.stream);
+            execution.device.stream, frame.draft_distribution);
     }
     ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
-                                            frame.selected_hidden, execution.device.stream);
-    ops::scatter(frame.selected_hidden, frame.lanes, continuation_hidden_store,
-                 execution.device.stream);
+        frame.lanes, continuation_hidden_store, execution.device.stream);
 }
 
 void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_store,
@@ -66,19 +63,19 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
     const auto rope = field(&TargetVerifyFrameView::rope_positions);
     const auto valid = field(&TargetVerifyFrameView::valid_columns);
     const auto rows = field(&TargetVerifyFrameView::kv_table_rows);
-    const auto lanes = field(&TargetVerifyFrameView::lanes);
+    const auto state_slots = field(&TargetVerifyFrameView::linear_state_slots);
     const auto hidden = field(&TargetVerifyFrameView::target_hidden);
     const auto logits = field(&TargetVerifyFrameView::target_logits);
     const auto tokens = field(&TargetVerifyFrameView::target_tokens);
     if (frame.feature_sink != nullptr) {
-        card.target_verify_batch(ids, positions, rope, valid, rows, lanes, envelope,
+        card.target_verify_batch(ids, positions, rope, valid, rows, state_slots, envelope,
                                  hidden, logits, tokens, *frame.feature_sink, greedy_target);
     } else {
-        card.target_verify_batch(ids, positions, rope, valid, rows, lanes, envelope,
+        card.target_verify_batch(ids, positions, rope, valid, rows, state_slots, envelope,
                                  hidden, logits, tokens, greedy_target);
     }
     const auto& ec = *execution.peers[0].execution;
-    for_each_rank(ec, [&](int rank) {
+    const auto accept = [&](int rank) {
         auto& value = views[rank];
         auto& work = rank == 0 ? execution.work : *execution.peers[rank - 1].work;
         const auto stream = ec.dev[rank]->stream;
@@ -88,16 +85,22 @@ void target_verify_accept(ExecutionCore& execution, Tensor& continuation_hidden_
                 value.anchors, value.licensed_tokens, value.licensed_counts,
                 value.accepted_drafts, TextConfig::token_domain, value.sampling, stream);
         } else {
-            ops::speculative_accept_greedy_drafts(
+            ops::speculative_accept_drafts(
                 value.target_tokens, value.target_logits, value.drafts, value.current_extents,
                 value.frontiers, value.anchors, value.licensed_tokens, value.licensed_counts,
-                value.accepted_drafts, TextConfig::token_domain, value.sampling, work, stream);
+                value.accepted_drafts, TextConfig::token_domain, value.sampling, work, stream,
+                value.draft_distribution);
         }
-        ops::speculative_select_accepted_hidden(value.target_hidden, value.accepted_drafts,
-                                                value.selected_hidden, stream);
-    });
-    ops::scatter(frame.selected_hidden, frame.lanes, continuation_hidden_store,
-                 execution.device.stream);
+    };
+    // DFlash's host transaction commits each rank's GDN replay records using the
+    // origin's licensed prefix. Peer sampling cannot affect that transaction.
+    if (frame.feature_sink != nullptr) {
+        accept(0);
+    } else {
+        for_each_rank(ec, accept);
+    }
+    ops::speculative_select_accepted_hidden(frame.target_hidden, frame.accepted_drafts,
+        frame.lanes, continuation_hidden_store, execution.device.stream);
 }
 
 } // namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS::schedule

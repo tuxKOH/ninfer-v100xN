@@ -293,32 +293,38 @@ __global__ __launch_bounds__(
 // This is v100-skinny's QPN2 main loop: no activation PRMTs and one scale byte per group.
 template <int kTiles, int SPLITK, int NACC, class OutputPolicy, class Activation,
           bool PairedProjection = false, bool Streaming = false, bool ColumnOutput = false,
-          bool Fp32Scale = true, int GroupUnroll = (PairedProjection ? 8 : 2)>
-__global__ __launch_bounds__(
-    SPLITK * 32 * (PairedProjection ? 2 : 1),
-    (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / (SPLITK * (PairedProjection ? 2 : 1)) < 1
-        ? 1
-        : (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / (SPLITK * (PairedProjection ? 2 : 1)))
-void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
+          bool Fp32Scale = true, int GroupUnroll = (PairedProjection ? 8 : 2), int NTile = 32>
+__device__ __forceinline__ void nvfp4_volta_qpn_prepacked_tile(const std::uint8_t* __restrict__ codes,
                                       const std::uint8_t* __restrict__ scales,
                                       const Activation* __restrict__ x, int n, int k, int t,
-                                      float inverse_weight_divisor, OutputPolicy output) {
+                                      float inverse_weight_divisor, OutputPolicy output, int output_tile) {
     using S = Nvfp4VoltaQpnSchedule;
     constexpr int kProjectionGroups = PairedProjection ? 2 : 1;
-    __shared__ float cs[SPLITK * kProjectionGroups][kTiles * S::kRowsPerTile * S::kColsPerCta];
+    static_assert(NTile == 32 || NTile == 16);
+    constexpr int kQuadpairs = NTile / 8;
+    constexpr int kLogicalPerWarp = 32 / NTile;
+    static_assert(SPLITK % kLogicalPerWarp == 0);
+    constexpr int kWarpsPerProjection = SPLITK / kLogicalPerWarp;
+    __shared__ float cs[SPLITK * kProjectionGroups][kTiles * S::kRowsPerTile * NTile];
 
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    const int k_warp = PairedProjection ? warp % SPLITK : warp;
-    const int projection = PairedProjection ? warp / SPLITK : 0;
-    const int qp   = (lane >> 2) & 3;
+    // The narrow tile assigns two logical Split-K partitions to each
+    // warp, following 1Cat-vLLM 1.5.4. Each partition keeps its MMA chain.
+    const int quadpair = (lane >> 2) & 3;
+    const int projection = PairedProjection ? warp / kWarpsPerProjection : 0;
+    const int k_warp = (warp % kWarpsPerProjection) * kLogicalPerWarp + quadpair / kQuadpairs;
+    const int qp = quadpair % kQuadpairs;
+    const int sub_tile = output_tile % kLogicalPerWarp;
+    const int packed_lane = (lane & 19) | ((qp + sub_tile * kQuadpairs) << 2);
     const int r    = (lane & 3) + ((lane & 16) ? 4 : 0);
     const int groups = k / S::kGroupK;
     const int quotient = groups / SPLITK;
     const int g0       = k_warp * quotient;
     const int gend     = k_warp == SPLITK - 1 ? groups : g0 + quotient;
     const std::int64_t tile_base =
-        (static_cast<std::int64_t>(blockIdx.x) + projection * (n / 32)) * groups * 32 + lane;
+        (static_cast<std::int64_t>(output_tile / kLogicalPerWarp) +
+            projection * (n / 32)) * groups * 32 + packed_lane;
     const half2 rebias   = __float2half2_rn(16384.0f);
     const half2 divisor2 = __float2half2_rn(inverse_weight_divisor * 256.0f);
     const float epilogue_scale = Fp32Scale ? 256.0f * inverse_weight_divisor : 1.0f;
@@ -420,37 +426,52 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
         for (int i = 0; i < 8; ++i) {
             const int row = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
             const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-            cs[warp][(tile * S::kRowsPerTile + row) * S::kColsPerCta + qp * 8 + col] =
-                c[tile][0][i];
+            const int element = (tile * S::kRowsPerTile + row) * NTile + qp * 8 + col;
+            cs[k_warp + projection * SPLITK][element] = c[tile][0][i];
         }
     }
     __syncthreads();
 
-    if constexpr (ColumnOutput) {
+    if constexpr (requires { output.store_tile(0, 0, static_cast<const __nv_bfloat16*>(nullptr)); }) {
+        static_assert(ColumnOutput && !PairedProjection && kTiles == 1 && NTile == 32);
+        constexpr int Elements = S::kRowsPerTile * NTile;
+        static_assert(SPLITK * NTile == Elements);
+        __shared__ __align__(16) __nv_bfloat16 tile[Elements];
+        const int element = threadIdx.x;
+        const int token = element / NTile;
+        if (token < t) {
+            float projected = 0.0F;
+#pragma unroll
+            for (int w = 0; w < SPLITK; ++w) projected += cs[w][element];
+            tile[element] = __float2bfloat16_rn(projected * epilogue_scale);
+        }
+        __syncthreads();
+        if (token < t) output.store_tile(output_tile * NTile + element % NTile, token, tile);
+    } else if constexpr (ColumnOutput) {
         static_assert(!PairedProjection);
         // One lane owns all token projections for a channel. The existing shared
         // tile makes the complete depthwise convolution available at this boundary.
-        for (int col = static_cast<int>(threadIdx.x); col < S::kColsPerCta;
-             col += SPLITK * 32) {
-            const int output_row = static_cast<int>(blockIdx.x) * S::kColsPerCta + col;
+        for (int col = static_cast<int>(threadIdx.x); col < NTile;
+             col += SPLITK * NTile) {
+            const int output_row = static_cast<int>(output_tile) * NTile + col;
             float projected[kTiles * S::kRowsPerTile];
 #pragma unroll
             for (int token = 0; token < kTiles * S::kRowsPerTile; ++token) {
                 float value = 0.0F;
 #pragma unroll
                 for (int w = 0; w < SPLITK; ++w) {
-                    value += cs[w][token * S::kColsPerCta + col];
+                    value += cs[w][token * NTile + col];
                 }
                 projected[token] = value * epilogue_scale;
             }
             output.store(output_row, projected);
         }
     } else {
-        constexpr int kOut = kTiles * S::kRowsPerTile * S::kColsPerCta;
-        for (int e = static_cast<int>(threadIdx.x); e < kOut; e += SPLITK * kProjectionGroups * 32) {
-            const int row  = e / S::kColsPerCta;
-            const int col  = e % S::kColsPerCta;
-            const int ocol = static_cast<int>(blockIdx.x) * S::kColsPerCta + col;
+        constexpr int kOut = kTiles * S::kRowsPerTile * NTile;
+        for (int e = static_cast<int>(threadIdx.x); e < kOut; e += SPLITK * kProjectionGroups * NTile) {
+            const int row  = e / NTile;
+            const int col  = e % NTile;
+            const int ocol = static_cast<int>(output_tile) * NTile + col;
             if (row < t && ocol < n) {
                 float value = 0.0f;
 #pragma unroll
@@ -488,6 +509,24 @@ void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
 // (if small) edge. Geometries this dispatch doesn't name (attn/gdn input, the 6144-residual)
 // aren't reached by the mixed artifact's routing and fall to the SPLITK=8 default, which was never
 // worse than production's SPLITK=4 baseline on any measured shape.
+template <int kTiles, int SPLITK, int NACC, class OutputPolicy, class Activation,
+          bool PairedProjection = false, bool Streaming = false, bool ColumnOutput = false,
+          bool Fp32Scale = true, int GroupUnroll = (PairedProjection ? 8 : 2), int NTile = 32>
+__global__ __launch_bounds__(
+    SPLITK * NTile * (PairedProjection ? 2 : 1),
+    (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / (SPLITK * NTile / 32 * (PairedProjection ? 2 : 1)) < 1
+        ? 1
+        : (kTiles == 1 ? 32 : kTiles == 2 ? 16 : 4) / (SPLITK * NTile / 32 * (PairedProjection ? 2 : 1)))
+void nvfp4_volta_qpn_prepacked_kernel(const std::uint8_t* __restrict__ codes,
+                                      const std::uint8_t* __restrict__ scales,
+                                      const Activation* __restrict__ x, int n, int k, int t,
+                                      float inverse_weight_divisor, OutputPolicy output) {
+    nvfp4_volta_qpn_prepacked_tile<kTiles, SPLITK, NACC, OutputPolicy, Activation,
+                                   PairedProjection, Streaming, ColumnOutput, Fp32Scale,
+                                   GroupUnroll, NTile>(
+        codes, scales, x, n, k, t, inverse_weight_divisor, output, blockIdx.x);
+}
+
 template <int kTiles, int SPLITK, int NACC, class Activation, class OutputPolicy>
 void launch_nvfp4_qpn_schedule(bool prepacked, dim3 grid, const std::uint8_t* codes,
                                const std::uint8_t* scales, const Activation* x, int n, int k,

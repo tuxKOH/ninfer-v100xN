@@ -44,6 +44,27 @@ class LaunchContract(unittest.TestCase):
                     self.assertIn('--greedy', command)
                     self.assertIn('--no-prefix-reuse', command)
 
+    def test_esp_configuration_round_trip(self):
+        self.assertNotIn('--esp-vectors', self.settings.command())
+        self.settings.esp_strength_percent = 25
+        self.settings.validate()
+        command = self.settings.command()
+        self.assertTrue(Path(command[command.index('--esp-vectors') + 1]).is_file())
+        self.assertEqual(command[command.index('--esp-strength') + 1], '0.25')
+        saved = Path(self.directory.name) / 'settings.json'
+        self.settings.save(saved)
+        self.settings.apply_profile('quasar-mtp4')
+        self.assertNotIn('--esp-vectors', self.settings.command())
+        self.settings.load(saved)
+        self.assertEqual(self.settings.command(), command)
+        self.settings.tp, self.settings.devices = 4, '0,1,2,3'
+        self.settings.validate()
+        tp4_command = self.settings.command()
+        self.assertEqual(tp4_command[tp4_command.index('--tp') + 1], '4')
+        self.settings.long_attention = True
+        with self.assertRaisesRegex(ValueError, 'ESP requires'):
+            self.settings.validate()
+
     def test_vision_switch_and_experimental_admission(self):
         self.assertNotIn('--vision', self.settings.command())
         self.settings.vision = True
@@ -58,8 +79,8 @@ class LaunchContract(unittest.TestCase):
         self.assertEqual(command[command.index('--vision-device') + 1], 'cpu')
         self.assertEqual(command[command.index('--pending-timeout-ms') + 1], '600000')
         self.settings.fast_decode = True
-        with self.assertRaises(ValueError):
-            self.settings.validate()
+        self.settings.validate()
+        self.assertIn('--volta-fast-decode', self.settings.command())
         self.settings.fast_decode = False
         self.settings.long_attention = False
         self.settings.backend = 'dflash'
@@ -71,6 +92,12 @@ class LaunchContract(unittest.TestCase):
         self.assertTrue(self.settings.vision)
         self.assertEqual(self.settings.drafts, 4)
         self.assertFalse(self.settings.prefix_reuse)
+        self.settings.fast_decode = True
+        self.settings.validate()
+        self.assertIn('--volta-fast-decode', self.settings.command())
+        self.settings.tp = 4
+        self.settings.devices = '0,1,2,3'
+        self.settings.validate()
         self.settings.apply_profile('quasar-long')
         self.settings.artifact = str(self.artifact)
         self.settings.validate()
@@ -160,8 +187,9 @@ class LaunchContract(unittest.TestCase):
         self.settings.validate()
         command = self.settings.command()
         for option, value in (('--pp', '2'), ('--pipeline-chunks', '8'),
-                              ('--ram-kv-window', '32768'), ('--kv-capacity', '32768')):
+                              ('--ram-kv-window', 'auto'), ('--ram-kv-ratio', '1.7')):
             self.assertEqual(command[command.index(option) + 1], value)
+        self.assertNotIn('--kv-capacity', command)
         self.settings.ram_window = 8192
         with self.assertRaisesRegex(ValueError, 'window'):
             self.settings.validate()
@@ -175,6 +203,10 @@ class LaunchContract(unittest.TestCase):
         self.assertEqual(self.settings.pp, 1)
         self.assertFalse(self.settings.ram_kv)
         self.assertNotIn('--pp', self.settings.command())
+        self.settings.ram_kv = self.settings.adaptive_mtp = True
+        self.settings.max_concurrency = 2
+        self.settings.validate()
+        self.assertIn('--mtp-adaptive', self.settings.command())
 
     def test_session_metrics_skip_historical_log_and_reset_on_start(self):
         path = Path(self.settings.log)
@@ -221,15 +253,20 @@ class LaunchContract(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'distinct'):
             self.settings.validate()
 
-    def test_unsupported_long_attention_and_tp4_dflash(self):
-        for tp, backend, long_attention in [(4, 'dflash', False),
-                                            (1, 'mtp', True)]:
-            self.settings.tp = tp
-            self.settings.devices = ','.join(map(str, range(tp)))
-            self.settings.backend = backend
-            self.settings.long_attention = long_attention
-            with self.subTest(tp=tp, backend=backend), self.assertRaises(ValueError):
-                self.settings.validate()
+    def test_tp4_dflash_long_attention(self):
+        self.settings.tp = 4
+        self.settings.devices = '0,1,2,3'
+        self.settings.backend = 'dflash'
+        self.settings.long_attention = self.settings.fast_decode = True
+        self.settings.validate()
+        self.assertIn('--volta-long-attention', self.settings.command())
+
+    def test_tp1_long_attention_is_unsupported(self):
+        self.settings.tp = 1
+        self.settings.devices = '0'
+        self.settings.long_attention = True
+        with self.assertRaises(ValueError):
+            self.settings.validate()
 
     def test_dflash_tp2_experimental_profiles(self):
         self.settings.apply_profile('quasar-dflash7')

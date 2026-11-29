@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -13,7 +14,7 @@ using namespace ninfer::test;
 
 namespace {
 
-int run_case(int V, int R, int K, int B) {
+int run_case(int V, int R, int K, int B, int ranks) {
     std::vector<float> logits(static_cast<std::size_t>(V) * K * B);
     std::vector<float> gate(static_cast<std::size_t>(R) * K * B);
     std::vector<float> prev(static_cast<std::size_t>(V) * R);
@@ -99,19 +100,18 @@ int run_case(int V, int R, int K, int B) {
 
     // Check each TP shard and the merged lattice walk against the same independent CPU
     // sorting/FP64 oracle, not merely against the full-vocabulary production kernel. Odd V
-    // exercises unequal shards; multiple columns catch transposed [32,C] gather layouts.
+    // exercises unequal shards and multiple columns check rank-major order within each column.
     const int columns = K * B;
-    const int widths[2] = {V / 2, V - V / 2};
-    const int offsets[2] = {0, V / 2};
-    std::array<std::vector<std::uint64_t>, 2> local_keys;
+    std::vector<std::vector<std::uint64_t>> local_keys(ranks);
     auto encode_key = [](float logit, int id) {
         const auto raw = std::bit_cast<std::uint32_t>(logit);
         const auto ordered = (raw & 0x80000000U) ? ~raw : (raw ^ 0x80000000U);
         return (static_cast<std::uint64_t>(ordered) << 32) |
                ~static_cast<std::uint32_t>(id);
     };
-    for (int shard = 0; shard < 2; ++shard) {
-        const int width = widths[shard], offset = offsets[shard];
+    for (int shard = 0; shard < ranks; ++shard) {
+        const int offset = V * shard / ranks;
+        const int width = V * (shard + 1) / ranks - offset;
         std::vector<float> shard_logits(static_cast<std::size_t>(width) * columns);
         std::vector<std::uint64_t> expected_keys(16 * columns);
         for (int col = 0; col < columns; ++col) {
@@ -144,11 +144,13 @@ int run_case(int V, int R, int K, int B) {
         local_keys[shard] = from_device<std::uint64_t>(d_shard_keys, 16 * columns);
         failures += verify_exact("DFlash2 shard keys", local_keys[shard], expected_keys);
     }
-    std::vector<std::uint64_t> gathered(32 * columns), expected_global_keys(16 * columns);
+    const int gathered_width = 16 * ranks;
+    std::vector<std::uint64_t> gathered(gathered_width * columns),
+                               expected_global_keys(16 * columns);
     for (int col = 0; col < columns; ++col) {
-        for (int shard = 0; shard < 2; ++shard) {
+        for (int shard = 0; shard < ranks; ++shard) {
             std::copy_n(local_keys[shard].data() + col * 16, 16,
-                        gathered.data() + col * 32 + shard * 16);
+                        gathered.data() + col * gathered_width + shard * 16);
         }
         for (int i = 0; i < 16; ++i) {
             const int id = expected_topk[col * 16 + i];
@@ -157,7 +159,7 @@ int run_case(int V, int R, int K, int B) {
     }
     DeviceBuffer d_gathered = to_device(gathered);
     DeviceBuffer d_global_keys(static_cast<std::size_t>(16 * columns) * sizeof(std::uint64_t));
-    Tensor gathered_t(d_gathered.p, DType::I64, {32, columns});
+    Tensor gathered_t(d_gathered.p, DType::I64, {gathered_width, columns});
     Tensor global_keys_t(d_global_keys.p, DType::I64, {16, columns});
     ops::dflash2_select_sharded(gathered_t, gate_t, prev_t, next_t, anchor_t, global_keys_t,
                                out_t, nullptr);
@@ -167,6 +169,53 @@ int run_case(int V, int R, int K, int B) {
                              expected_global_keys);
     failures += verify_exact("DFlash2 sharded selector", from_device<std::int32_t>(d_out, columns),
                              expected);
+    if (ranks != 4) { return failures; }
+
+    constexpr float temperature = 0.7f;
+    const int token_domain = V - 17;
+    const auto config = to_device(std::vector<ops::SamplingConfig>(
+        B, ops::SamplingConfig{.temperature = temperature, .seed = 42}));
+    const auto positions = to_device(std::vector<std::int32_t>(B, 2159));
+    DeviceBuffer d_sample_ids(16 * columns * sizeof(std::int32_t));
+    DeviceBuffer d_sample_probs(16 * columns * sizeof(float));
+    const ops::DFlashSelectorSampling sampling{
+        {Tensor(d_sample_ids.p, DType::I32, {16, K, B}),
+         Tensor(d_sample_probs.p, DType::FP32, {16, K, B})},
+        Tensor(positions.p, DType::I32, {B}),
+        static_cast<const ops::SamplingConfig*>(config.p), token_domain};
+    ops::dflash2_select_sharded(gathered_t, gate_t, prev_t, next_t, anchor_t, global_keys_t,
+                               out_t, nullptr, sampling);
+    cuda_synchronize();
+    const auto selected = from_device<std::int32_t>(d_out, columns);
+    const auto sampled_ids = from_device<std::int32_t>(d_sample_ids, 16 * columns);
+    const auto sampled_probs = from_device<float>(d_sample_probs, 16 * columns);
+    failures += verify_exact("DFlash2 sparse proposal support IDs", sampled_ids, expected_topk);
+    for (int col = 0; col < columns; ++col) {
+        const auto parent = col % K == 0 ? anchors[col / K] : selected[col - 1];
+        if (parent < 0 || parent >= token_domain) { return failures + 1; }
+        std::array<double, 16> softmax{};
+        double sum = 0;
+        for (int i = 0; i < 16; ++i) {
+            const int token = expected_topk[col * 16 + i];
+            if (token >= token_domain) { continue; }
+            double score = logits[col * V + token];
+            for (int r = 0; r < R; ++r) {
+                score += double(prev[parent * R + r]) * gate[col * R + r] * next[token * R + r];
+            }
+            softmax[i] = std::exp(score / temperature);
+            sum += softmax[i];
+        }
+        bool saw_selected = false;
+        for (int i = 0; i < 16; ++i) {
+            const int offset = col * 16 + i;
+            if (std::abs(sampled_probs[offset] - softmax[i] / sum) > 2.0e-6) {
+                std::cerr << "DFlash2 sparse proposal differs from FP64 lattice softmax\n";
+                ++failures;
+            }
+            saw_selected |= sampled_ids[offset] == selected[col] && sampled_probs[offset] > 0;
+        }
+        if (!saw_selected) { ++failures; }
+    }
     return failures;
 }
 
@@ -177,9 +226,10 @@ int main() {
         std::cout << "DFlash2 selector: SKIP (CUDA unavailable)\n";
         return 77;
     }
-    int failures = run_case(1025, 8, 3, 2);
-    failures += run_case(248320, 256, 7, 1);
+    int failures = run_case(1025, 8, 3, 2, 2);
+    failures += run_case(1025, 8, 3, 2, 4);
+    failures += run_case(248320, 256, 7, 1, 4);
     // More than one tile per thread in the final merge, with a non-full last vocabulary tile.
-    failures += run_case(262145, 8, 3, 2);
+    failures += run_case(262145, 8, 3, 2, 2);
     return failures == 0 ? 0 : 1;
 }

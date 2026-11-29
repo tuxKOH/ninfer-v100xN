@@ -73,24 +73,29 @@ def main() -> None:
         shutil.copy2(source, target)
         subprocess.run(['strip', '--strip-unneeded', str(target)], check=True)
         write_executable(destination / 'bin' / binary, '#!/bin/sh\nset -eu\n'
-            'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n'
+            'entry=$(readlink -f -- "$0")\n'
+            'root=$(CDPATH= cd -- "$(dirname -- "$entry")/.." && pwd)\n'
             'export LD_LIBRARY_PATH="$root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
             f'exec "$root/libexec/{binary}" "$@"\n')
     for soname, source in sorted(libraries.items()):
         shutil.copy2(source.resolve(), destination / 'lib' / soname)
     # Include the launchers and the two shipped user configurations, without model weights.
-    for file in ('ninfer_tui.py', 'ninfer_gui.py', 'gui_cache.py', 'launcher_sampling.py', 'launcher_model.py',
-                 'launcher_configs.py', 'launcher_resources.py'):
+    for file in ('ninfer_tui.py', 'ninfer_gui.py', 'ninfer_web.py', 'gui_cache.py', 'launcher_command.py',
+                 'launcher_sampling.py', 'launcher_model.py', 'launcher_configs.py', 'launcher_resources.py'):
         shutil.copy2(repo / 'tools/v100' / file, destination / 'tools/v100' / file)
     shutil.copytree(repo / 'tools/v100/configs', destination / 'tools/v100/configs')
+    shutil.copytree(repo / 'tools/v100/web', destination / 'tools/v100/web')
+    shutil.copytree(repo / 'tools/v100/esp', destination / 'tools/v100/esp')
     default_file = destination / 'tools/v100/configs/defaults.json'
     defaults = json.loads(default_file.read_text())
     for values in defaults['profiles'].values():
         values['binary'] = 'bin/ninfer-serve'
     default_file.write_text(json.dumps(defaults, ensure_ascii=False, indent=2) + '\n')
-    for launcher, file in [('ninfer-tui', 'ninfer_tui.py'), ('ninfer-gui', 'ninfer_gui.py')]:
+    for launcher, file in [('ninfer-tui', 'ninfer_tui.py'), ('ninfer-gui', 'ninfer_gui.py'),
+                           ('ninfer-web', 'ninfer_web.py')]:
         write_executable(destination / 'bin' / launcher, '#!/bin/sh\nset -eu\n'
-            'root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)\n'
+            'entry=$(readlink -f -- "$0")\n'
+            'root=$(CDPATH= cd -- "$(dirname -- "$entry")/.." && pwd)\n'
             f'exec "${{NINFER_PYTHON:-python3}}" "$root/tools/v100/{file}" '
             '--binary "$root/bin/ninfer-serve" "$@"\n')
     for file in ('LICENSE', 'NOTICE'):

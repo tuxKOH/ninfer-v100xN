@@ -184,6 +184,7 @@ struct GenerationRequest {
     ToolChoice tool_choice;
     std::vector<std::string> stop_strings;
     int max_tokens      = 0; // 0 => use server default
+    std::optional<std::uint32_t> thinking_budget;
     bool max_tokens_set = false;
     bool stream         = false;
     bool include_usage  = false;

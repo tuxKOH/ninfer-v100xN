@@ -1,4 +1,6 @@
 #include "ninfer/ops/linear_swiglu.h"
+
+#include "ninfer/ops/allreduce.h"
 #include "ops/linear/fp8/fp8_block.h"
 
 #include "core/layout.h"
@@ -6,12 +8,14 @@
 #include "ops/common/split_launch.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
+#include "ops/linear/w8/w8_prepack_sm70.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/w8/w8_linear_swiglu_plan.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 
@@ -218,7 +222,7 @@ constexpr std::int32_t kShardInputRows    = 5120;
 constexpr std::int32_t kShardIntermediate = kShardGateUpRows / 2; // 8704
 
 void validate_swiglu_column_rank_semantics(const Tensor& x, const Weight& w, const Tensor& out,
-                                           LinearPolicy policy, int tp) {
+                                           LinearPolicy policy, int tp, int sm) {
     validate_policy(policy);
     const bool fp16_image = tp == 4 && x.ne[1] >= 1 && x.ne[1] <= 8 &&
         policy == LinearPolicy::A16Only && w.qtype == QType::NVFP4 &&
@@ -257,6 +261,17 @@ void validate_swiglu_column_rank_semantics(const Tensor& x, const Weight& w, con
     }
     if (w.qtype == QType::GGML_K) {
         (void)linear_workspace_capacity_bytes(w.qtype, w.n, w.k, policy, t, t);
+        return;
+    }
+
+    if (w.qtype == QType::W8G32_F16S) {
+        if (sm != 70 || tp != 4 || t != 1 || policy != LinearPolicy::A16Only ||
+            w.layout != QuantLayout::VoltaQpnPrepacked || w.w8_dflash_projection ||
+            w.group != 32 || w.group_size != 32 || w.scale_dtype != DType::FP16 ||
+            w.ndim != 2 || w.shape[0] != w.n || w.shape[1] != w.k ||
+            !aligned_to(w.qdata, 16) || !aligned_to(w.scales, 4)) {
+            throw std::invalid_argument("linear_swiglu column-parallel: invalid SM70 W8 MTP shard");
+        }
         return;
     }
 
@@ -365,6 +380,10 @@ void issue_swiglu_column_rank(int rank, std::span<const Tensor> x,
         }
         detail::fp8_block_swiglu_launch(x[slot], w[slot], out[slot], *workspace[slot],
                                        ec.dev[slot]->stream);
+#ifdef NINFER_VOLTA_BUILD
+    } else if (w[slot].qtype == QType::W8G32_F16S) {
+        detail::launch_w8_prepacked_swiglu_sm70(x[slot], w[slot], out[slot], ec.dev[slot]->stream);
+#endif
     } else if (w[slot].qtype == QType::NVFP4) {
         detail::nvfp4_linear_swiglu_dispatch_shard(x[slot], w[slot], out[slot], policy,
                                                    workspace[slot], ec.dev[slot]->stream);
@@ -403,6 +422,12 @@ std::size_t linear_swiglu_column_parallel_workspace_capacity_bytes(QType qtype, 
         return detail::fp8_linear_swiglu_shard_workspace_capacity_bytes(policy, min_tokens,
                                                                          max_tokens, tp);
     }
+#ifdef NINFER_VOLTA_BUILD
+    if (qtype == QType::W8G32_F16S && tp == 4 && policy == LinearPolicy::A16Only &&
+        min_tokens == 1 && max_tokens == 1) {
+        return 0;
+    }
+#endif
     if (qtype == QType::Q4G64_F16S || qtype == QType::GGML_K) {
         if (tp != 2) { throw std::invalid_argument("Q4/GGML_K SwiGLU admits only TP2"); }
         if (policy != LinearPolicy::A16Only) {
@@ -426,7 +451,8 @@ void linear_swiglu_column_parallel(std::span<const Tensor> x, std::span<const We
     std::array<Tensor, 4> destination{};
     for (std::size_t slot = 0; slot < x.size(); ++slot) {
         destination[slot] = out[slot];
-        validate_swiglu_column_rank_semantics(x[slot], w[slot], destination[slot], policy, ec.device_count);
+        validate_swiglu_column_rank_semantics(x[slot], w[slot], destination[slot], policy,
+                                             ec.device_count, ec.dev[slot]->sm());
     }
     for (int rank = 0; rank < ec.device_count; ++rank) {
         const auto slot = static_cast<std::size_t>(rank);
@@ -445,6 +471,60 @@ void linear_swiglu_column_parallel(std::span<const Tensor> x, std::span<const We
     const std::array<WorkspaceArena*, 4> workspace{};
     linear_swiglu_column_parallel(x, w, out, LinearPolicy::A16Only,
                                   std::span(workspace).first(ec.device_count), ec);
+}
+
+void linear_swiglu_published_norm_column_parallel(
+    std::span<const Tensor> residual, std::span<const Weight> gate_up,
+    std::span<const Tensor> output, const ReplicatedRmsNorm& norm,
+    const ExecutionContext& ec, const PeerEvents& events) {
+#ifdef NINFER_VOLTA_BUILD
+    if (ec.device_count != 4 || residual.size() != 4 || gate_up.size() != 4 ||
+        output.size() != 4 || norm.weight.size() != 4 || norm.output.size() != 4 ||
+        !norm.unit_offset || !norm.defer_to_projection || !events.packet_storage(0) ||
+        !std::isfinite(norm.eps) || norm.eps <= 0.0F) {
+        throw std::invalid_argument("TP4 published norm SwiGLU requires replicated packet inputs");
+    }
+    validate_swiglu_split_pair(norm.output, gate_up, ec);
+    const auto overlaps = [](const Tensor& left, const Tensor& right) {
+        const auto a = reinterpret_cast<std::uintptr_t>(left.data);
+        const auto b = reinterpret_cast<std::uintptr_t>(right.data);
+        return a <= b ? b - a < left.bytes() : a - b < right.bytes();
+    };
+    for (int rank = 0; rank < 4; ++rank) {
+        const auto& image = norm.output[rank];
+        const auto& input = residual[rank];
+        const auto& gain = norm.weight[rank];
+        const auto& weight = gate_up[rank];
+        validate_swiglu_column_rank_semantics(image, weight, output[rank],
+                                             LinearPolicy::A16Only, 4, 70);
+        if (ec.dev[rank]->sm() != 70 || !ec.dev[rank]->props.cooperativeLaunch ||
+            ec.dev[rank]->props.multiProcessorCount < 80 ||
+            image.dtype != DType::FP16 || (image.ne[1] != 5 && image.ne[1] != 6 && image.ne[1] != 8) ||
+            weight.qtype != QType::NVFP4 || weight.layout != QuantLayout::VoltaQpnPrepacked ||
+            !weight.volta_fp32_scale ||
+            input.dtype != DType::BF16 || input.ne[0] != 5120 || input.ne[1] != image.ne[1] ||
+            input.ne[2] != 1 || input.ne[3] != 1 || !input.is_contiguous() ||
+            !aligned_to(input.data, 16) || gain.dtype != DType::BF16 ||
+            gain.ne[0] != 5120 || gain.ne[1] != 1 || gain.ne[2] != 1 || gain.ne[3] != 1 ||
+            !gain.is_contiguous() || !aligned_to(gain.data, 16) ||
+            overlaps(input, image) || overlaps(input, output[rank]) ||
+            overlaps(image, output[rank])) {
+            throw std::invalid_argument("TP4 published norm SwiGLU: invalid verifier operands");
+        }
+        detail::require_rank_residency(ec, rank, image.data, weight.payload, output[rank].data,
+            "TP4 published norm SwiGLU: invalid projection operand residency");
+        detail::require_rank_residency(ec, rank, input.data, gain.data, image.data,
+            "TP4 published norm SwiGLU: invalid normalization operand residency");
+    }
+    detail::for_each_rank(ec, [&](int rank) {
+        detail::nvfp4_swiglu_tp4_published_norm_launch(residual[rank], norm.weight[rank],
+            norm.output[rank], gate_up[rank], output[rank], events.packet_storage(rank),
+            events.packet_capacity_bytes(), norm.eps, rank, ec.dev[rank]->stream);
+    });
+#else
+    (void)residual; (void)gate_up; (void)output; (void)norm; (void)ec; (void)events;
+    throw std::logic_error("TP4 published norm SwiGLU requires the Volta build");
+#endif
 }
 
 } // namespace ninfer::ops

@@ -223,7 +223,7 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("gpu sequence used", format_arena_used(memory.sequence));
     print_metric("kv cache dtype", format_kv_cache(memory.kv_cache));
     if (memory.ram_kv_gpu_tokens != 0) {
-        print_metric("RAM KV (approximate)", std::to_string(memory.ram_kv_gpu_tokens) + " GPU tokens");
+        print_metric("RAM KV GPU cap", std::to_string(memory.ram_kv_gpu_tokens) + " tokens per request");
         print_metric("RAM KV archive limit", format_bytes(memory.ram_kv_archive_bytes));
         print_metric("RAM KV transfers", format_bytes(memory.ram_kv_transfer_bytes));
     }
@@ -288,6 +288,7 @@ int main(int argc, char** argv) {
         ninfer::RequestOptions request;
         request.execution.sampling                = cli.sampling;
         request.execution.requested_output_tokens = cli.max_new;
+        request.execution.thinking_budget = cli.thinking_budget;
         request.stop.token_ids                    = cli.stop_token_ids;
         request.stop.strings                      = cli.stop_strings;
         request.stop.include_model_defaults       = !cli.ignore_eos;

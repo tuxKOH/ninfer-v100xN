@@ -123,10 +123,15 @@ std::vector<std::int32_t> selected_slots(std::int32_t rows) {
 }
 
 int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
-             const std::vector<std::int32_t>& commits, std::uint32_t seed) {
-    const std::vector<std::int32_t> slots = selected_slots(rows);
+             const std::vector<std::int32_t>& commits, std::uint32_t seed,
+             int candidate_source = -1) {
+    const bool candidate = candidate_source >= 0;
+    const std::vector<std::int32_t> slots = candidate
+        ? std::vector<std::int32_t>{candidate_source} : selected_slots(rows);
+    const int candidate_destination = candidate_source == 0 ? 2 : 0;
+    const int record_capacity = candidate ? 1 : kRecordCapacity;
     const std::int32_t slot_count         = rows == 1 ? 3 : 11;
-    const std::int32_t outer              = profile.layers * kRecordCapacity;
+    const std::int32_t outer              = profile.layers * record_capacity;
     const std::size_t recurrent_slot_elements =
         static_cast<std::size_t>(kStateDim) * kStateDim * profile.value_heads;
     const std::size_t recurrent_slot_bytes = recurrent_slot_elements * sizeof(float);
@@ -135,7 +140,7 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
 
     const GdnReplayRecordSpec record_spec{
         .layers          = profile.layers,
-        .record_capacity = kRecordCapacity,
+        .record_capacity = record_capacity,
         .width           = width,
         .conv_channels   = profile.conv_channels,
         .qk_heads        = profile.qk_heads,
@@ -161,7 +166,7 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
         for (std::int32_t row = 0; row < rows; ++row) {
             const std::int32_t commit = commits[static_cast<std::size_t>(row)];
             const std::int64_t record_outer =
-                static_cast<std::int64_t>(layer) * kRecordCapacity + row;
+                static_cast<std::int64_t>(layer) * record_capacity + row;
             for (std::int32_t token = 0; token < commit; ++token) {
                 const std::int64_t column = record_outer * width + token;
                 for (std::int32_t channel = 0; channel < profile.conv_channels; ++channel) {
@@ -257,9 +262,10 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
 
             std::vector<std::uint16_t> expected = initial;
             const std::int32_t commit           = commits[static_cast<std::size_t>(row)];
+            if (candidate && commit == 0) { std::fill(expected.begin(), expected.end(), 0); }
             if (commit > 0) {
                 const std::int64_t record_outer =
-                    static_cast<std::int64_t>(layer) * kRecordCapacity + row;
+                    static_cast<std::int64_t>(layer) * record_capacity + row;
                 for (std::int32_t channel = 0; channel < profile.conv_channels; ++channel) {
                     const auto record_value = [&](std::int32_t token) {
                         return conv_records[static_cast<std::size_t>(
@@ -344,16 +350,18 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
                 offset_pointer(expected_recurrent.p,
                                static_cast<std::size_t>(layer * rows + row) * recurrent_slot_bytes);
             if (commit == 0) {
-                cuda_check(cudaMemcpy(expected, initial_recurrent.data(), recurrent_slot_bytes,
-                                      cudaMemcpyHostToDevice),
-                           "save unchanged recurrent state");
+                if (!candidate) {
+                    cuda_check(cudaMemcpy(expected, initial_recurrent.data(), recurrent_slot_bytes,
+                                          cudaMemcpyHostToDevice),
+                               "save unchanged recurrent state");
+                }
                 continue;
             }
             valid_device.copy_from_host(&commit, sizeof(commit));
             std::vector<float> g_host(static_cast<std::size_t>(profile.value_heads) * width);
             std::vector<float> beta_host(static_cast<std::size_t>(profile.value_heads) * width);
             const std::int64_t record_outer =
-                static_cast<std::int64_t>(layer) * kRecordCapacity + row;
+                static_cast<std::int64_t>(layer) * record_capacity + row;
             for (std::int32_t token = 0; token < width; ++token) {
                 for (std::int32_t head = 0; head < profile.value_heads; ++head) {
                     const std::size_t source = static_cast<std::size_t>(
@@ -390,7 +398,16 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
         fold_rows[static_cast<std::size_t>(row)] = {slots[static_cast<std::size_t>(row)],
                                                     commits[static_cast<std::size_t>(row)]};
     }
-    ops::gdn_replay_fold(records, state_pool.all_layers_view(), fold_rows, nullptr);
+    if (candidate) {
+        const auto source = to_device<std::int32_t>({candidate_source});
+        const auto extent = to_device<std::int32_t>({commits[0]});
+        ops::gdn_replay_fold_candidate(
+            records, state_pool.all_layers_view(), Tensor(source.p, DType::I32, {1}),
+            Tensor(extent.p, DType::I32, {1}), 2, nullptr);
+        cuda_synchronize();
+    } else {
+        ops::gdn_replay_fold(records, state_pool.all_layers_view(), fold_rows, nullptr);
+    }
     cuda_synchronize();
 
     int failures             = 0;
@@ -403,8 +420,9 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     std::vector<std::uint16_t> expected_conv_host(conv_slot_elements);
     for (std::int32_t layer = 0; layer < profile.layers; ++layer) {
         for (std::int32_t row = 0; row < rows; ++row) {
+            const int destination = candidate ? candidate_destination : slots[row];
             const Tensor actual_state = state_pool.recurrent_slot(
-                static_cast<std::uint32_t>(layer), slots[static_cast<std::size_t>(row)]);
+                static_cast<std::uint32_t>(layer), destination);
             cuda_check(cudaMemcpy(actual_recurrent.data(), actual_state.data, recurrent_slot_bytes,
                                   cudaMemcpyDeviceToHost),
                        "download folded recurrent state");
@@ -421,13 +439,13 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             }
             if (layer == 0 && row == 0 && rows == 1 &&
                 ((profile.layers == 30 && width == 2 && commits[0] == 2) ||
-                 (profile.layers == 24 && commits[0] > 0))) {
+                 (profile.layers == 24 && commits[0] > 0) || (candidate && commits[0] > 0))) {
                 failures += verify_fold_oracle(profile, width, commits[0], seed, key_records,
                                                value_records, gate_records, actual_recurrent);
             }
 
             const Tensor actual_history = state_pool.conv_slot(
-                static_cast<std::uint32_t>(layer), slots[static_cast<std::size_t>(row)]);
+                static_cast<std::uint32_t>(layer), destination);
             cuda_check(cudaMemcpy(actual_conv.data(), actual_history.data, conv_slot_bytes,
                                   cudaMemcpyDeviceToHost),
                        "download folded conv state");
@@ -448,14 +466,20 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
     std::vector<std::uint16_t> inactive_conv(conv_slot_elements);
     for (std::int32_t layer = 0; layer < profile.layers; ++layer) {
         for (std::int32_t slot = 0; slot < slot_count; ++slot) {
-            if (std::find(slots.begin(), slots.end(), slot) != slots.end()) { continue; }
+            if (candidate ? slot == candidate_destination
+                          : std::find(slots.begin(), slots.end(), slot) != slots.end()) {
+                continue;
+            }
             const Tensor recurrent =
                 state_pool.recurrent_slot(static_cast<std::uint32_t>(layer), slot);
             cuda_check(cudaMemcpy(inactive_recurrent.data(), recurrent.data, recurrent_slot_bytes,
                                   cudaMemcpyDeviceToHost),
                        "download inactive recurrent state");
+            const bool source = candidate && slot == candidate_source;
+            const float before = source ? signed_pattern(seed + 500009U + layer * 227U, 0.01F)
+                                        : 0.0F;
             if (!std::all_of(inactive_recurrent.begin(), inactive_recurrent.end(),
-                             [](float value) { return value == 0.0F; })) {
+                             [before](float value) { return value == before; })) {
                 std::cerr << "fold modified inactive recurrent slot" << suffix << " layer=" << layer
                           << " slot=" << slot << "\n";
                 return failures + 1;
@@ -464,11 +488,17 @@ int run_case(const FoldProfile profile, std::int32_t width, std::int32_t rows,
             cuda_check(cudaMemcpy(inactive_conv.data(), conv.data, conv_slot_bytes,
                                   cudaMemcpyDeviceToHost),
                        "download inactive conv state");
-            if (!std::all_of(inactive_conv.begin(), inactive_conv.end(),
-                             [](std::uint16_t value) { return value == 0; })) {
-                std::cerr << "fold modified inactive conv slot" << suffix << " layer=" << layer
-                          << " slot=" << slot << "\n";
-                return failures + 1;
+            for (std::size_t i = 0; i < inactive_conv.size(); ++i) {
+                const auto channel = i % profile.conv_channels;
+                const auto history = i / profile.conv_channels;
+                const auto before = source
+                    ? bf16_pattern(seed + 400009U + layer * 223U + history * 13U + channel, 0.05F)
+                    : 0U;
+                if (inactive_conv[i] != before) {
+                    std::cerr << "fold modified inactive conv slot" << suffix
+                              << " layer=" << layer << " slot=" << slot << "\n";
+                    return failures + 1;
+                }
             }
         }
     }
@@ -729,6 +759,9 @@ int main() {
     failures += run_case({48, 48, 10240}, 6, 8, {0, 1, 2, 3, 6, 4, 1, 5}, 1821U);
     failures += run_case({48, 12, 2560, 4}, 4, 4, {0, 1, 3, 4}, 1822U);
     failures += run_case({48, 12, 2560, 4}, 6, 1, {6}, 1823U);
+    failures += run_case({48, 12, 2560, 4}, 5, 1, {0}, 1824U, 0);
+    failures += run_case({48, 12, 2560, 4}, 5, 1, {2}, 1825U, 2);
+    failures += run_case({48, 12, 2560, 4}, 5, 1, {5}, 1826U, 0);
     failures += run_case({30, 32, 8192}, 2, 1, {2}, 1831U);
     failures += run_case({30, 32, 8192}, 6, 1, {6}, 1841U);
     failures += run_case({30, 32, 8192}, 6, 2, {2, 5}, 1851U);

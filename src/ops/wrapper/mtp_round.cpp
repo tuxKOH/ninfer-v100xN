@@ -46,7 +46,8 @@ void require_row_pitched_matrix(const Tensor& t, std::int32_t rows, std::int32_t
 void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors,
                             const Tensor& accepted, const Tensor& updated_frontiers,
                             const Tensor& remaining_budgets, const Tensor& licensed_counts,
-                            const Tensor& rope_deltas, Tensor& alignment_ids, Tensor& next_extents,
+                            const Tensor& rope_deltas, const Tensor& draft_limits,
+                            Tensor& alignment_ids, Tensor& next_extents,
                             Tensor& ar_positions, Tensor& ar_rope_positions,
                             Tensor& ar_valid_columns, std::int32_t max_context,
                             cudaStream_t stream) {
@@ -67,6 +68,7 @@ void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors
     require_vector(remaining_budgets, DType::I32, batch, op, "remaining_budgets");
     require_vector(licensed_counts, DType::I32, batch, op, "licensed_counts");
     require_vector(rope_deltas, DType::I32, batch, op, "rope_deltas");
+    require_vector(draft_limits, DType::I32, batch, op, "draft_limits");
     require_matrix(alignment_ids, DType::I32, T, batch, op, "alignment_ids");
     require_vector(next_extents, DType::I32, batch, op, "next_extents");
     const std::int32_t steps = std::max(T - 2, 1);
@@ -79,7 +81,7 @@ void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors
             "mtp_prepare_next_round: AR outputs must share one step stride");
     }
     detail::mtp_prepare_next_round_launch(verify_ids, next_anchors, accepted, updated_frontiers,
-                                          remaining_budgets, licensed_counts, rope_deltas,
+                                          remaining_budgets, licensed_counts, rope_deltas, draft_limits,
                                           alignment_ids, next_extents, ar_positions,
                                           ar_rope_positions, ar_valid_columns, max_context, stream);
 }

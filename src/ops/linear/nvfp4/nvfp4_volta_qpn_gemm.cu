@@ -55,9 +55,9 @@ void launch_nvfp4_volta_qpn_precast(const Tensor& x, const Weight& w, Tensor& ou
         auto scope = workspace.scope();
         auto image = workspace.alloc(DType::FP16, {w.k, x.ne[1]});
         nvfp4_volta_qpn_cast_activation(x, image, stream);
-        const auto launch = [&]<int Split, bool Fast, int Unroll>() {
+        const auto launch = [&]<int Split, bool Fast, bool Streaming, int Unroll>() {
             nvfp4_volta_qpn_prepacked_kernel<1, Split, 2, Nvfp4ContiguousOutput, half,
-                                             false, true, false, Fast, Unroll>
+                                             false, Streaming, false, Fast, Unroll>
                 <<<w.n / 32, Split * 32, 0, stream>>>(
                     static_cast<const std::uint8_t*>(w.qdata),
                     static_cast<const std::uint8_t*>(w.scales),
@@ -65,8 +65,14 @@ void launch_nvfp4_volta_qpn_precast(const Tensor& x, const Weight& w, Tensor& ou
                     1.0F / w.weight_scale_divisor,
                     {static_cast<__nv_bfloat16*>(out.data), w.n});
         };
-        if (w.volta_fp32_scale) { launch.template operator()<16, true, 4>(); }
-        else { launch.template operator()<8, false, 8>(); }
+        if (!w.volta_fp32_scale) {
+            launch.template operator()<8, false, true, 8>();
+        } else if (w.k == 17408) {
+            // Cached loads are faster for the full-width MLP down projection.
+            launch.template operator()<16, true, false, 4>();
+        } else {
+            launch.template operator()<16, true, true, 4>();
+        }
         CUDA_CHECK(cudaGetLastError());
         return;
     }

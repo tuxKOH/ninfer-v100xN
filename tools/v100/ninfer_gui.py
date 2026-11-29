@@ -25,15 +25,19 @@ from pathlib import Path
 if __package__:
     from .gui_cache import CacheMonitor
     from .launcher_sampling import validate_sampling
-    from .launcher_configs import ConfigurationLibrary
+    from .launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
+    from .launcher_command import build_command, display_command, runtime_environment, validate_esp
     from .launcher_model import ModelControl
-    from .launcher_resources import GIB, LoadStage, MemoryOptions, estimate_memory, query_gpu_memory
+    from .launcher_resources import (DEFAULT_RAM_RATIO, GIB, LoadStage, MemoryOptions,
+                                     estimate_memory, query_gpu_memory, ram_kv_cap)
 else:
     from gui_cache import CacheMonitor
     from launcher_sampling import validate_sampling
-    from launcher_configs import ConfigurationLibrary
+    from launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
+    from launcher_command import build_command, display_command, runtime_environment, validate_esp
     from launcher_model import ModelControl
-    from launcher_resources import GIB, LoadStage, MemoryOptions, estimate_memory, query_gpu_memory
+    from launcher_resources import (DEFAULT_RAM_RATIO, GIB, LoadStage, MemoryOptions,
+                                    estimate_memory, query_gpu_memory, ram_kv_cap)
 
 
 def _help() -> None:
@@ -282,6 +286,8 @@ class NInferGui(QWidget):
         self.spec = QComboBox()
         self.spec.addItems(["mtp", "none", "dflash"])
         self.draft_tokens = self._spin(4, 0, 15, 1)
+        self.adaptive_mtp = QCheckBox("按请求动态调整草稿长度")
+        self.adaptive_mtp.setToolTip("从最大草稿数开始，根据每路接受率调整。可能改变浮点舍入和输出。")
         self.lm_head_draft = QCheckBox("使用优化草稿头")
         self.lm_head_draft.setChecked(True)
         self.cuda_graph = QCheckBox("启用 CUDA Graph")
@@ -304,16 +310,31 @@ class NInferGui(QWidget):
                                       "CPU 模式将 API 准备/排队超时设为 10 分钟，以容纳慢速媒体编码。")
         self.vision_max_tokens = self._spin(1024, 1, 32768, 128)
         self.vision_max_tokens.setToolTip("每个请求的图片/视频合计视觉 token 上限；增加会占用更多显存。")
-        self.volta_fast_decode = QCheckBox("实验：NVFP4 快速数值路径（MTP / DFlash）")
+        self.vision_api_base_url = QLineEdit()
+        self.vision_api_base_url.setPlaceholderText("http://127.0.0.1:4114/v1")
+        self.vision_api_model = QLineEdit()
+        self.vision_api_key = QLineEdit()
+        self.vision_api_key.setEchoMode(QLineEdit.EchoMode.Password if QT6 else QLineEdit.Password)
+        self.volta_fast_decode = QCheckBox("实验：NVFP4 快速数值路径（MTP / DFlash / 视觉）")
         self.volta_long_attention = QCheckBox("实验：完整历史长注意力（文本 / 图片 / 视频）")
+        self.esp_strength_percent = self._spin(0, 0, 100, 1)
+        self.esp_strength_percent.setSuffix("%")
+        self.esp_strength_percent.setSpecialValueText("关闭")
+        self.esp_strength_percent.setToolTip(
+            "初次试用可设 25%。QUASAR v3 TP2 或 TP4、单路纯文本、None 或 MTP，"
+            "使用完整 GPU KV 和标准注意力／解码。重启服务后生效，可能改变输出。")
         self.ram_kv = QCheckBox("实验：RAM-KV 近似历史检索")
-        self.ram_window = self._spin(32768, 64, 262144, 64)
+        self.ram_window = self._spin(0, 0, 262144, 64)
+        self.ram_window.setSpecialValueText("自动")
+        self.ram_ratio = QLineEdit(DEFAULT_RAM_RATIO)
         self.ram_budget = QLineEdit("32000000000")
         self.ram_kv.setToolTip("默认关闭；prefill 和 decode 都可能只关注检索到的历史，可能降低长上下文质量。\n"
                                "本配置无确定速度/GPQA数据；RAM archive 预算不等于进程 RSS 限制。\n"
-                               "KV 容量启用时自动等于 GPU window。与视觉、DFlash、TP4、长注意力互斥。")
+                               "窗口按每路实际上下文增长，默认 1:1.7。显存按上限乘最大并发预留。\n"
+                               "多路需要 TP2 PP1。\n"
+                               "与视觉、DFlash、TP4、长注意力互斥。")
         self.volta_fast_decode.setToolTip(
-            "对应 --volta-fast-decode；QUASAR / SM70 / TP1/TP2/TP4 / 纯文本 None/MTP，DFlash 仅 TP2。\n"
+            "对应 --volta-fast-decode；QUASAR / SM70 / TP1/TP2/TP4 / None/MTP，视觉 TP2/TP4，DFlash TP2/TP4。\n"
             "NVFP4 FP32 末尾缩放、MTP W8 重排与归约；可能改变 logits、草稿接受和输出。\n"
             "DFlash7：85K 122.65→128.11 tok/s（+4.45%）；长注意力组合 168.15（+37.10%）。\n"
             "DFlash 仅改目标 NVFP4，保留 W8/BF16 drafter；HumanEval 64 次有 2 次输出变化，质量未测。\n"
@@ -324,7 +345,7 @@ class NInferGui(QWidget):
             "前序近无损界限仅9/25点通过；当前组合GPQA未跑，智力影响未知。\n"
             "默认关闭，需重启 API。")
         self.volta_long_attention.setToolTip(
-            "对应 --volta-long-attention；SM70 27B / TP2/TP4 / INT8 KV / 并发1–8；视觉和 DFlash 仅 TP2。\n"
+            "对应 --volta-long-attention；SM70 27B / TP2/TP4 / INT8 KV / 并发1–8；视觉仅 TP2，DFlash TP2/TP4。\n"
             "保留全部历史 KV，改变 softmax/PV 累加顺序；可能改变输出。\n"
             "DFlash7：85K 原始代码前缀 122.65→167.49 tok/s（+36.57%），输出改变，质量未测。\n"
             "DFlash 与快速数值组合 168.15 tok/s；HumanEval 短输入约 301→302，非质量分数。\n"
@@ -345,6 +366,8 @@ class NInferGui(QWidget):
                       self.presence_penalty, self.frequency_penalty, self.seed):
             field.setPlaceholderText("留空 = 模型默认 / 由请求设置")
         self.no_thinking = QCheckBox("默认关闭 thinking")
+        self.thinking_budget = self._spin(0, 0, 2147483647, 128)
+        self.thinking_budget.setToolTip("限制思考 token，达到上限后进入正文。0 表示不限。")
         self.preserve_thinking = QCheckBox("保留 thinking")
         self.greedy = QCheckBox("强制 greedy")
         self.cors = QCheckBox("允许 CORS")
@@ -384,11 +407,14 @@ class NInferGui(QWidget):
         self.max_context.setToolTip("上下文容量也是默认 KV 容量；需要单独设置时展开“独立 KV”。容量不是当前输入长度。")
         for label, widget in (("KV 格式", self.kv_dtype),
                               ("推理后端", self.spec), ("草稿 token 数", self.draft_tokens),
-                              ("草稿头", self.lm_head_draft), ("CUDA Graph", self.cuda_graph),
+                              ("动态草稿", self.adaptive_mtp), ("草稿头", self.lm_head_draft), ("CUDA Graph", self.cuda_graph),
                               ("前缀缓存", self.prefix_reuse), ("历史缓存预算 / tokens", self.prefix_cache_tokens),
                               ("视觉", self.vision),
                               ("视觉推理设备", self.vision_device),
                               ("视觉 token 预算", self.vision_max_tokens),
+                              ("外置视觉 API", self.vision_api_base_url),
+                              ("外置视觉模型", self.vision_api_model),
+                              ("外置视觉密钥", self.vision_api_key),
                               ("默认最大输出", self.default_max_tokens)):
             inference.addRow(label, widget)
 
@@ -398,6 +424,7 @@ class NInferGui(QWidget):
             service.addRow(label, widget)
         for check in (self.no_thinking, self.preserve_thinking, self.greedy, self.cors):
             service.addRow(check)
+        service.addRow("思考 token 上限", self.thinking_budget)
 
         sampling = QFormLayout()
         for label, field in (("Temperature", self.temperature), ("Top P", self.top_p),
@@ -411,14 +438,16 @@ class NInferGui(QWidget):
         sampling.addRow(sampling_note)
 
         experimental = QFormLayout()
+        experimental.addRow("ESP 残差投影", self.esp_strength_percent)
         experimental.addRow(self.volta_fast_decode)
         experimental.addRow(self.volta_long_attention)
         experimental.addRow(self.ram_kv)
-        experimental.addRow("RAM-KV GPU tokens", self.ram_window)
+        experimental.addRow("每路 GPU 窗口上限", self.ram_window)
+        experimental.addRow("每个 GPU KV token 对应的上下文 token", self.ram_ratio)
         experimental.addRow("RAM archive bytes", self.ram_budget)
         experimental.addRow("流水线 PP", self.pp)
         experimental.addRow("PP prefill chunks", self.pipeline_chunks)
-        attention_note = QLabel("长注意力支持 TP2 图片/视频；快速数值路径仅限文本。数值实验可能改变输出；RAM-KV 使用近似注意力。")
+        attention_note = QLabel("长注意力支持 TP2 视觉。快速数值路径支持 QUASAR TP2/TP4 视觉，可能改变输出。")
         attention_note.setObjectName('muted')
         attention_note.setWordWrap(True)
         experimental.addRow(attention_note)
@@ -478,15 +507,17 @@ class NInferGui(QWidget):
         self.config_delete = QPushButton("删除")
         self.config_import = QPushButton("导入")
         self.config_export = QPushButton("导出")
+        self.config_generate = QPushButton("按硬件生成")
         self.config_load.clicked.connect(self.load_configuration)
         self.config_save.clicked.connect(self.save_configuration)
         self.config_delete.clicked.connect(self.delete_configuration)
         self.config_import.clicked.connect(self.import_configuration)
         self.config_export.clicked.connect(self.export_configuration)
+        self.config_generate.clicked.connect(self.generate_configuration)
         bank = QHBoxLayout()
         bank.addWidget(QLabel("配置"))
         bank.addWidget(self.config_selector, 1)
-        for button in (self.config_load, self.config_save, self.config_delete,
+        for button in (self.config_generate, self.config_load, self.config_save, self.config_delete,
                        self.config_import, self.config_export):
             bank.addWidget(button)
         self.config_notice = QLabel("")
@@ -648,6 +679,7 @@ class NInferGui(QWidget):
         return _first_existing([
             self.repo / 'build-v100/apps/ninfer-serve',
             self.repo / 'build-v100-tp4/apps/ninfer-serve',
+            self.repo / 'build-release/apps/ninfer-serve',
             self.repo / 'build/apps/ninfer-serve',
         ])
 
@@ -660,9 +692,11 @@ class NInferGui(QWidget):
     def _option_widgets(self) -> dict:
         names = ("binary artifact host devices kv_capacity ram_budget temperature top_p top_k min_p "
                  "presence_penalty frequency_penalty seed port max_context prefill_chunk draft_tokens "
-                 "vision_max_tokens pipeline_chunks ram_window max_concurrency default_max_tokens "
+                 "vision_max_tokens pipeline_chunks ram_window ram_ratio max_concurrency default_max_tokens "
                  "tp pp kv_dtype spec lm_head_draft cuda_graph prefix_reuse prefix_cache_tokens volta_long_attention "
-                 "volta_fast_decode vision vision_device ram_kv no_thinking preserve_thinking greedy cors")
+                 "volta_fast_decode vision vision_device vision_api_base_url vision_api_model "
+                 "ram_kv no_thinking thinking_budget preserve_thinking greedy cors adaptive_mtp "
+                 "esp_strength_percent")
         return {name: getattr(self, name) for name in names.split()}
 
     def configuration(self) -> dict:
@@ -680,7 +714,9 @@ class NInferGui(QWidget):
 
     def _validate_configuration(self, values: dict) -> None:
         if isinstance(values, dict):
-            values = {"vision_device": "gpu", **values}
+            values = {"vision_device": "gpu", "vision_api_base_url": "", "vision_api_model": "",
+                      "thinking_budget": 0, "adaptive_mtp": False, "esp_strength_percent": 0,
+                      "ram_ratio": DEFAULT_RAM_RATIO, **values}
         widgets = self._option_widgets()
         if not isinstance(values, dict) or set(values) != set(widgets):
             raise ValueError("配置项不完整或包含未知字段")
@@ -700,7 +736,9 @@ class NInferGui(QWidget):
             validate_sampling(name, values[name])
 
     def apply_configuration(self, values: dict) -> None:
-        values = {"vision_device": "gpu", **values}
+        values = {"vision_device": "gpu", "vision_api_base_url": "", "vision_api_model": "",
+                  "thinking_budget": 0, "adaptive_mtp": False, "esp_strength_percent": 0,
+                  "ram_ratio": DEFAULT_RAM_RATIO, **values}
         if self.process is not None:
             raise ValueError("请先停止服务再加载配置")
         self._validate_configuration(values)
@@ -723,6 +761,7 @@ class NInferGui(QWidget):
         self.kv_capacity_toggle.setChecked(bool(self.kv_capacity.text().strip()))
         self._update_feature_controls()
         self.draft_tokens.setEnabled(self.spec.currentText() != 'none')
+        self.adaptive_mtp.setEnabled(self.spec.currentText() == 'mtp')
         self.lm_head_draft.setEnabled(self.spec.currentText() != 'none')
         self._refresh_command()
 
@@ -783,6 +822,18 @@ class NInferGui(QWidget):
         yes = QMessageBox.StandardButton.Yes if QT6 else QMessageBox.Yes
         no = QMessageBox.StandardButton.No if QT6 else QMessageBox.No
         return QMessageBox.question(self, "覆盖配置", f"覆盖“{name}”？", yes | no, no) == yes
+
+    def generate_configuration(self) -> None:
+        profiles = list(HARDWARE_PROFILES)
+        labels = [HARDWARE_PROFILES[profile][0] for profile in profiles]
+        label, ok = QInputDialog.getItem(self, "按硬件生成", "V100 配置", labels, 0, False)
+        if not ok:
+            return
+        settings, note = hardware_configuration(profiles[labels.index(label)], str(self._quasar_artifact()))
+        self.apply_configuration(self.configuration() | settings)
+        self.active_configuration_name = ''
+        self.config_selector.setCurrentIndex(-1)
+        self.config_notice.setText(note)
 
     def save_configuration(self) -> None:
         name, ok = QInputDialog.getText(self, "保存配置", "名称", text=self.config_selector.currentText())
@@ -846,9 +897,9 @@ class NInferGui(QWidget):
 
     def show_experimental_details(self) -> None:
         QMessageBox.information(self, "实验说明",
-            "完整历史长注意力支持 TP2 文本（None/MTP/DFlash）、图片和视频（None/MTP）、完整 INT8 KV。\n"
+            "完整历史长注意力支持 TP2/TP4 文本（None/MTP/DFlash）和视觉（None/MTP），要求完整 INT8 KV。\n"
             "GPU/CPU 视觉塔均可用。DFlash 快速数值路径只修改目标模型，保留原生 W8/BF16 drafter。\n"
-            "开启视觉会保留长注意力；快速数值路径仍仅限文本。两项实验默认关闭，修改后需重启 API。\n\n"
+            "QUASAR 视觉支持 Fast Decode，单卡视觉使用 CPU。修改后需重启 API。\n\n"
             "DFlash7 / TP2：85K 原始代码前缀普通 122.65、长注意力 167.49、快速数值 128.11、组合 168.15 tok/s。\n"
             "组合 +37.10%；HumanEval 32题×2 约 301.21→302.38，非 pass@1。\n"
             "组合改变 2/64 个短请求输出及全部 85K 请求输出；质量影响未知，未测 GPQA。\n\n"
@@ -882,24 +933,33 @@ class NInferGui(QWidget):
             return "实验 PP2 要求 TP1、两卡、并发1、NVFP4/QUASAR 纯文本 None/MTP；关闭两个数值实验"
         if self.volta_long_attention.isChecked() and (
                 tp not in (2, 4) or self.kv_dtype.currentText() != "int8" or
-                self.ram_kv.isChecked() or (spec == "dflash" and tp != 2)):
-            return ("实验性长上下文注意力要求 TP2/TP4、INT8 KV、并发 1–8、视觉和 DFlash 仅支持 TP2；"
+                self.ram_kv.isChecked()):
+            return ("实验性长上下文注意力要求 TP2/TP4、完整 INT8 KV、并发 1–8；"
                     "请调整配置或取消勾选该开关。硬件和模型还须为 SM70 27B。")
-        if self.volta_fast_decode.isChecked() and (self.vision.isChecked() or
-                                                    (spec == "dflash" and tp != 2)):
-            return "实验性快速数值路径要求 QUASAR / SM70 / TP1/TP2/TP4 / 纯文本；DFlash 仅 TP2"
-        if self.vision.isChecked() and (tp != 2 or spec == "dflash"):
-            return "视觉要求 TP2，后端为 none 或 mtp；不能与 DFlash 一起使用"
+        if self.vision.isChecked() and (spec == "dflash" or (tp == 1 and self.vision_device.currentText() != "cpu")):
+            return "视觉要求 None/MTP，单卡 QUASAR 需选择 CPU 视觉"
         if self.vision.isChecked() and artifact.name in {"qwen3_8_27b_q4_k_m.ninfer", "qwen3_8_27b_fp8.ninfer"}:
             return "该 Q4_K_M / 原生 FP8 产物不支持视觉；请选择 QUASAR NVFP4"
-        if tp == 4 and spec == "dflash":
-            return "当前产品契约不支持 TP4 DFlash；请使用 TP2"
+        external_vision = bool(self.vision_api_base_url.text().strip())
+        try:
+            validate_esp(self.esp_strength_percent.value(), tp, pp, self.max_concurrency.value(), spec,
+                         vision=self.vision.isChecked() or external_vision,
+                         ram_kv=self.ram_kv.isChecked(), fast_decode=self.volta_fast_decode.isChecked(),
+                         long_attention=self.volta_long_attention.isChecked())
+        except ValueError as error:
+            return str(error)
+        if external_vision != bool(self.vision_api_model.text().strip()):
+            return "外置视觉需要同时填写 API 基地址和模型名"
+        if external_vision and self.vision.isChecked():
+            return "请在内置视觉和外置视觉 API 之间选一项"
         if spec == "none" and self.lm_head_draft.isChecked():
             return "优化草稿头只能与 MTP/DFlash 一起使用"
         if spec == "mtp" and not 1 <= self.draft_tokens.value() <= 5:
             return "MTP 最大草稿数必须为 1..5（实际接受 0 个仍有效）"
         if spec == "dflash" and not 1 <= self.draft_tokens.value() <= 7:
             return "27B DFlash 草稿数必须为 1..7"
+        if spec == "dflash" and tp == 4 and self.max_concurrency.value() != 1:
+            return "QUASAR TP4 DFlash 要求并发 1"
         if not self.host.text().strip():
             return "Host 不能为空"
         if self.prefill_chunk.value() % 128:
@@ -909,12 +969,14 @@ class NInferGui(QWidget):
             return (f"KV 容量“{capacity}”无效，当前最大上下文为 {self.max_context.value()}。\n"
                     f"请填 auto，或不小于 {self.max_context.value()} 的整数；清空则跟随最大上下文。")
         if self.ram_kv.isChecked():
-            if self.vision.isChecked() or spec == "dflash" or tp == 4 or self.max_concurrency.value() != 1:
-                return "实验 RAM-KV 要求 TP1/TP2/PP2、并发1、纯文本 None/MTP"
-            minimum = self.prefill_chunk.value() * (self.pipeline_chunks.value() if pp == 2 else 1) + 8192
-            window = self.ram_window.value()
-            if window % 64 or not minimum <= window <= self.max_context.value():
-                return f"RAM-KV 窗口须为64倍数，且位于 {minimum}..{self.max_context.value()}"
+            if ((self.vision.isChecked() and self.vision_device.currentText() != "cpu") or
+                    spec == "dflash" or tp == 4 or
+                    (self.max_concurrency.value() > 1 and (tp, pp) != (2, 1))):
+                return "RAM-KV 要求 None/MTP，视觉仅支持 CPU；多并发要求 TP2 PP1。"
+            try:
+                self._ram_kv_cap()
+            except ValueError as error:
+                return f"RAM-KV 参数无效：{error}"
             budget = self.ram_budget.text().strip()
             if not budget.isdecimal() or not 0 < int(budget) <= 18446744073709551615:
                 return "RAM archive 预算须为正 uint64 字节数，不是进程 RSS 上限"
@@ -927,65 +989,15 @@ class NInferGui(QWidget):
                 return f"采样参数 {name} 的值或范围无效"
         return None
 
-    def _args(self) -> list[str]:
-        args = [str(self._local_path(self.artifact.text())), "--host", self.host.text().strip(),
-                "--port", str(self.port.value()), "--tp", self.tp.currentText(),
-                "--devices", self.devices.text().strip(), "--max-context", str(self.max_context.value()),
-                "--kv-dtype", self.kv_dtype.currentText(),
-                "--prefill-chunk", str(self.prefill_chunk.value()), "--max-concurrency",
-                str(self.max_concurrency.value()), "--default-max-tokens", str(self.default_max_tokens.value()),
-                "--request-log-jsonl", str(self.cache_monitor.path)]
-        args += ["--log-stats-interval-ms", "1000"]
-        spec = self.spec.currentText()
-        if self.pp.currentText() != "1":
-            args += ["--pp", self.pp.currentText(), "--pipeline-chunks", str(self.pipeline_chunks.value())]
-        if self.ram_kv.isChecked():
-            args += ["--ram-kv-window", str(self.ram_window.value()), "--kv-capacity", str(self.ram_window.value()),
-                     "--ram-kv-budget-bytes", self.ram_budget.text().strip()]
-        elif self.kv_capacity.text().strip():
-            args += ["--kv-capacity", self.kv_capacity.text().strip()]
-        if spec != "none":
-            args += ["--spec", spec, "--draft-tokens", str(self.draft_tokens.value())]
-        if spec != "none" and self.lm_head_draft.isChecked():
-            args.append("--lm-head-draft")
-        if not self.cuda_graph.isChecked():
-            args.append("--no-cuda-graph")
-        args += ["--prefix-cache-tokens", str(self.prefix_cache_tokens.value())]
-        if not self.prefix_reuse.isChecked():
-            args.append("--no-prefix-reuse")
-        if self.volta_long_attention.isChecked():
-            args.append("--volta-long-attention")
-        if self.volta_fast_decode.isChecked():
-            args.append("--volta-fast-decode")
-        if self.vision.isChecked():
-            args += ["--vision", "--vision-device", self.vision_device.currentText(),
-                     "--vision-max-tokens", str(self.vision_max_tokens.value())]
-            if self.vision_device.currentText() == "cpu":
-                args += ["--pending-timeout-ms", "600000"]
-        if self.api_key.text():
-            args += ["--api-key", self.api_key.text()]
-        if self.no_thinking.isChecked():
-            args.append("--no-thinking")
-        if self.preserve_thinking.isChecked():
-            args.append("--preserve-thinking")
-        if self.greedy.isChecked():
-            args.append("--greedy")
-        if self.cors.isChecked():
-            args.append("--cors")
-        for name, field in self._sampling_fields():
-            if field.text().strip():
-                args += ["--" + name.replace("_", "-"), field.text().strip()]
-        return args
-
     def _command(self) -> list[str]:
-        binary = self._local_path(self.binary.text())
-        return [str(binary), *self._args()]
+        return build_command(self.repo, self.configuration(), self.cache_monitor.path,
+                             {"api_key": self.api_key.text(), "vision_api_key": self.vision_api_key.text()})
+
+    def _args(self) -> list[str]:
+        return self._command()[1:]
 
     def _set_command(self, command: list[str]) -> None:
-        redacted = list(command)
-        if "--api-key" in redacted:
-            redacted[redacted.index("--api-key") + 1] = "<API_KEY>"
-        self.command.setText(shlex.join(redacted))
+        self.command.setText(display_command(command))
         self.command.setCursorPosition(0)
 
     def _sampling_fields(self):
@@ -1003,6 +1015,11 @@ class NInferGui(QWidget):
         if hasattr(self, 'estimate_timer'):
             self.estimate_timer.start()
 
+    def _ram_kv_cap(self) -> int:
+        chunks = self.pipeline_chunks.value() if self.pp.currentText() == '2' else 1
+        return ram_kv_cap(self.max_context.value(), self.prefill_chunk.value() * chunks,
+                          self.ram_window.value(), self.ram_ratio.text())
+
     def _memory_options(self) -> MemoryOptions:
         return MemoryOptions(tp=int(self.tp.currentText()), pp=int(self.pp.currentText()),
             context=self.max_context.value(), capacity=self.kv_capacity.text().strip(),
@@ -1010,7 +1027,10 @@ class NInferGui(QWidget):
             backend=self.spec.currentText(), drafts=self.draft_tokens.value(),
             optimized=self.lm_head_draft.isChecked(), concurrency=self.max_concurrency.value(),
             vision=self.vision.isChecked(), vision_device=self.vision_device.currentText(), vision_tokens=self.vision_max_tokens.value(),
-            graphs=self.cuda_graph.isChecked(), ram_window=self.ram_window.value() if self.ram_kv.isChecked() else 0)
+            graphs=self.cuda_graph.isChecked(), adaptive_mtp=self.adaptive_mtp.isChecked(),
+            ram_window=self._ram_kv_cap() if self.ram_kv.isChecked() else 0,
+            volta_long_attention=self.volta_long_attention.isChecked(),
+            volta_fast_decode=self.volta_fast_decode.isChecked())
 
     def _refresh_memory_estimate(self) -> None:
         try:
@@ -1018,6 +1038,8 @@ class NInferGui(QWidget):
             note = "按预留容量估算；工作区、Graph 与 CUDA 开销以区间计。"
             if any(estimate.auto for estimate in estimates):
                 note = "auto 按上下文下限预估；实际 KV 容量由引擎根据空闲显存选择。"
+            if self.ram_kv.isChecked():
+                note += f" RAM-KV 每路 GPU 窗口上限 {self._ram_kv_cap():,} tokens。"
         except (OSError, ValueError, KeyError, TypeError) as error:
             estimates = []
             note = f"预估不可用：{error}"
@@ -1093,6 +1115,7 @@ class NInferGui(QWidget):
             self.load_progress.setValue(int(stage.percent * 10))
 
     def _set_configuration_lock(self, locked: bool) -> None:
+        self.config_generate.setEnabled(not locked)
         self.config_selector.setEnabled(not locked)
         self.config_import.setEnabled(not locked)
         selected = self.config_selector.currentIndex() >= 0
@@ -1100,19 +1123,21 @@ class NInferGui(QWidget):
         self.config_delete.setEnabled(not locked and selected)
 
     def _set_runtime_lock(self, locked: bool) -> None:
-        for widget in (*self._option_widgets().values(), self.api_key, self.kv_capacity_toggle, *self.path_buttons):
+        for widget in (*self._option_widgets().values(), self.api_key, self.vision_api_key,
+                       self.kv_capacity_toggle, *self.path_buttons):
             widget.setEnabled(not locked)
         if not locked:
             self._update_feature_controls()
             self.draft_tokens.setEnabled(self.spec.currentText() != 'none')
+            self.adaptive_mtp.setEnabled(self.spec.currentText() == 'mtp')
             self.lm_head_draft.setEnabled(self.spec.currentText() != 'none')
 
     def _vision_changed(self, enabled: bool) -> None:
         if enabled:
-            self.volta_fast_decode.setChecked(False)
             # Vision starts with cold requests; users may enable prefix reuse.
             self.prefix_reuse.setChecked(False)
-            self.ram_kv.setChecked(False)
+            if self.vision_device.currentText() != "cpu":
+                self.ram_kv.setChecked(False)
         self._update_feature_controls()
 
     def _update_feature_controls(self, *_args) -> None:
@@ -1120,6 +1145,7 @@ class NInferGui(QWidget):
         self.vision_max_tokens.setEnabled(self.vision.isChecked())
         self.pipeline_chunks.setEnabled(self.pp.currentText() == "2")
         self.ram_window.setEnabled(self.ram_kv.isChecked())
+        self.ram_ratio.setEnabled(self.ram_kv.isChecked())
         self.ram_budget.setEnabled(self.ram_kv.isChecked())
         self.kv_capacity.setEnabled(not self.ram_kv.isChecked())
         self.kv_capacity_toggle.setEnabled(not self.ram_kv.isChecked())
@@ -1135,6 +1161,7 @@ class NInferGui(QWidget):
 
     def _spec_changed(self, spec: str) -> None:
         self.draft_tokens.setEnabled(spec != "none")
+        self.adaptive_mtp.setEnabled(spec == "mtp")
         self.lm_head_draft.setEnabled(spec != "none")
         if spec == "none" or spec == "dflash":
             self.lm_head_draft.setChecked(False)
@@ -1171,12 +1198,7 @@ class NInferGui(QWidget):
         self.process.setWorkingDirectory(str(self.repo))
         mode = QProcess.ProcessChannelMode.MergedChannels if QT6 else QProcess.MergedChannels
         self.process.setProcessChannelMode(mode)
-        environment = os.environ.copy()
-        library_parts = [self.repo / "build/_deps/install/lib", Path("/usr/local/cuda-12.8/lib64")]
-        existing = environment.get("LD_LIBRARY_PATH", "")
-        environment["LD_LIBRARY_PATH"] = ":".join(
-            [str(path) for path in library_parts if path.is_dir()] + ([existing] if existing else [])
-        )
+        environment = runtime_environment(self.repo, Path(command[0]))
         process_environment = self.process.processEnvironment()
         for key, value in environment.items():
             process_environment.insert(key, value)

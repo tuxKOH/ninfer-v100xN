@@ -23,21 +23,45 @@ These TP4 changes ship in **v0.2.0**, alongside Linux SM70 prebuilt and Docker i
 Fast single-request Qwen3.8-27B inference on **2 × Tesla V100-SXM2 16 GB**, CUDA 12.8 / SM70.
 The local cards use PCIe P2P through SXM2-to-PCIe adapters, **without NVLink**.
 **QUASAR NVFP4 v3 is the recommended model**, with TP2, INT8 group-64 KV and CUDA Graphs.
-Text-only startup loads zero Vision weights. Optional TP2 image/video uses the same artifact;
-GUI/TUI provide a Vision ON/OFF switch, off by default.
+Optional image/video input uses the same QUASAR artifact on TP2 and experimental TP4. The
+GUI/TUI Vision switch is off by default.
 
 Maintainer's personal experience: “It feels in the same tier as FP8.”
 The authors report GPQA-D 90.91% versus BF16 91.41%, and AIME'26 100% for both.
 These are external source-checkpoint results, not our V100 conversion scores or proof of
 losslessness. [Sources, independent comparison and limitations](docs/model-quality.md).
 
+## xhigh coding decode
+
+Single-request QUASAR NVFP4 results on a host with four NVLink-connected 16 GB V100-SXM2
+GPUs at a 300 W limit per card. Both engines use the same input IDs and sampling settings.
+
+| Backend | 2K decode (tok/s) | 85K decode (tok/s) |
+|---|---:|---:|
+| NInfer TP2 MTP3 | 132.78 | 99.19 |
+| NInfer TP2 MTP4 | 147.52 | 117.12 |
+| NInfer TP2 DFlash2 / 7 | 113.63 | 87.74 |
+| NInfer TP4 MTP3 | 193.11 | 142.48 |
+| NInfer TP4 MTP4 | 220.24 | 193.89 |
+| NInfer TP4 DFlash2 / 7 | **252.66** | **219.34** |
+| NInfer TP4 DSpine / 15 (experimental) | 94.00 | 78.40 |
+| 1Cat 1.5.4 TP4 MTP3 | 183.35 | 152.09 |
+| 1Cat 1.5.4 TP4 MTP4 | 167.34 | 158.23 |
+| 1Cat 1.5.4 TP4 DFlash2 / 7 | 233.87 | 167.35 |
+
+All runs reached the 4096-token generation cap during reasoning. For DFlash2 with
+seven drafts, NInfer measured 8.0% higher decode throughput at 2K and 31.1% at 85K
+on this workload. The engines use different KV formats and verifier arithmetic.
+[Acceptance and method](docs/performance.md#tp2-and-tp4-xhigh-coding-decode).
+
 ## v0.2.2 · QUASAR on one 16 GB V100
 
 One V100-SXM2 16 GB now runs QUASAR NVFP4 text with MTP4. On the same 85,000-token code input,
-cold prefill rose from **374.5 to 939.0 tok/s** and committed decode from **87.4 to 113.9 tok/s**.
-The baseline was an earlier single-card development build. The 9,472-token GPU window retrieves
-older KV from host RAM. Retrieval and experimental arithmetic can change output. Quality has
-not been evaluated for this profile. [Single-card launch command](docs/prebuilt.md#single-v100-16-gb)
+the v0.2.2 release build measured **951.5 tok/s** cold prefill and **113.8 tok/s** committed decode
+with a 9,472-token GPU window that retrieves older KV from host RAM. At that same window and
+prefill chunk, the earlier development build measured **91.0 tok/s** decode. Retrieval and
+experimental arithmetic can change output. Quality under this RAM-KV profile remains unmeasured.
+[Measurements](docs/performance.md#v022-single-v100-16-gb) · [Single-card launch command](docs/prebuilt.md#single-v100-16-gb)
 
 ## v0.2.1: TP2 / TP4 concurrency and serving fixes
 
@@ -167,8 +191,8 @@ Answers were not graded; no new GPQA or other capability evaluation was run.
 
 `--volta-long-attention` retains every historical KV entry but changes floating-point
 reductions and can change output. `--volta-fast-decode` changes NVFP4/MTP arithmetic.
-Both are off by default and exposed as experiments in GUI/TUI; Vision supports long attention
-and still excludes fast decode.
+Both are off by default in GUI/TUI. QUASAR Vision supports fast decode on TP2 and experimental
+TP4, and long attention on TP2. [Vision validation](docs/tp4.md#quasar-vision).
 A separate 85K-input / 180K-capacity coding fixture measured **198.105 / 198.097 tok/s**
 with both enabled and MTP4. Its current combination has no GPQA result. Throughput depends
 on the task and draft acceptance; this is not a general 200 tok/s result.
@@ -289,8 +313,8 @@ env LD_LIBRARY_PATH="$PWD/build/_deps/install/lib:/usr/local/cuda-12.8/lib64${LD
 ```
 
 For DFlash7 use capacity 98304, chunk 1024 and `--spec dflash --draft-tokens 7`, omitting
-`--lm-head-draft`. TP2 DFlash also admits the default-off `--volta-long-attention`
-and `--volta-fast-decode` experiments; both can change output and acceptance.
+`--lm-head-draft`. With QUASAR, select TP2 or experimental TP4. Both admit the default-off
+`--volta-long-attention` and `--volta-fast-decode` profiles, which can change output and acceptance.
 [DFlash measurements and limits](docs/performance.md). Output is bounded by remaining context.
 For CLI use `build-v100/apps/ninfer` with the same inference flags and `--prompt TEXT --max-new N`.
 Installed GPU count does not fix runtime width: `--tp 2 --devices 4,6` selects a pair on an

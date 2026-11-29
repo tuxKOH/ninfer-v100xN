@@ -55,12 +55,12 @@ RopeMode parse_rope_mode(const char* text) {
 // Mirrors apps/cli/options.cpp's parser, ERANGE check included: the two front ends must accept and
 // reject exactly the same strings, or a command line that works against the CLI fails against the
 // server for reasons that have nothing to do with the engine.
-double parse_yarn_factor(const char* text) {
+double parse_ratio(const char* text, const char* label) {
     errno              = 0;
     char* end          = nullptr;
     const double value = std::strtod(text, &end);
     if (errno == ERANGE || end == text || *end != '\0' || !(value >= 1.0) || !(value <= 64.0)) {
-        throw std::invalid_argument(std::string("invalid yarn-factor: ") + text);
+        throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
     return value;
 }
@@ -121,18 +121,24 @@ std::string serve_usage_text(const char* argv0) {
            "[--media-preprocess-threads N] "
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
-           "[--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] "
-           "[--ram-kv-window N] [--ram-kv-budget-bytes N] "
+           "[--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] [--mtp-adaptive] "
+           "[--ram-kv-window auto|N] [--ram-kv-ratio R] [--ram-kv-budget-bytes N] "
            "[--default-max-tokens N] [--max-output-tokens N] "
            "[--vision] [--vision-device gpu|cpu] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
-           "[--lm-head-draft] [--no-thinking] [--preserve-thinking] [--cors] "
+           "[--vision-api-base-url URL --vision-api-model ID [--vision-api-key KEY]] "
+           "[--lm-head-draft] [--no-thinking] [--thinking-budget N] [--preserve-thinking] [--cors] "
            "[--temperature F] [--top-p F] [--top-k N] [--min-p F] [--presence-penalty F] "
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
            "       serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints\n"
            "       --prefill-decode-rounds N: experimental decode rounds between prefill steps (1..64, default 1); larger values delay the new request's first token\n"
            "       --volta-long-attention: experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ\n"
            "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
-           "       --ram-kv-window: experimental approximate Q/K mean-vector RAM-KV; one SM70 27B Text/MTP request, TP1/TP2/PP2\n"
+           "       --esp-vectors FILE [--esp-strength F]: experimental QUASAR v3 TP2/TP4 Text residual projection (default off, strength 0.25 with FILE; range (0,1]).\n"
+           "       --mtp-adaptive: adapt each MTP request's draft length within --draft-tokens\n"
+           "       --ram-kv-window: approximate history retrieval for SM70 27B None/MTP; TP2 PP1 supports concurrency 1..8\n"
+           "       TP1/TP2 PP1 CPU Vision uses the complete resident window for media requests\n"
+           "       --ram-kv-ratio: context tokens per GPU token (default 1.7); specify 1 with a cap for a fixed window\n"
+           "       --pending-timeout-ms defaults to 600000 for concurrent RAM-KV, 30000 otherwise\n"
            "       RAM archive budget defaults to 32000000000 bytes (not process RSS); disabled without the window option\n"
            "       --default-max-tokens defaults to " +
            std::to_string(kDefaultMaxTokens) +
@@ -148,6 +154,7 @@ std::string serve_usage_text(const char* argv0) {
            "default\n"
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
            "       --vision enables media; --vision-device gpu (default) or cpu selects the encoder\n"
+           "       --vision-api-base-url and --vision-api-model use an external OpenAI-compatible image captioner\n"
            "       --vision-max-tokens N bounds merged visual tokens per prompt (1..32768, default 32768)\n"
            "       independently of text context; smaller budgets reduce reserved Vision memory\n"
            "       --kv-capacity auto leaves " +
@@ -168,7 +175,8 @@ std::string serve_usage_text(const char* argv0) {
            "across two GPUs and requires --devices; it supports --spec mtp, --spec dflash and "
            "--vision.\n"
            "       --tp 4 supports SM70 Qwen3.8-27B NVFP4/native FP8 Text/MTP with "
-           "--devices 0,1,2,3; Vision and DFlash are unavailable at TP4.\n"
+           "--devices 0,1,2,3. QUASAR also supports experimental Vision/None/MTP "
+           "and Text/DFlash2 with --max-concurrency 1.\n"
            "       --pp 2 selects SM70 Qwen3.8 NVFP4/QUASAR layer pipeline "
            "execution with --tp 1 --devices 0,1 (Text/None/MTP, max-concurrency 1). "
            "--pipeline-chunks 1..8 controls the prefill wave (default 8; 1 is serial).\n"
@@ -198,10 +206,13 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             continue;
         }
         options.startup_argv.emplace_back(argv[i] == nullptr ? "" : argv[i]);
-        redact_next = options.startup_argv.back() == "--api-key";
+        redact_next = options.startup_argv.back() == "--api-key" ||
+                      options.startup_argv.back() == "--vision-api-key";
     }
     bool default_max_tokens_explicit = false;
     bool kv_capacity_explicit        = false;
+    bool ram_kv_auto                 = false;
+    bool pending_timeout_explicit    = false;
     bool device_explicit             = false;
     bool devices_explicit            = false;
     if (argc >= 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
@@ -233,7 +244,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--rope") {
             options.rope_mode = parse_rope_mode(require_value("--rope"));
         } else if (arg == "--yarn-factor") {
-            options.yarn_factor = parse_yarn_factor(require_value("--yarn-factor"));
+            options.yarn_factor = parse_ratio(require_value("--yarn-factor"), "yarn-factor");
         } else if (arg == "--yarn-origin") {
             options.yarn_origin = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--yarn-origin"), "yarn-origin"));
@@ -247,10 +258,25 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.volta_fast_decode = true;
         } else if (arg == "--volta-long-attention") {
             options.volta_long_attention = true;
+        } else if (arg == "--esp-vectors") {
+            options.esp_vectors_path = require_value("--esp-vectors");
+            if (options.esp_vectors_path.empty()) {
+                throw std::invalid_argument("--esp-vectors requires a non-empty file path");
+            }
+        } else if (arg == "--esp-strength") {
+            const float strength = parse_float_in(require_value("--esp-strength"), "esp-strength", 0, 1);
+            if (strength == 0) { throw std::invalid_argument("--esp-strength must be in (0,1]"); }
+            options.esp_strength = strength;
         } else if (arg == "--ram-kv-window") {
-            options.ram_kv.gpu_tokens = static_cast<std::uint32_t>(
-                parse_nonnegative_int(require_value("--ram-kv-window"), "ram-kv-window"));
-            if (options.ram_kv.gpu_tokens == 0) { throw std::invalid_argument("RAM KV window must be positive"); }
+            const char* value = require_value("--ram-kv-window");
+            ram_kv_auto = std::string_view(value) == "auto";
+            options.ram_kv.gpu_tokens = ram_kv_auto ? 0U :
+                static_cast<std::uint32_t>(parse_nonnegative_int(value, "ram-kv-window"));
+            if (!ram_kv_auto && options.ram_kv.gpu_tokens == 0) {
+                throw std::invalid_argument("RAM KV window must be positive or auto");
+            }
+        } else if (arg == "--ram-kv-ratio") {
+            options.ram_kv.context_per_gpu_token = parse_ratio(require_value("--ram-kv-ratio"), "ram-kv-ratio");
         } else if (arg == "--ram-kv-budget-bytes") {
             options.ram_kv.budget_bytes = parse_u64(require_value("--ram-kv-budget-bytes"), "ram-kv-budget-bytes");
         } else if (arg == "--max-concurrency") {
@@ -262,6 +288,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--pending-timeout-ms") {
             options.pending_timeout_ms = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--pending-timeout-ms"), "pending-timeout-ms"));
+            pending_timeout_explicit = true;
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--prefill-chunk"), "prefill-chunk"));
@@ -345,6 +372,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--draft-tokens") {
             options.speculative.draft_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
+        } else if (arg == "--mtp-adaptive") {
+            options.speculative.adaptive_mtp = true;
         } else if (arg == "--max-output-tokens") {
             options.max_output_tokens =
                 parse_nonnegative_int(require_value("--max-output-tokens"), "max-output-tokens");
@@ -354,6 +383,18 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             default_max_tokens_explicit = true;
         } else if (arg == "--vision") {
             options.enable_vision = true;
+        } else if (arg == "--vision-api-base-url") {
+            options.vision_api_base_url = require_value("--vision-api-base-url");
+            if (options.vision_api_base_url.empty()) {
+                throw std::invalid_argument("--vision-api-base-url must not be empty");
+            }
+        } else if (arg == "--vision-api-model") {
+            options.vision_api_model = require_value("--vision-api-model");
+            if (options.vision_api_model.empty()) {
+                throw std::invalid_argument("--vision-api-model must not be empty");
+            }
+        } else if (arg == "--vision-api-key") {
+            options.vision_api_key = require_value("--vision-api-key");
         } else if (arg == "--vision-device") {
             const std::string selected = require_value("--vision-device");
             if (selected == "gpu") { options.vision_device = VisionDevice::Gpu; }
@@ -370,6 +411,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--no-thinking") {
             options.enable_thinking = false;
+        } else if (arg == "--thinking-budget") {
+            const int tokens = parse_nonnegative_int(require_value("--thinking-budget"), "thinking-budget");
+            if (tokens == 0) { throw std::invalid_argument("--thinking-budget must be positive"); }
+            options.thinking_budget = static_cast<std::uint32_t>(tokens);
         } else if (arg == "--preserve-thinking") {
             options.preserve_thinking = true;
         } else if (arg == "--cors") {
@@ -400,9 +445,22 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             throw std::invalid_argument("unknown argument: " + arg);
         }
     }
+    if (ram_kv_auto) {
+        const auto minimum = RamKvOptions::minimum_window(options.prefill_chunk,
+            options.pp == 2 ? options.pipeline_chunks : 1U);
+        options.ram_kv.gpu_tokens = options.ram_kv.resident_window(options.max_context, minimum);
+    }
     if (!kv_capacity_explicit) {
+        const auto ram_capacity = static_cast<std::uint64_t>(options.ram_kv.gpu_tokens) *
+            options.max_concurrency;
+        if (ram_capacity > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("RAM KV aggregate GPU capacity is too large");
+        }
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(
-            options.ram_kv.gpu_tokens != 0 ? options.ram_kv.gpu_tokens : options.max_context);
+            options.ram_kv.gpu_tokens != 0 ? static_cast<std::uint32_t>(ram_capacity) : options.max_context);
+    }
+    if (!pending_timeout_explicit && options.ram_kv.gpu_tokens != 0 && options.max_concurrency > 1) {
+        options.pending_timeout_ms = 600000;
     }
     if (devices_explicit) {
         if (options.devices.size() != static_cast<std::size_t>(options.tp * options.pp)) {
@@ -442,6 +500,19 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--prefill-decode-rounds must be between 1 and 64");
     }
     product::validate_speculative_cli_options(options.speculative);
+    if (options.esp_strength && options.esp_vectors_path.empty()) {
+        throw std::invalid_argument("--esp-strength requires --esp-vectors");
+    }
+    if (!options.esp_vectors_path.empty() && !options.vision_api_base_url.empty()) {
+        throw std::invalid_argument("ESP requires text-only serving");
+    }
+    if (options.vision_api_base_url.empty() != options.vision_api_model.empty() ||
+        (!options.vision_api_key.empty() && options.vision_api_base_url.empty())) {
+        throw std::invalid_argument("external Vision requires --vision-api-base-url and --vision-api-model");
+    }
+    if (!options.vision_api_base_url.empty() && options.enable_vision) {
+        throw std::invalid_argument("external Vision and --vision select different encoders");
+    }
     if (!options.enable_vision && options.vision_device == VisionDevice::Cpu) {
         throw std::invalid_argument("--vision-device cpu requires --vision");
     }

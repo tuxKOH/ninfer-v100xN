@@ -1,9 +1,19 @@
 # HTTP serving
 
 Optional native RAM-KV uses the same public Engine and HTTP protocols, not a llama.cpp backend.
-Add `--ram-kv-window 98304 --ram-kv-budget-bytes 32000000000` to a 27B SM70 TP2 Text/MTP
-launch with `--max-context 180000` or `262144`. It supports one active request and CUDA Graphs.
-Omit `--kv-capacity`, or set it equal to the resident window. This is **approximate Q/K mean-vector
+Add `--ram-kv-window auto --ram-kv-budget-bytes 32000000000` to a 27B SM70 TP2 Text/MTP
+launch with `--max-context 180000` or `262144`. TP2 PP1 supports up to eight active requests and
+CUDA Graphs, subject to memory. For example, `--max-context 262144 --max-concurrency 2
+--ram-kv-window 32768` gives two independent 262144-token logical contexts and reserves 65536
+GPU Main KV tokens in total. Omit `--kv-capacity`, or set it to the window times concurrency.
+Each request grows its active GPU window with occupied context, at one resident KV token per 1.7
+context tokens by default. At 170000 tokens, the page-aligned window is 100032. Auto derives the
+allocation cap from `--max-context`; a numeric window sets a cap explicitly. The startup pool is
+reserved at its cap. Use `--ram-kv-ratio 1` with a numeric cap for the fixed-window control.
+The server services one prefill at a time, interleaved with active decode. Concurrent RAM-KV
+defaults to a 10-minute admission timeout to allow long queued prefills.
+An explicit `--pending-timeout-ms` overrides it.
+This is **approximate Q/K mean-vector
 retrieval**, including long prefill, and can miss history. RAM archive bytes are lossless, but that
 does not establish quality equivalence. No Vision/DFlash/TP4 in this mode. The archive budget is
 not an entire-server RAM cap; apply cgroup MemoryMax and disable swap separately when required.
@@ -51,6 +61,20 @@ media caches are discarded, and the next request starts cold. TP/PP, capacity, V
 speculation and all other startup settings remain fixed. Reload rebuilds runtime allocations and
 CUDA Graphs; it is faster storage access, not an instant GPU context restoration.
 
+## ESP residual projection
+
+ESP is an opt-in startup setting for Qwen3.8-27B QUASAR v3 on two or four SM70 GPUs.
+Select TP2 or TP4 with PP1, one active text request, None or MTP speculation, native RoPE, complete
+GPU KV and standard attention/decode. For example, append
+`--esp-vectors tools/v100/esp/quasar-v3.f32 --esp-strength 0.25` to that server command.
+The file contains 41 consecutive little-endian FP32 unit vectors of width 5120.
+Strength accepts values in `(0, 1]` and defaults to `0.25` when a file is supplied.
+
+The projection runs after each of layers 4–44 (zero-based) for prefill and target decode.
+The strength applies to all requests on the started server. Prefix reuse is within that
+Engine's projection profile. Hot reload uses the startup vectors and strength with a cold
+cache. Restart the server to change profiles. [Calibration and output effects](alternatives.md#esp-on-benign-prompt-pairs)
+
 ## Start the server
 
 ```bash
@@ -80,8 +104,8 @@ select or alter the artifact.
 
 Vision is disabled by default: its weights, Vision scratch phase, and frozen request-transient
 buffer are not allocated, and media
-requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` when the
-server must accept image or video input. Speculative residency is likewise frozen by
+requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` for
+local image or video encoding, or configure the external captioner for images. Speculative residency is frozen by
 `--spec mtp|dflash` and `--draft-tokens`; omitting `--spec` loads neither backend.
 `--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only: 35B-A3B
 supports up to fifteen drafts and Qwen3.8-27B artifacts with the optional DFlash2 package support
@@ -98,8 +122,8 @@ same compact concurrent decode batches as text requests. Vision requires additio
 memory; lower the text-only context profile rather than simply appending `--vision` to a
 near-capacity command. On the two 16 GB V100s, the qualified NVFP4 v3 DFlash2 profile uses
 `--max-context 98304 --prefill-chunk 1024 --kv-dtype int8 --spec dflash --draft-tokens 7`, without
-`--lm-head-draft`: its selector uses the full vocabulary. It does not fit the 180000-capacity MTP
-profile. The 35B-A3B package has no TP2 path, but it can use two GPUs as a single-device compute
+`--lm-head-draft`. Each vocabulary shard contributes its top 16 to the selector on rank 0,
+which also owns the TP2 draft weights. The 35B-A3B package has no TP2 path, but it can use two GPUs as a single-device compute
 path plus an expert-only storage device. Keep `--tp 1`, select the compute GPU with `--device`,
 and pass the other GPU with `--storage-device`; this requires peer access and leaves attention,
 KV, GDN, and scheduling on the primary GPU.
@@ -118,10 +142,9 @@ the recommended server profile uses `--no-prefix-reuse` to avoid that unqualifie
 This flag disables Engine prefix reuse for text requests on the same server too, but does not
 disable the immutable-media preprocessing cache. The text-only recommendation is unchanged.
 See [test status](../tests/README.md#experimental-tp2-vision-status).
-The new SM70 `--tp 4 --devices 0,1,2,3` route is limited to Qwen3.8-27B NVFP4/native FP8
-Text/MTP and has completed its four-card state, prefix and performance qualification. It uses
-the same Engine and HTTP protocols; it is not a separate serving backend. Native FP8 requires
-TP4, and Vision and DFlash are unavailable at that width.
+SM70 `--tp 4 --devices 0,1,2,3` supports Qwen3.8-27B official NVFP4, QUASAR NVFP4 and
+native FP8 for text with None/MTP. Experimental Vision with None/MTP is available on TP4 for
+QUASAR. QUASAR also admits experimental text-only DFlash2 at TP4 with `--max-concurrency 1`. [Vision validation](tp4.md#quasar-vision).
 It applies transparently to the HTTP APIs: submit the normal conversation history. A matching
 resident frontier or saved turn/response checkpoint reuses its complete model state, prefilling only
 the suffix; an exact hit requires no prompt-token prefill. See the cache behavior below for matching
@@ -273,9 +296,19 @@ responses return this field in `usage`; streaming clients must request
 The token cache-hit rate for this request is `900 / 1000 = 90%`. It is not the fraction of requests
 with a hit. The Responses API reports the same reuse as `usage.input_tokens_details.cached_tokens`.
 
+### Thinking token cap
+
+`--thinking-budget N` sets a default reasoning cap. Chat Completions and Responses
+can override it with the positive integer `thinking_budget`. Anthropic Messages
+uses `thinking: {"type":"enabled","budget_tokens":1024}` with a budget below
+`max_tokens`. The cap applies when thinking is enabled. If reasoning reaches it,
+the engine commits the Qwen closing token and continues in the content channel.
+Reserve at least two output tokens after the cap for the closing token and a
+content token. An earlier stop or an earlier total output or context limit still applies.
+
 ### Multimodal request
 
-Start the server with `--vision` before sending media:
+Start the server with `--vision` or configure the external captioner before sending an image:
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -294,6 +327,16 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs.
+
+For external image descriptions, start with
+`--vision-api-base-url http://127.0.0.1:4114/v1 --vision-api-model MODEL`. Add
+`--vision-api-key KEY` if the service requires a bearer token. The two Vision modes are
+mutually exclusive. NInfer sends each acquired image to the configured service's
+`/chat/completions` endpoint and asks for a description, visible text, and normalized
+0–1000 bounding boxes where possible. The resulting descriptions enter the current
+conversation as text. This works with a text-only artifact and supports images in Chat
+Completions, Responses, and Anthropic Messages. Anthropic token counting also calls the
+captioner because it needs the resulting text. Counted text uses the normal context capacity.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. The separately configurable
@@ -413,7 +456,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `message` | roles `user`, `assistant`, `system`, and `developer`; string content or typed content array |
 | `input_text` | message content part containing string `text` |
 | `output_text` | assistant-message replay part containing string `text` |
-| `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires server `--vision` |
+| `input_image` | user-message part with HTTP(S) or data-URI `image_url`; detail omitted or `auto`; requires server Vision or an external captioner |
 | `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
 | `reasoning` | raw replay Item with an empty `summary` and `reasoning_text` content parts |
 | `function_call` | completed assistant call with optional `id`, and required `call_id`, `name`, and JSON-object string `arguments` |
@@ -652,7 +695,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--yarn-origin O` | YaRN origin window; must equal the artifact's registered native context capacity (`262144`) | `262144` |
 | `--max-concurrency N` | maximum admitted requests; valid range `1..8` | `1` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission | `16` |
-| `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
+| `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000`, or `600000` for concurrent RAM-KV |
 | `--prefill-chunk N` | text-prefill chunk | `1024` |
 | `--prefill-decode-rounds N` | experimental decode rounds between prefill steps while both phases are runnable; `1..64`; larger values favor existing streams and delay the prefilling request's first token | `1` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
@@ -670,16 +713,22 @@ curl http://127.0.0.1:8080/v1/models \
 | `--response-store-max-records N` | maximum locally retained Responses objects | `1024` |
 | `--response-store-max-mib N` | total local Response envelope/Item/context budget | `256` |
 | `--kv-dtype bf16\|int8` | KV-cache storage | `bf16` |
+| `--ram-kv-window auto\|N` | enable RAM-KV and derive or set the per-request GPU cap | off |
+| `--ram-kv-ratio R` | occupied context tokens per GPU KV token, in `[1, 64]` | `1.7` |
 | `--prefix-cache-tokens N` | historical host KV budget in unique page-rounded Main Text tokens; `0` disables historical branches, preserving current GPU-prefix reuse | `384000` |
-| `--volta-long-attention` | startup-fixed experimental complete-history attention; SM70 27B TP2/TP4, PP1, experimental concurrency 1–8, INT8 KV, Text/None/MTP (Vision on TP2 only); excludes RAM-KV; floating-point association and output IDs may change | off |
-| `--volta-fast-decode` | experimental QUASAR SM70 TP2/TP4 Text/None/MTP numeric profile: packed NVFP4 FP32 epilogue and MTP W8 reductions; may change logits, acceptance and output; excludes Vision/DFlash/PP2 | off |
+| `--volta-long-attention` | startup-fixed experimental complete-history attention with INT8 KV on SM70 27B TP2/TP4 PP1. Supports 1–8 active requests and applicable Vision and DFlash routes. Excludes RAM-KV. May change output IDs | off |
+| `--volta-fast-decode` | experimental QUASAR SM70 packed NVFP4 FP32 epilogue and MTP W8 reductions. Supports Text and applicable Vision routes with None/MTP on TP1/TP2/TP4 and text-only DFlash on TP2/TP4. May change logits, acceptance and output | off |
 | `--spec mtp\|dflash` | speculative backend | off |
+| `--mtp-adaptive` | per-request MTP draft-length adjustment from 1 to `--draft-tokens`. See [CLI](cli.md#common-options) for the policy and numerical implications | off |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `65536` |
 | `--max-output-tokens N` | server-wide hard output limit for Chat Completions, Responses and Messages; `0` disables it | `0` |
 | `--vision` | enable media input and load Vision GPU allocations | off |
 | `--vision-device gpu\|cpu` | visual encoder placement; requires `--vision` for CPU; CPU weights remain in host RAM, final BF16 embeddings upload; may change numerical outputs | `gpu` |
+| `--vision-api-base-url URL --vision-api-model ID` | use an OpenAI-compatible service to describe images before text inference | off |
+| `--vision-api-key KEY` | optional bearer key for the external Vision service | empty |
+| `--thinking-budget N` | optional default cap on generated reasoning tokens | unlimited |
 | `--vision-max-tokens N` | merged visual-token limit per prompt and reserved Vision workspace bound, independent of the text context ceiling; `1..32768` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
@@ -930,12 +979,18 @@ execution lock; other requests may continue decoding. Explicit submission deadli
 CPU work; the ordinary Engine default queue timeout begins after encoding. Request references are
 freed after their GPU consumers finish. A Program-local immutable embedding cache retains at most 128 MiB in FIFO order, keyed by media digest, modality and grid;
 repeated images do not rerun the CPU tower. This cache is separate from the text KV history budget. Large media still consumes host scratch
-space in addition to resident tower weights. CPU placement does not enable Vision on unsupported
-artifacts, TP4, PP2, DFlash or sparse RAM-KV.
+space in addition to resident tower weights. Single-card QUASAR supports CPU Vision.
 For serving large CPU media, increase `--pending-timeout-ms` (for example `600000`); the server
 default of 30 seconds still covers preparation and can expire during CPU encoding. GUI/TUI select
 600000 ms when CPU Vision is enabled. The deadline is finite and can still reject oversized work.
 
-`--volta-long-attention` can be combined with GPU or CPU Vision on SM70 27B TP2/PP1, complete
+`--volta-long-attention` can be combined with GPU or CPU Vision on SM70 27B TP2/TP4 PP1, complete
 INT8 group-64 KV, None/MTP and experimental concurrency 1–8. It remains default-off and changes
-floating-point association. `--volta-fast-decode` remains incompatible with Vision.
+floating-point association. QUASAR supports `--volta-fast-decode` with either Vision encoder
+on TP1/TP2/TP4, with CPU Vision on TP1.
+
+On TP1 and TP2 PP1 with CPU Vision and RAM-KV enabled, media requests use the dense
+GPU window up to `prefill_chunk + 8192 - draft_tokens` context tokens. Prompts beyond
+this limit return HTTP 400 with `context_length_exceeded`. The generation stops at the
+remaining context boundary. Text requests can use the full configured logical context
+with approximate history retrieval.

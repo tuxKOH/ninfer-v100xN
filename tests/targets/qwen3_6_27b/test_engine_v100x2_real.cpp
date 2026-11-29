@@ -259,6 +259,84 @@ void exercise_speculative_batches(const char* artifact, ninfer::SpeculativeOptio
               << " greedy/mixed graph/eager outputs and acceptance PASS" << std::endl;
 }
 
+void exercise_ram_kv_batches(const char* artifact, ninfer::SpeculativeOptions profile) {
+    constexpr unsigned window = 15552;
+    constexpr unsigned capacity = 262144;
+    constexpr unsigned outputs = 160;
+    profile.adaptive_mtp = true;
+    std::array<Tokens, 2> inputs;
+    std::array<ninfer::GenerationResult, 2> captured;
+    for (bool graphs : {true, false}) {
+        auto options = engine_options(artifact, true, graphs, profile);
+        options.volta_long_attention = false;
+        options.volta_fast_decode = false;
+        options.max_context = capacity;
+        options.max_concurrency = 2;
+        options.prefill_chunk = 512;
+        options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(2 * window);
+        options.ram_kv.gpu_tokens = window;
+        options.prefix_cache_tokens = 0;
+        ninfer::Engine engine(options);
+        engine.debug_enable_peer_egress_check(true);
+        if (graphs) {
+            for (std::size_t row = 0; row < inputs.size(); ++row) {
+                std::string prompt = row == 0 ? "Design a small logistics simulator.\n"
+                                              : "Write a guide to cataloguing migratory birds.\n";
+                for (int entry = 0; entry < 850; ++entry) {
+                    prompt += std::to_string(entry);
+                    prompt += row == 0 ? ": A blue truck ships seven boxes before the next arrival.\n"
+                                       : ": A yellow finch and two terns land near the western shore.\n";
+                }
+                auto source = chat_tokens(engine, prompt);
+                constexpr std::size_t prefix = 11264;
+                require(source.size() > prefix + 32, "RAM-KV test prompt is too short");
+                inputs[row].assign(source.begin(), source.begin() + prefix);
+                inputs[row].insert(inputs[row].end(), source.end() - 32, source.end());
+            }
+        }
+
+        require(inputs[0].size() < window && inputs[1].size() < window &&
+                    options.ram_kv.resident_window(static_cast<std::uint32_t>(inputs[0].size()),
+                                                   ninfer::RamKvOptions::minimum_window(options.prefill_chunk)) <
+                        inputs[0].size(),
+                "RAM-KV probe must spill below its configured GPU cap");
+        const auto before = engine.runtime_stats();
+        std::array<ninfer::GenerationHandle, 2> handles{
+            engine.submit(engine.prepare_tokens(inputs[0], false), request_options(outputs)),
+            engine.submit(engine.prepare_tokens(inputs[1], false), request_options(outputs))};
+        std::uint64_t transfer = 0;
+        std::jthread observer([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                transfer = std::max(transfer, engine.memory_summary().ram_kv_transfer_bytes);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
+        std::array results{handles[0].wait(), handles[1].wait()};
+        observer.request_stop();
+        observer.join();
+        const auto after = engine.runtime_stats();
+        require(after.decode_row_rounds - before.decode_row_rounds >
+                    after.decode_rounds - before.decode_rounds,
+                "RAM-KV probe did not execute a two-row decode round");
+        require(transfer != 0, "RAM-KV probe did not transfer packed pages");
+        for (std::size_t row = 0; row < results.size(); ++row) {
+            require(results[row].generated_token_ids.size() == outputs,
+                    "RAM-KV probe ended before its output budget");
+            require_speculation(results[row], profile);
+            if (graphs) {
+                captured[row] = std::move(results[row]);
+            } else {
+                compare_rounds(captured[row], results[row]);
+            }
+        }
+        v100x2_test::check_peer_egress(engine, profile.backend);
+        std::cout << "RAM-KV TP2/C2 " << (graphs ? "Graph" : "eager")
+                  << " transferred " << transfer << " packed bytes" << std::endl;
+    }
+    require(captured[0].generated_token_ids != captured[1].generated_token_ids,
+            "distinct RAM-KV requests unexpectedly produced identical outputs");
+}
+
 int exercise(const char* artifact, ninfer::SpeculativeOptions profile) {
     std::cout << "spec="
               << (profile.backend == ninfer::SpeculativeBackend::Mtp ? "mtp" : "dflash")
@@ -411,8 +489,8 @@ int exercise(const char* artifact, ninfer::SpeculativeOptions profile) {
 int exercise_long_attention(const char* artifact, ninfer::SpeculativeOptions profile,
                             bool fast_decode) {
     if (profile.backend == ninfer::SpeculativeBackend::DFlash) {
-        require(v100x2_test::tp() == 2 && v100x2_test::pp() == 1,
-                "DFlash long state gate requires TP2/PP1");
+        require((v100x2_test::tp() == 2 || v100x2_test::tp() == 4) && v100x2_test::pp() == 1,
+                "DFlash long state gate requires TP2/TP4, PP1");
         Tokens input;
         ninfer::GenerationResult captured;
         Logits captured_logits;
@@ -525,6 +603,49 @@ int exercise_long_attention(const char* artifact, ninfer::SpeculativeOptions pro
                 resumed.generated_token_ids.size() == 1 &&
                 resumed.generated_token_ids.front() == captured.back().generated_token_ids.back(),
                 "long attention committed frontier did not resume exactly");
+        if (fast_decode && v100x2_test::tp() == 4 && profile.draft_tokens == 4) {
+            const auto& output = captured[0].generated_token_ids;
+            bool truncated = false;
+            for (std::size_t i = 1; i + 1 < output.size() && !truncated; ++i) {
+                if (std::find(output.begin(), output.begin() + i, output[i]) != output.begin() + i) {
+                    continue;
+                }
+                auto stop = request_options(kOutputs);
+                stop.execution.allow_prefix_reuse = true;
+                stop.stop.token_ids = {output[i]};
+                const auto stopped = engine.generate(engine.prepare_tokens(input), stop);
+                require(stopped.finish_reason == ninfer::FinishReason::StopToken &&
+                        stopped.generated_token_ids.size() == i + 1 &&
+                        std::equal(stopped.generated_token_ids.begin(),
+                                   stopped.generated_token_ids.end(), output.begin()),
+                        "candidate fold stop changed the committed token prefix");
+                const auto& stats = stopped.speculative;
+                truncated = stats.rounds + stats.fallback_steps + stats.accepted_tokens > i;
+                if (truncated) {
+                    Tokens stop_frontier = input;
+                    stop_frontier.insert(stop_frontier.end(), output.begin(), output.begin() + i);
+                    const auto restored = engine.generate(engine.prepare_tokens(stop_frontier), request);
+                    require(restored.reused_prompt_tokens == stop_frontier.size() &&
+                            restored.generated_token_ids == Tokens{output[i]},
+                            "candidate fold partial commit resumed from the wrong state");
+                }
+            }
+            require(truncated, "candidate fold stop did not exercise a partial commit");
+
+            const auto short_prompt = prompts(engine)[1];
+            const auto clean = generate(engine, short_prompt, 12);
+            const auto before_cancel = engine.runtime_stats().decode_rounds;
+            const ninfer::CancellationView cancel([&] {
+                return engine.runtime_stats().decode_rounds >= before_cancel + 2;
+            });
+            const auto cancelled = engine.generate(engine.prepare_tokens(short_prompt),
+                                                    request_options(512), nullptr, cancel);
+            require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
+                    cancelled.speculative.rounds >= 1, "candidate fold cancellation did not reach decode");
+            const auto restarted = generate(engine, short_prompt, 12);
+            compare_rounds(clean, restarted);
+            std::cout << "TP4 MTP candidate fold partial commit, cancellation, and restart PASS\n";
+        }
         require((engine.memory_summary().cuda_graph_node_count > 0) == graphs,
                 "long attention graph admission differs from the selected route");
         v100x2_test::check_peer_egress(engine, profile.backend);
@@ -542,7 +663,8 @@ int main(int argc, char** argv) {
     const bool long_fast = argc == 2 && std::string(argv[1]) == "--long-fast-decode";
     const bool batches = argc == 2 && std::string(argv[1]) == "--mtp-batches";
     const bool dflash_batches = argc == 2 && std::string(argv[1]) == "--dflash-batches";
-    if (argc != 1 && !long_attention && !long_fast && !batches && !dflash_batches) { return 2; }
+    const bool ram_kv_batches = argc == 2 && std::string(argv[1]) == "--ram-kv-batches";
+    if (argc != 1 && !long_attention && !long_fast && !batches && !dflash_batches && !ram_kv_batches) { return 2; }
     const char* artifact = std::getenv("NINFER_V100X2_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "skip: NINFER_V100X2_ARTIFACT is not set\n";
@@ -556,6 +678,13 @@ int main(int argc, char** argv) {
     }
     try {
         const auto profile = v100x2_test::profile(ninfer::ProposalHead::Full);
+        if (ram_kv_batches) {
+            require(v100x2_test::pp() == 1 && v100x2_test::tp() == 2 &&
+                    profile.backend == ninfer::SpeculativeBackend::Mtp,
+                    "RAM-KV batch gate requires TP2 MTP / PP1");
+            exercise_ram_kv_batches(artifact, profile);
+            return 0;
+        }
         if (batches || dflash_batches) {
             require(v100x2_test::pp() == 1 &&
                         (batches ? (v100x2_test::tp() == 2 || v100x2_test::tp() == 4) &&

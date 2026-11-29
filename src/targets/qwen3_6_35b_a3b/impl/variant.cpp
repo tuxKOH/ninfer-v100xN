@@ -394,21 +394,31 @@ DType Variant::post_mixer_input_dtype(const PostMixerWeights&, int, int) {
     return DType::BF16;
 }
 
+bool Variant::post_mixer_uses_owned_residual(const PostMixerWeights&, int, int) {
+    return false;
+}
+
+bool Variant::post_mixer_uses_packed_input(const PostMixerWeights&, int, int) {
+    return false;
+}
+
 void Variant::post_mixer(std::span<const Tensor>,
                          std::span<const PostMixerWeights* const>,
                          std::span<const Tensor>, std::span<const Tensor>,
                          qwen3_6::TextPhase, std::span<WorkspaceArena* const>,
                          const ExecutionContext&, const ops::PeerEvents&,
-                         const ops::ReplicatedRmsNorm* norm) {
+                         const ops::ReplicatedRmsNorm* norm,
+                         const ops::ReplicatedRmsNorm*) {
     reject_tensor_parallel("post_mixer");
 }
 
-void Variant::gdn_input_projection_record(
+bool Variant::gdn_input_projection_record(
     std::span<const Tensor>, std::span<const GdnProjectionWeights* const>,
     std::span<const Tensor>, std::span<const Tensor>, std::span<const Tensor>,
     std::span<const Tensor>, std::span<const Tensor>, std::span<const Tensor>,
     std::span<const Tensor>, std::span<const Tensor>, std::span<const Tensor>,
-    qwen3_6::TextPhase, std::span<WorkspaceArena* const>, const ExecutionContext&) {
+    qwen3_6::TextPhase, std::span<WorkspaceArena* const>, const ExecutionContext&,
+    const ops::GdnInputNormHandoff*, std::span<const Tensor>, std::span<const Tensor>) {
     reject_tensor_parallel("gdn_input_projection_record");
 }
 
@@ -438,7 +448,7 @@ void Variant::mtp_q_gate_projection(std::span<const Tensor>,
 
 void Variant::mtp_post_mixer(std::span<const Tensor>,
                              std::span<const MtpPostMixerWeights* const>,
-                             std::span<const Tensor>, std::span<const Tensor>,
+                             std::span<const Tensor>, std::span<const Tensor>, const ops::ReplicatedRmsNorm&,
                              std::span<WorkspaceArena* const>, const ExecutionContext&,
                              const ops::PeerEvents&) {
     reject_tensor_parallel("mtp_post_mixer");

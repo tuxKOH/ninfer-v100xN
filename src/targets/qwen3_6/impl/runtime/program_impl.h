@@ -246,6 +246,53 @@ PeerRuntime::PeerRuntime(DeviceContext& peer_device, const LoadedModelData& peer
     }
     prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
     token_counts   = plan.persistent.token_counts.bind(backing);
+    if (plan.persistent.esp_directions) {
+        esp_directions = plan.persistent.esp_directions->bind(backing);
+        CUDA_CHECK(cudaMemcpyAsync(esp_directions.data, plan.esp_projection->directions.data(),
+                                   esp_directions.bytes(), cudaMemcpyHostToDevice, device.stream));
+    }
+}
+
+CandidateFoldResources::CandidateFoldResources(const ExecutionContext& execution) {
+    devices_.fill(-1);
+    try {
+        for (int rank = 0; rank < execution.device_count; ++rank) {
+            const int device = execution.dev[rank]->device;
+            const ScopedDevice scope(device);
+            devices_[rank] = device;
+            auto& fold = streams_[rank];
+            CUDA_CHECK(cudaStreamCreateWithFlags(&fold.stream, cudaStreamNonBlocking));
+            CUDA_CHECK(cudaEventCreateWithFlags(&fold.inputs_ready, cudaEventDisableTiming));
+            CUDA_CHECK(cudaEventCreateWithFlags(&fold.complete, cudaEventDisableTiming));
+        }
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+CandidateFoldResources::~CandidateFoldResources() noexcept { release(); }
+
+void CandidateFoldResources::synchronize_noexcept() const noexcept {
+    for (const auto& fold : streams_) {
+        if (fold.stream != nullptr) { (void)cudaStreamSynchronize(fold.stream); }
+    }
+}
+
+void CandidateFoldResources::release() noexcept {
+    int previous = 0;
+    (void)cudaGetDevice(&previous);
+    for (std::size_t rank = 0; rank < streams_.size(); ++rank) {
+        if (devices_[rank] < 0 || cudaSetDevice(devices_[rank]) != cudaSuccess) { continue; }
+        const auto& fold = streams_[rank];
+        if (fold.stream) {
+            (void)cudaStreamSynchronize(fold.stream);
+            (void)cudaStreamDestroy(fold.stream);
+        }
+        if (fold.inputs_ready) { (void)cudaEventDestroy(fold.inputs_ready); }
+        if (fold.complete) { (void)cudaEventDestroy(fold.complete); }
+    }
+    (void)cudaSetDevice(previous);
 }
 
 ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
@@ -258,7 +305,8 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
                           : std::nullopt),
       capacity(plan.capacity), kv_capacity(plan.kv_capacity),
       max_concurrency(plan.max_concurrency), prefix_cache_tokens(plan.prefix_cache_tokens), prefill_chunk(plan.prefill_chunk),
-      draft_window(plan.draft_window), ram_kv(plan.ram_kv), volta_long_attention(plan.volta_long_attention),
+      draft_window(plan.draft_window), adaptive_mtp(plan.adaptive_mtp), ram_kv(plan.ram_kv),
+      volta_long_attention(plan.volta_long_attention),
       speculative_backend(plan.speculative_backend),
       kv_dtype(plan.kv_dtype), kv_quant_group(plan.kv_quant_group),
       proposal_head(plan.proposal_head), vision_enabled(plan.features.vision),
@@ -320,6 +368,11 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
     if (device_count > 1) {
         const bool direct_peer_access = ops::enable_peer_access(execution);
         peer_events.emplace(execution, direct_peer_access);
+    }
+    if (LinearStateSlots::use_mtp_candidate_fold(
+            plan.tp, plan.max_concurrency, plan.draft_window, plan.features.mtp(),
+            plan.volta_long_attention, plan.features.volta_fast_decode)) {
+        mtp_candidate_fold.emplace(execution);
     }
     if (rope_mode == RopeMode::Yarn) {
         // ONE resident 32-float corrected inverse-frequency table PER DEVICE, uploaded once, here.
@@ -383,6 +436,17 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
         throw std::logic_error("DFlash decode frame does not match the sequence plan");
     }
     prefill_hidden                  = plan.persistent.prefill_hidden.bind(backing);
+    if (plan.persistent.esp_directions) {
+        residual_projection.first_layer = EspProjection::first_layer;
+        residual_projection.strength = plan.esp_projection->strength;
+        Tensor& directions = residual_projection.directions[0];
+        directions = plan.persistent.esp_directions->bind(backing);
+        CUDA_CHECK(cudaMemcpyAsync(directions.data, plan.esp_projection->directions.data(),
+                                   directions.bytes(), cudaMemcpyHostToDevice, device.stream));
+        for (const auto& peer : peers) {
+            residual_projection.directions[peer->rank] = peer->esp_directions;
+        }
+    }
     token_counts                    = plan.persistent.token_counts.bind(backing);
     sampling_config                 = plan.persistent.sampling_config.bind(backing);
     tail_hidden_store               = plan.persistent.tail_hidden.bind(backing);
@@ -390,6 +454,7 @@ ProgramImplCore::ProgramImplCore(const LoadedModelData& model_in,
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         SequenceState& sequence = sequences[lane];
         sequence.lane           = lane;
+        sequence.linear_state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency);
         sequence.tail_hidden    = tail_hidden_store.slice(1, static_cast<std::int32_t>(lane), 1);
         sequence.rewrite_checkpoint_hidden =
             rewrite_checkpoint_hidden_store.slice(1, static_cast<std::int32_t>(lane), 1);
@@ -511,6 +576,7 @@ ProgramImplCore::~ProgramImplCore() noexcept {
     for (auto& peer : peers) {
         if (peer->device.stream != nullptr) { (void)cudaStreamSynchronize(peer->device.stream); }
     }
+    if (mtp_candidate_fold) { mtp_candidate_fold->synchronize_noexcept(); }
 }
 
 bool ProgramImplCore::can_admit_lane(std::uint32_t lane, const RequestPlan& plan) const noexcept {
@@ -793,13 +859,13 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
                                            request_plan.backend_kv_page_entitlement);
             decoder->linear_attention.copy_slot(
                 LinearStateSlots::rewrite_checkpoint_state_slot(sequence.lane, max_concurrency),
-                LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                sequence.linear_state_slot,
                 device.stream);
             for (auto& peer : peers) {
                 const ScopedDevice scope(peer->device.device);
                 peer->decoder->linear_attention.copy_slot(
                     LinearStateSlots::rewrite_checkpoint_state_slot(sequence.lane, max_concurrency),
-                    LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+                    sequence.linear_state_slot,
                     peer->device.stream);
             }
             if (base == prompt_tokens) { copy_tail(sequence, sequence.rewrite_checkpoint_hidden); }
@@ -832,11 +898,16 @@ runtime::PrefillStepResult ProgramImplCore::start_prefill_lane(std::uint32_t lan
             const std::array<int, 2> span{static_cast<int>(query.begin),
                                           static_cast<int>(query.begin + query.count)};
             const auto configure = [&](qwen3_6::PagedKVCache& cache, DeviceContext& ctx) {
+                const auto layers = static_cast<int>(cache.layers());
+                const auto first = static_cast<int>(sequence.lane) * layers;
                 if (!retain_query) {
-                    CUDA_CHECK(cudaMemsetAsync(cache.retrieval_query.data, 0, cache.retrieval_query.bytes(), ctx.stream));
-                    CUDA_CHECK(cudaMemsetAsync(cache.retrieval_counts.data, 0, cache.retrieval_counts.bytes(), ctx.stream));
+                    const auto sums = cache.retrieval_query.slice(2, first, layers);
+                    const auto counts = cache.retrieval_counts.slice(0, first, layers);
+                    CUDA_CHECK(cudaMemsetAsync(sums.data, 0, sums.bytes(), ctx.stream));
+                    CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), ctx.stream));
                 }
-                CUDA_CHECK(cudaMemcpyAsync(cache.retrieval_span.data, span.data(), sizeof(span), cudaMemcpyHostToDevice, ctx.stream));
+                const auto lane_span = cache.retrieval_span.slice(1, static_cast<int>(sequence.lane), 1);
+                CUDA_CHECK(cudaMemcpyAsync(lane_span.data, span.data(), sizeof(span), cudaMemcpyHostToDevice, ctx.stream));
                 CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
             };
             configure(decoder->text_kv, device);
@@ -1007,7 +1078,7 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             throw std::logic_error("speculative pending row has an invalid committed prefix");
         }
         fold_rows[row] = ops::GdnReplayFoldRow{
-            .linear_state_slot = LinearStateSlots::current_state_slot(lane, max_concurrency),
+            .linear_state_slot = sequence.linear_state_slot,
             .commit_columns    = static_cast<std::int32_t>(committed),
         };
         const bool partial_terminal =
@@ -1018,39 +1089,38 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
     }
 
     const auto tail_started = Clock::now();
+    const bool use_candidate = mtp_candidate_fold && !cancelled[0] && !needs_hidden_correction;
+    const bool fold_in_place = !mtp_candidate_fold || needs_hidden_correction;
     try {
-        ops::gdn_replay_fold(*replay_records, decoder->linear_attention.all_layers_view(),
-                             std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
-                             device.stream);
-        // Every peer folds its own layer/head records using the same committed token prefix.
-        for (auto& peer : peers) {
-            if (!peer->replay_records) {
-                throw std::logic_error("peer speculative round has no ReplaySSM records");
+        if (fold_in_place) {
+            const auto committed = std::span(fold_rows).first(lanes.size());
+            ops::gdn_replay_fold(*replay_records, decoder->linear_attention.all_layers_view(),
+                                 committed, device.stream);
+            // Every peer folds its own layer/head records using the committed token prefix.
+            for (auto& peer : peers) {
+                if (!peer->replay_records) {
+                    throw std::logic_error("peer speculative round has no ReplaySSM records");
+                }
+                const ScopedDevice scope(peer->device.device);
+                ops::gdn_replay_fold(*peer->replay_records, peer->decoder->linear_attention.all_layers_view(),
+                                     committed, peer->device.stream);
             }
-            const ScopedDevice scope(peer->device.device);
-            ops::gdn_replay_fold(
-                *peer->replay_records, peer->decoder->linear_attention.all_layers_view(),
-                std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), lanes.size()),
-                peer->device.stream);
         }
 
         if (needs_hidden_correction) {
             const auto batch = static_cast<std::int32_t>(lanes.size());
             Tensor selector_tensor;
             Tensor hidden;
-            Tensor selected;
             Tensor destinations;
             if (speculative_backend == SpeculativeBackend::Mtp && io.mtp_decode) {
                 qwen3_6::MtpDecodeState& frame = *io.mtp_decode;
                 selector_tensor                = frame.current_extents.slice(0, 0, batch);
                 hidden                         = frame.target_hidden.slice(2, 0, batch);
-                selected     = frame.target_continuation_hidden.slice(1, 0, batch);
                 destinations = frame.lanes.slice(0, 0, batch);
             } else if (speculative_backend == SpeculativeBackend::DFlash && io.dflash_decode) {
                 qwen3_6::DFlashDecodeState& frame = *io.dflash_decode;
                 selector_tensor                   = frame.proposal_extents.slice(0, 0, batch);
                 hidden                            = frame.target_hidden.slice(2, 0, batch);
-                selected     = frame.target_continuation_hidden.slice(1, 0, batch);
                 destinations = frame.lanes.slice(0, 0, batch);
             } else {
                 throw std::logic_error("partial speculative commit has no target frame");
@@ -1058,9 +1128,8 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             CUDA_CHECK(cudaMemcpyAsync(selector_tensor.data, hidden_selectors.data(),
                                        lanes.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
                                        device.stream));
-            ops::speculative_select_accepted_hidden(hidden, selector_tensor, selected,
-                                                    device.stream);
-            ops::scatter(selected, destinations, tail_hidden_store, device.stream);
+            ops::speculative_select_accepted_hidden(hidden, selector_tensor, destinations,
+                                                     tail_hidden_store, device.stream);
         }
 
         if (speculative_backend == SpeculativeBackend::DFlash) {
@@ -1084,10 +1153,10 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
             }
         }
 
-        // Peer first, then rank 0 -- the same order every other tp2 handler uses, so that
-        // `clear_lane` below cannot release KV pages rank 1's fold still references.
-        for (auto& peer : peers) { peer->device.synchronize(); }
-        device.synchronize();
+        if (fold_in_place) {
+            for (auto& peer : peers) { peer->device.synchronize(); }
+            device.synchronize();
+        }
         work.reset();
         for (auto& peer : peers) { peer->work.reset(); }
     } catch (...) {
@@ -1116,6 +1185,12 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
 
             const PendingCandidate pending = request.pending;
             const std::uint32_t committed  = accepted_tokens[row];
+            if (use_candidate) {
+                // The decode schedule joins every candidate write before exposing the
+                // licensed output. A partial commit instead folded from this old slot.
+                sequence.linear_state_slot = sequence.linear_state_slot == 0
+                    ? LinearStateSlots::kMtpCandidateSlot : 0;
+            }
             const TokenId* token_base =
                 speculative_backend == SpeculativeBackend::Mtp
                     ? mtp_host_egress->licensed_tokens.data() + row * width
@@ -1132,6 +1207,28 @@ void ProgramImplCore::resolve_pending_batch(std::span<const std::uint32_t> lanes
                 if (terminal[row]) {
                     sequence.mtp_draft_count = 0;
                 } else {
+                    if (adaptive_mtp && committed == pending.produced &&
+                        mtp_host_ingress->current_extents[row] ==
+                            static_cast<std::int32_t>(request.mtp_draft_limit)) {
+                        const auto proposed = request.mtp_draft_limit;
+                        const auto accepted = committed - 1U;
+                        int& streak = request.mtp_acceptance_streak;
+                        if (accepted == proposed) {
+                            streak = std::max(streak, 0) + 1;
+                            if (streak == 3) {
+                                request.mtp_draft_limit = std::min(proposed + 1U, draft_window);
+                                streak = 0;
+                            }
+                        } else if (2 * accepted < proposed) {
+                            streak = std::min(streak, 0) - 1;
+                            if (streak == -2) {
+                                request.mtp_draft_limit = std::max(proposed - 1U, 1U);
+                                streak = 0;
+                            }
+                        } else {
+                            streak = 0;
+                        }
+                    }
                     const std::int32_t next  = mtp_host_egress->next_extents[row];
                     sequence.mtp_draft_count = static_cast<std::uint32_t>(next);
                     for (std::uint32_t step = 0; step < sequence.mtp_draft_count; ++step) {
@@ -1238,7 +1335,7 @@ PrefixCheckpoint ProgramImplCore::capture_prefix_checkpoint(SequenceState& seque
     const auto capture = [&](LinearAttentionStatePool& pool, DeviceContext& ctx) {
         const ScopedDevice scope(ctx.device);
         const auto size = pool.slot_bytes();
-        pool.export_slot(LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+        pool.export_slot(sequence.linear_state_slot,
                          std::span(checkpoint.image.get(), bytes).subspan(offset, size), ctx.stream);
         offset += size;
     };
@@ -1262,7 +1359,7 @@ void ProgramImplCore::restore_prefix_checkpoint(SequenceState& sequence, std::ui
         const ScopedDevice scope(ctx.device);
         const auto size = pool.slot_bytes();
         if (restore_linear_state) {
-            pool.import_slot(LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+            pool.import_slot(sequence.linear_state_slot,
                 std::span<const std::byte>(found->image.get(), prefix_checkpoint_bytes())
                     .subspan(offset, size), ctx.stream);
         }
@@ -1459,6 +1556,7 @@ void ProgramImplCore::clear_lane(SequenceState& sequence, RequestControl& reques
     request.exact_hit.reset();
     sequence.kv.reset();
     request.lifecycle           = Lifecycle::Empty;
+    sequence.linear_state_slot = static_cast<std::int32_t>(sequence.lane);
     sequence.execution_frontier = 0;
     sequence.ledger_frontier    = 0;
     sequence.ledger.clear();
@@ -1642,13 +1740,20 @@ void ProgramImplCore::unbind_sequence_kv(SequenceState& sequence) noexcept {
     sequence.kv->text.unbind_row();
 }
 
+std::uint32_t ProgramImplCore::ram_window_for(std::uint32_t occupied_context) const {
+    return ram_kv.resident_window(occupied_context, RamKvOptions::minimum_window(prefill_chunk, pipeline_chunks));
+}
+
 void ProgramImplCore::refresh_ram_kv(SequenceState& sequence, std::uint32_t frontier) {
-    if (ram_kv.gpu_tokens == 0 || frontier <= ram_kv.gpu_tokens) { return; }
+    if (ram_kv.gpu_tokens == 0 || frontier <= ram_window_for(frontier)) { return; }
     std::vector<double> combined(frontier / 128, 0);
     const auto score = [&](qwen3_6::PagedKVCache& cache, DeviceContext& ctx) {
         const ScopedDevice scope(ctx.device);
-        ops::kv_retrieval_scores(cache.retrieval_keys, cache.retrieval_query,
-            cache.retrieval_fallback, cache.retrieval_counts, frontier, cache.retrieval_scores, ctx.stream);
+        const auto layers = static_cast<int>(cache.layers());
+        const auto first = static_cast<int>(sequence.lane) * layers;
+        ops::kv_retrieval_scores(cache.retrieval_keys.slice(3, first, layers),
+            cache.retrieval_query.slice(2, first, layers), cache.retrieval_fallback.slice(2, first, layers),
+            cache.retrieval_counts.slice(0, first, layers), frontier, cache.retrieval_scores, ctx.stream);
         std::vector<float> scores(combined.size());
         CUDA_CHECK(cudaMemcpyAsync(scores.data(), cache.retrieval_scores.data,
             scores.size() * sizeof(float), cudaMemcpyDeviceToHost, ctx.stream));
@@ -1680,6 +1785,20 @@ void ProgramImplCore::materialize_sequence_kv(SequenceState& sequence, std::uint
     }
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV materialization requested without an allocation");
+    }
+    if (ram_kv.gpu_tokens != 0) {
+        const auto pages = ram_window_for(main_tokens) / kPagedKVPageSize;
+        sequence.kv->text.set_ram_resident_limit(pages);
+        for (auto& peer : peers) {
+            sequence.kv->text_peers[peer->rank - 1]->set_ram_resident_limit(pages);
+        }
+        if (sequence.kv->backend && backend_tokens != 0) {
+            const auto limit = std::min(pages + 1U, sequence.kv->backend->page_entitlement());
+            sequence.kv->backend->set_ram_resident_limit(limit);
+            for (auto& peer : peers) {
+                sequence.kv->backend_peers[peer->rank - 1]->set_ram_resident_limit(limit);
+            }
+        }
     }
     if (ram_kv.gpu_tokens != 0 || main_tokens > sequence.kv->text.mapped_token_capacity()) {
         sequence.kv->text.materialize_tokens(std::min(capacity,
@@ -1780,11 +1899,11 @@ void ProgramImplCore::set_peer_i32(Tensor& tensor, std::int32_t value, DeviceCon
 
 void ProgramImplCore::ordered_reset(SequenceState& sequence) {
     decoder->linear_attention.zero_slot(
-        LinearStateSlots::current_state_slot(sequence.lane, max_concurrency), device.stream);
+        sequence.linear_state_slot, device.stream);
     for (auto& peer : peers) {
         const ScopedDevice scope(peer->device.device);
         peer->decoder->linear_attention.zero_slot(
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+            sequence.linear_state_slot,
             peer->device.stream);
         peer->work.reset();
         set_peer_i32(peer->io.pos, 0, peer->device);
@@ -1799,6 +1918,14 @@ void ProgramImplCore::ordered_reset(SequenceState& sequence) {
     sequence.text_kv_valid           = 0;
     sequence.mtp_kv_valid            = 0;
     sequence.dflash_context_frontier = 0;
+}
+
+schedule::ExecutionCore ProgramImplCore::execution_core() {
+    return {device, model, work, decoder->linear_attention,
+            replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
+            proposal_head, rope_frequency, peer_views(), pipeline_view(),
+            pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr,
+            volta_long_attention, residual_projection};
 }
 
 void ProgramImplCore::prepare_graphs() {
@@ -1851,11 +1978,11 @@ void ProgramImplCore::prepare_graphs() {
             if (pool.ram_enabled()) {
                 std::vector<std::int32_t> indices(pool.logical_page_capacity());
                 for (std::size_t p = 0; p < indices.size(); ++p) {
-                    indices[p] = static_cast<std::int32_t>(p % pool.page_group_count());
+                    indices[p] = static_cast<std::int32_t>(p % (pool.page_group_count() / max_concurrency));
                 }
-                CUDA_CHECK(cudaMemcpyAsync(pool.read_indices().data, indices.data(),
+                CUDA_CHECK(cudaMemcpyAsync(pool.read_indices().slice(1, static_cast<int>(row), 1).data, indices.data(),
                                            indices.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpyAsync(pool.read_tables().data, repeated.data(),
+                CUDA_CHECK(cudaMemcpyAsync(pool.read_tables().slice(1, static_cast<int>(row), 1).data, repeated.data(),
                                            repeated.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
             }
         }
@@ -2048,6 +2175,7 @@ void ProgramImplCore::prepare_graphs() {
                 mtp_host_ingress->remaining_budgets[row] =
                     checked_i32(capacity, "graph representative MTP budget");
                 mtp_host_ingress->current_extents[row] = static_cast<std::int32_t>(extent);
+                mtp_host_ingress->next_draft_limits[row] = static_cast<std::int32_t>(draft_window);
                 mtp_host_ingress->target_valid_columns[row] =
                     static_cast<std::int32_t>(extent + 1U);
                 for (std::uint32_t step = 0; step < draft_window; ++step) {
@@ -2061,6 +2189,7 @@ void ProgramImplCore::prepare_graphs() {
                 mtp_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
                 mtp_host_ingress->mtp_kv_table_rows[row]  = static_cast<std::int32_t>(row);
                 mtp_host_ingress->lanes[row]              = static_cast<std::int32_t>(row);
+                mtp_host_ingress->linear_state_slots[row] = static_cast<std::int32_t>(row);
                 mtp_host_ingress->rope_deltas[row]        = 0;
                 mtp_host_ingress->sampling[row]           = {};
             }
@@ -2088,20 +2217,6 @@ void ProgramImplCore::prepare_graphs() {
             publish_peer_ordinary_ingress();
         }
     };
-    const auto execution_core = [&] {
-        return schedule::ExecutionCore{device,
-                                       model,
-                                       work,
-                                       decoder->linear_attention,
-                                       replay_records ? &*replay_records : nullptr,
-                                       io,
-                                       prefill_hidden,
-                                       prefill_chunk,
-                                       proposal_head,
-                                       rope_frequency,
-                                       peer_views(), pipeline_view(), pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr, volta_long_attention};
-    };
-
     if (speculative_backend == SpeculativeBackend::None) {
         const auto ordinary_profiles = ordinary_graph_profiles(capacity);
         validate_graph_profiles(ordinary_profiles, capacity - 1, "ordinary");
@@ -2163,6 +2278,8 @@ void ProgramImplCore::prepare_graphs() {
         schedule::MtpBatchContext mtp_state{
             execution_core(),  decoder->text_kv, *decoder->mtp_cache(), *io.mtp_decode,
             *mtp_host_ingress, *mtp_host_egress, tail_hidden_store};
+        mtp_state.single_request_engine = max_concurrency == 1;
+        if (mtp_candidate_fold) { mtp_state.candidate_streams = mtp_candidate_fold->views(); }
         const GraphExecutionProfile code_warm = planned_profiles.front();
         // Greedy verification exchanges shard winners; sampling exchanges full logits. Warm
         // both topologies, including TP2 batch-shape module selection, before capturing either.
@@ -2383,7 +2500,7 @@ void ProgramImplCore::publish_peer_token_counts(const SequenceState& sequence) {
     const Tensor target = token_counts_lane(peer->token_counts, sequence.lane);
     // The one increment rank 0 performs and rank 1 does not: prefill's bonus token is sampled on
     // rank 0 alone (the output head is vocabulary-split and sampling belongs to rank 0).
-    // Every later increment is performed by `speculative_accept_greedy_drafts`, which the MTP
+    // Every later increment is performed by `speculative_accept_drafts`, which the MTP
     // round runs on BOTH devices over bit-identical inputs, so one copy here is what makes the
     // two counter lanes agree at every point either is read.
     //
@@ -2473,13 +2590,12 @@ void ProgramImplCore::check_peer_mtp_egress(std::size_t rows) {
                 peer_egress.licensed_tokens[index] != mtp_host_egress->licensed_tokens[index] ? 1U
                                                                                               : 0U;
         }
-        // `next_drafts` is deliberately NOT compared: the proposal head is vocabulary-split, so
-        // TextContext::mtp_propose_batch's tp2 overload gathers both halves and writes ONE argmax
-        // -- rank 0's. Rank 1's next_drafts region is never written (it reads back as zeros) and
-        // is not part of its egress; next round's drafts reach rank 1 through the pinned MTP
-        // ingress record, not through its own egress. Measured while writing this check: with the
-        // field included, 34 of 36 rounds reported exactly `next_extents` (3) mismatches each and
-        // the other two (extent 0) reported none -- 102 in total, and zero in every other field.
+        const auto next = std::clamp(mtp_host_egress->next_extents[row], 0,
+                                     static_cast<std::int32_t>(draft_window));
+        for (int step = 0; step < next; ++step) {
+            const auto index = static_cast<std::size_t>(step) * max_concurrency + row;
+            mismatches += peer_egress.next_drafts[index] != mtp_host_egress->next_drafts[index] ? 1U : 0U;
+        }
     }
     peer_egress_rounds += 1;
     peer_egress_mismatches += mismatches;
@@ -2496,6 +2612,8 @@ void ProgramImplCore::install_sampling(SequenceState& sequence, RequestControl& 
         CUDA_CHECK(cudaMemsetAsync(peer_counts.data, 0, peer_counts.bytes(), peer->device.stream));
     }
     request.sampling_host     = config;
+    request.mtp_draft_limit   = draft_window;
+    request.mtp_acceptance_streak = 0;
     request.speculative_stats = SpeculativeStats{
         .backend               = speculative_backend,
         .enabled               = speculative_backend != SpeculativeBackend::None,
@@ -2641,6 +2759,19 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
     std::uint32_t processed_prompt_tokens = 0;
     const auto started                    = Clock::now();
     try {
+        if (ram_kv.gpu_tokens != 0 && max_concurrency > 1) {
+            set_device_i32(io.text_kv_table_row, sequence.kv->text.bound_row());
+            if (sequence.kv->backend) {
+                set_device_i32(io.backend_kv_table_row, sequence.kv->backend->bound_row());
+            }
+            for (auto& peer : peers) {
+                set_peer_i32(peer->io.text_kv_table_row,
+                             sequence.kv->text_peers[peer->rank - 1]->bound_row(), peer->device);
+                if (const auto& backend = sequence.kv->backend_peers[peer->rank - 1]) {
+                    set_peer_i32(peer->io.backend_kv_table_row, backend->bound_row(), peer->device);
+                }
+            }
+        }
         if (ram_kv.gpu_tokens != 0 && staged.cursor < staged.prompt_tokens) {
             if (staged.cursor >= sequence.ram_rank_frontier + 8192) {
                 refresh_ram_kv(sequence, staged.cursor);
@@ -2661,9 +2792,7 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             materialize_sequence_kv(sequence, end, backend_end);
         }
         schedule::PrefillContext schedule_state{
-            {device, model, work, decoder->linear_attention,
-             replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, rope_frequency, peer_views(), pipeline_view(), pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr, volta_long_attention},
+            execution_core(),
             text_kv_view(sequence),
             mtp_kv_view(sequence),
             mtp_kv_views_peer(sequence),
@@ -2674,11 +2803,12 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
             static_cast<const ops::SamplingConfig*>(
                 sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1).data),
             &sequence.rewrite_checkpoint_hidden,
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+            sequence.linear_state_slot,
             LinearStateSlots::rewrite_checkpoint_state_slot(sequence.lane, max_concurrency),
             staged.initial_mtp_extent,
             dflash_host_ingress,
             sequence.rope_delta};
+        schedule_state.retrieval_lane = static_cast<std::int32_t>(sequence.lane);
 
         if (staged.mtp_bridge == MtpBridgeMode::BeforeSuffix) {
             if (staged.cursor != staged.base || staged.base == 0 ||
@@ -2745,19 +2875,22 @@ runtime::PrefillStepResult ProgramImplCore::advance_prefill(SequenceState& seque
                     : std::nullopt;
             // Capture Q once on the final suffix, then replay from the SAME recurrent state
             // with query-selected history. The preview does not sample or publish tokens.
-            if (ram_kv.gpu_tokens != 0 && final_candidate && staged.cursor > ram_kv.gpu_tokens) {
+            if (ram_kv.gpu_tokens != 0 && final_candidate && staged.cursor > ram_window_for(staged.cursor)) {
+                const auto current = sequence.linear_state_slot;
+                const auto preview = LinearStateSlots::state_slot_count(max_concurrency);
                 const auto copy_state = [&](bool restore) {
                     const auto copy = [&](qwen3_6::DecoderState& state, DeviceContext& ctx) {
                         const ScopedDevice scope(ctx.device);
-                        state.linear_attention.copy_slot(restore ? 2 : 0, restore ? 0 : 2, ctx.stream);
+                        state.linear_attention.copy_slot(restore ? preview : current,
+                                                         restore ? current : preview, ctx.stream);
                     };
                     copy(*decoder, device);
                     for (auto& peer : peers) { copy(*peer->decoder, peer->device); }
                 };
                 copy_state(false);
-                const auto preview = schedule::prefill_text_chunk(schedule_state,
+                const auto preview_result = schedule::prefill_text_chunk(schedule_state,
                     staged.prompt.token_ids, nominal, std::nullopt, false);
-                if (preview.processed_tokens != nominal) {
+                if (preview_result.processed_tokens != nominal) {
                     throw std::logic_error("RAM KV query preview did not complete the suffix");
                 }
                 copy_state(true);
@@ -2981,14 +3114,13 @@ ProgramImplCore::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             ordinary_host_ingress->text_kv_table_rows[row] = sequence.kv->text.bound_row();
             ordinary_host_ingress->lanes[row]    = static_cast<std::int32_t>(sequence.lane);
             ordinary_host_ingress->sampling[row] = request.sampling_host;
+            ordinary_host_ingress->sampling[row].forced_token_plus_one = budgets[row].forced_token + 1;
             materialize_sequence_kv(sequence, frontier + 1, 0);
         }
         publish_peer_ordinary_ingress();
 
         schedule::OrdinaryBatchContext schedule_state{
-            {device, model, work, decoder->linear_attention,
-             replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, rope_frequency, peer_views(), pipeline_view(), pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr, volta_long_attention},
+            execution_core(),
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -3061,17 +3193,13 @@ void ProgramImplCore::finish_exact_hit(SequenceState& sequence, RequestControl& 
             set_peer_i32(peer->io.rope_delta, sequence.rope_delta, peer->device);
         }
         schedule::PrefillContext context{
-            {device, model, work, decoder->linear_attention,
-             replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-             proposal_head, rope_frequency, peer_views(), pipeline_view(),
-             pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr,
-             volta_long_attention},
+            execution_core(),
             text_kv_view(sequence), mtp_kv_view(sequence), mtp_kv_views_peer(sequence),
             decoder->text_kv, decoder->mtp_cache(), nullptr, frontier,
             static_cast<const ops::SamplingConfig*>(
                 sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1).data),
             &sequence.rewrite_checkpoint_hidden,
-            LinearStateSlots::current_state_slot(sequence.lane, max_concurrency),
+            sequence.linear_state_slot,
             LinearStateSlots::rewrite_checkpoint_state_slot(sequence.lane, max_concurrency),
             extent, nullptr, sequence.rope_delta};
         Tensor anchor = io.mtp->target_input_ids.slice(0, 0, 1);
@@ -3139,13 +3267,21 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 return !(requests[lane].sampling_host.temperature > 0.0F);
             });
         DecodeGraphExecutable* executable = nullptr;
+        std::uint32_t proposal_window = adaptive_mtp ? 1U : draft_window;
+        for (const auto lane : lanes) {
+            proposal_window = std::max(proposal_window, requests[lane].mtp_draft_limit);
+        }
+        const DecodeGraphProfile* graph_profile = nullptr;
         schedule::MtpGqaEnvelopes envelopes =
             mtp_gqa_envelopes(maximum_frontier, draft_window, capacity);
         if (use_cuda_graph) {
             DecodeGraphProfile& profile =
                 select_graph_profile(mtp_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "MTP batch", greedy_target);
-            executable = &install_graph_profile(mtp_graphs, profile, "MTP batch");
+            graph_profile = &profile;
+            if (proposal_window == draft_window) {
+                executable = &install_graph_profile(mtp_graphs, profile, "MTP batch");
+            }
             envelopes  = mtp_gqa_envelopes(profile.max_execution_frontier, draft_window, capacity);
         }
 
@@ -3157,13 +3293,14 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                     ? budgets[row].generated_tokens_remaining - 1
                                                     : 0;
             const std::uint32_t extent =
-                std::min({sequence.mtp_draft_count, draft_window, max_by_budget,
+                std::min({sequence.mtp_draft_count, request.mtp_draft_limit, max_by_budget,
                           capacity - sequence.execution_frontier - 1});
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
             mtp_host_ingress->base_frontiers[row] = checked_i32(frontier, "MTP batch frontier");
             mtp_host_ingress->remaining_budgets[row] =
                 checked_i32(budgets[row].generated_tokens_remaining, "MTP batch remaining budget");
             mtp_host_ingress->current_extents[row]      = static_cast<std::int32_t>(extent);
+            mtp_host_ingress->next_draft_limits[row] = static_cast<std::int32_t>(request.mtp_draft_limit);
             mtp_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1);
             for (std::uint32_t j = 0; j < draft_window; ++j) {
                 mtp_host_ingress->current_drafts[row * draft_window + j] =
@@ -3177,18 +3314,16 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             mtp_host_ingress->text_kv_table_rows[row] = sequence.kv->text.bound_row();
             mtp_host_ingress->mtp_kv_table_rows[row]  = sequence.kv->backend->bound_row();
             mtp_host_ingress->lanes[row]              = static_cast<std::int32_t>(sequence.lane);
+            mtp_host_ingress->linear_state_slots[row] = sequence.linear_state_slot;
             mtp_host_ingress->rope_deltas[row]        = sequence.rope_delta;
             mtp_host_ingress->sampling[row]           = request.sampling_host;
+            mtp_host_ingress->sampling[row].forced_token_plus_one = budgets[row].forced_token + 1;
             materialize_sequence_kv(sequence, frontier + extent + 1,
                                     std::min(capacity, frontier + extent + draft_window));
         }
         publish_peer_mtp_ingress(lanes);
 
-        schedule::MtpBatchContext schedule_state{{device, model, work, decoder->linear_attention,
-                                                  replay_records ? &*replay_records : nullptr, io,
-                                                  prefill_hidden, prefill_chunk, proposal_head,
-                                                  rope_frequency,
-                                                  peer_views(), pipeline_view(), pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr, volta_long_attention},
+        schedule::MtpBatchContext schedule_state{execution_core(),
                                                  decoder->text_kv,
                                                  *decoder->mtp_cache(),
                                                  *io.mtp_decode,
@@ -3197,6 +3332,23 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                                  tail_hidden_store,
                                                  greedy_target};
 
+        schedule_state.single_request_engine = max_concurrency == 1;
+        schedule_state.proposal_window = proposal_window;
+        if (mtp_candidate_fold) { schedule_state.candidate_streams = mtp_candidate_fold->views(); }
+        if (graph_profile != nullptr && proposal_window < draft_window) {
+            const auto index = static_cast<std::size_t>(graph_profile - mtp_graphs.profiles.data());
+            const auto key = std::pair{index, proposal_window};
+            if (adaptive_mtp_graph_key != key) {
+                DecodeGraphDefinition definition;
+                schedule::capture_mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
+                                                   draft_window, envelopes, definition);
+                adaptive_mtp_graph.reset();
+                adaptive_mtp_graph_key.reset();
+                adaptive_mtp_graph.instantiate(definition);
+                adaptive_mtp_graph_key = key;
+            }
+            executable = &adaptive_mtp_graph;
+        }
         mark_workspace_usage(workspace_plan.mtp_round);
         schedule::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                    draft_window, envelopes, executable);
@@ -3218,7 +3370,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             const std::int32_t next_i     = mtp_host_egress->next_extents[row];
             if (count_i <= 0 || count_i > static_cast<std::int32_t>(width) || accepted_i < 0 ||
                 accepted_i + 1 != count_i || next_i < 0 ||
-                next_i > static_cast<std::int32_t>(draft_window) ||
+                next_i > mtp_host_ingress->next_draft_limits[row] ||
                 static_cast<std::uint32_t>(count_i) > budgets[row].generated_tokens_remaining ||
                 static_cast<std::uint64_t>(base_E) + static_cast<std::uint32_t>(count_i) >
                     capacity) {
@@ -3262,6 +3414,7 @@ ProgramImplCore::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             for (auto& peer : peers) { peer->device.synchronize(); }
             device.synchronize();
         } catch (...) {}
+        if (mtp_candidate_fold) { mtp_candidate_fold->synchronize_noexcept(); }
         for (const std::uint32_t lane : lanes) {
             if (lane < max_concurrency) { clear_lane(sequences[lane], requests[lane]); }
         }
@@ -3358,16 +3511,13 @@ ProgramImplCore::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 sequence.kv->backend ? sequence.kv->backend->bound_row() : 0;
             dflash_host_ingress->lanes[row]    = static_cast<std::int32_t>(sequence.lane);
             dflash_host_ingress->sampling[row] = request.sampling_host;
+            dflash_host_ingress->sampling[row].forced_token_plus_one = budgets[row].forced_token + 1;
             materialize_sequence_kv(sequence, frontier + extent + 1U,
                                      sequence.kv->backend ? frontier : 0U);
         }
 
         publish_peer_dflash_ingress(lanes);
-        schedule::DFlashBatchContext schedule_state{{device, model, work, decoder->linear_attention,
-                                                     replay_records ? &*replay_records : nullptr,
-                                                     io, prefill_hidden, prefill_chunk,
-                                                     proposal_head, rope_frequency,
-                                                     peer_views(), pipeline_view(), pipeline_upload ? static_cast<TokenId*>(pipeline_upload->data()) : nullptr, volta_long_attention},
+        schedule::DFlashBatchContext schedule_state{execution_core(),
                                                     decoder->text_kv,
                                                     *dflash,
                                                     *io.dflash_decode,
@@ -3522,7 +3672,7 @@ MemorySummary ProgramImplCore::memory_summary() const noexcept {
     if (ram_kv.gpu_tokens != 0) {
         out.ram_kv_archive_bytes = decoder->text_kv.pool().ram_archive_bytes();
         if (decoder->mtp_cache()) { out.ram_kv_archive_bytes += decoder->mtp_cache()->pool().ram_archive_bytes(); }
-        out.ram_kv_archive_bytes *= device_count;
+        out.ram_kv_archive_bytes *= device_count * max_concurrency;
         for (const auto& sequence : sequences) {
             if (!sequence.kv) { continue; }
             out.ram_kv_transfer_bytes += sequence.kv->text.ram_transfer_bytes();

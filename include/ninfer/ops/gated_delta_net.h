@@ -106,7 +106,8 @@ void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tenso
 /**
  * Optional closed gated-normalization epilogue for replay recording. It consumes the public
  * BF16 readout and applies gated_rmsnorm with BF16 weight [128] and same-shaped BF16 z.
- * out is BF16 or its BF16-rounded FP16 image. completion_counts is device I32 [12,B], initialized to
+ * out is BF16 or its BF16-rounded FP16 image. B=8, T=5 also admits FP16 [16,40,96] in K16 order.
+ * completion_counts is device I32 [12,B], initialized to
  * zero once before first use. Calls sharing these counters must be stream-ordered, including
  * Graph replays; every completed call restores all counters to zero. It is private synchronization
  * storage, never model state, and may not overlap any input, readout, record or normalized output.
@@ -119,6 +120,8 @@ struct GdnReplayGatedNorm {
     float eps;
     Tensor out;
     Tensor completion_counts;
+    // Optional FP32 [2,Hq,T,B] scratch for shared Q/K inverse norms.
+    Tensor query_key_inverse{};
 };
 
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,

@@ -31,7 +31,12 @@ void launch_q4_volta_mma(const Tensor& x, const Weight& w, Tensor& out, Workspac
 // companion kernel wastes its A rows on. No split-K workspace: the CTA's warps split K and
 // reduce in shared memory, so this fits a plain launcher signature.
 void launch_q4_volta_qpn(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream,
-                         std::int32_t weight_row_offset = 0);
+                         std::int32_t weight_row_offset = 0, WorkspaceArena* workspace = nullptr);
+void q4_prepack_proposal_sm70(Weight& weight, cudaStream_t stream = nullptr);
+[[nodiscard]] inline std::size_t q4_qpn_input_image_bytes(int n, int k, int tokens) noexcept {
+    return n == 32768 && k == 5120 && tokens >= 1 && tokens <= 8
+        ? static_cast<std::size_t>(k) * tokens * sizeof(std::uint16_t) : 0;
+}
 [[nodiscard]] bool q4_volta_qpn_supported(std::int32_t n, std::int32_t k,
                                           std::int32_t t) noexcept;
 

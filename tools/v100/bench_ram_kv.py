@@ -54,7 +54,9 @@ def main():
     parser.add_argument("--weights", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--window", type=int, default=0)
+    parser.add_argument("--window", type=int, default=0, help="per-request GPU window cap; 0 disables RAM-KV")
+    parser.add_argument("--ratio", type=float, default=1.0,
+                        help="context tokens per resident GPU token; 1 reproduces the fixed-window controls")
     parser.add_argument("--ram-budget-bytes", type=int, default=32000000000,
                         help="maximum packed RAM archive across ranks; default 32 GB")
     parser.add_argument("--process-memory-limit-bytes", type=int, default=32000000000,
@@ -80,6 +82,7 @@ def main():
                "--log-stats-interval-ms", "1000", "--request-log-jsonl", str(request_log)]
     if args.window:
         command += ["--ram-kv-window", str(args.window),
+                    "--ram-kv-ratio", str(args.ratio),
                     "--ram-kv-budget-bytes", str(args.ram_budget_bytes)]
     if args.draft_tokens:
         command += ["--spec", "mtp", "--draft-tokens", str(args.draft_tokens), "--lm-head-draft"]
@@ -90,7 +93,8 @@ def main():
               "-p", f"MemoryMax={args.process_memory_limit_bytes}", "-p", "MemorySwapMax=0", *command]
     report = {"engine": "NInfer public Engine / native RAM-KV", "weights": str(args.weights),
               "capacity": fixture["capacity"], "window": args.window,
-              "approximate": bool(args.window and args.window < fixture["capacity"]),
+              "ram_kv_ratio": args.ratio if args.window else None,
+              "approximate": bool(args.window and (args.window < fixture["capacity"] or args.ratio > 1)),
               "policy": "Q/K cosine mean-128, sink512, recent4096, refresh8192, final query replay" if args.window else "full history",
               "pp": args.pp, "pipeline_chunks": args.pipeline_chunks if args.pp == 2 else 1,
               "command": command, "ram_budget_bytes": args.ram_budget_bytes,

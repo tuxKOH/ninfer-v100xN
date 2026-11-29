@@ -9,6 +9,7 @@
 
 int main(int argc, char** argv) {
     const bool image_only = argc == 2 && std::string_view(argv[1]) == "--fp16-image-only";
+    const bool w8_only = argc == 2 && std::string_view(argv[1]) == "--w8-only";
 #ifndef NINFER_VOLTA_BUILD
     return 77;
 #else
@@ -19,6 +20,12 @@ int main(int argc, char** argv) {
     try {
         constexpr std::array<std::int32_t, 5> tokens{1, 4, 33, 128, 2560};
         int failures = 0;
+        if (!image_only && devices >= 4) {
+            const Profile w8{QType::W8G32_F16S, 8704, 5120, 4352, 2071U, ActivationCompute::A16};
+            const std::array<std::int32_t, 1> widths{1};
+            failures += run_column_parallel_profile("TP4 W8 SwiGLU", w8, widths, true);
+        }
+        if (w8_only) return devices < 4 ? 77 : (failures ? 1 : 0);
         // Evaluate the complete SwiGLU formula from the original portable codes/scales.
         // Both arithmetic profiles exercise the paired quarter-shard production route.
         constexpr std::array<std::int32_t, 6> verifier{1, 4, 5, 6, 7, 8};

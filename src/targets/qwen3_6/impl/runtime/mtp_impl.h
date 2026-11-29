@@ -2,8 +2,10 @@
 #include "targets/qwen3_6/impl/runtime/schedule.h"
 
 #include "ninfer/ops/mtp_round.h"
+#include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/scatter.h"
 #include "ninfer/ops/scalar.h"
+#include "targets/qwen3_6/impl/runtime/linear_state_slots.h"
 
 #include <cuda_runtime.h>
 
@@ -22,19 +24,20 @@ struct MtpRoundView {
     Tensor frontiers;
     Tensor budgets;
     Tensor current_extents;
+    Tensor draft_limits;
     Tensor target_valid;
     Tensor current_drafts;
     Tensor target_rope;
     Tensor text_rows;
     Tensor mtp_rows;
     Tensor lanes;
+    Tensor linear_state_slots;
     Tensor rope_deltas;
     Tensor verify_ids;
     Tensor target_positions;
     Tensor target_tokens;
     Tensor target_logits;
     Tensor target_hidden;
-    Tensor selected_hidden;
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted;
@@ -56,19 +59,20 @@ MtpRoundView slice_mtp_frame(qwen3_6::MtpDecodeState& frame, std::int32_t batch_
     out.frontiers         = frame.base_frontiers.slice(0, 0, batch_size);
     out.budgets           = frame.remaining_budgets.slice(0, 0, batch_size);
     out.current_extents   = frame.current_extents.slice(0, 0, batch_size);
+    out.draft_limits      = frame.next_draft_limits.slice(0, 0, batch_size);
     out.target_valid      = frame.target_valid_columns.slice(0, 0, batch_size);
     out.current_drafts    = frame.current_drafts.slice(1, 0, batch_size);
     out.target_rope       = frame.target_rope_positions.slice(1, 0, batch_size);
     out.text_rows         = frame.text_kv_table_rows.slice(0, 0, batch_size);
     out.mtp_rows          = frame.mtp_kv_table_rows.slice(0, 0, batch_size);
     out.lanes             = frame.lanes.slice(0, 0, batch_size);
+    out.linear_state_slots = frame.linear_state_slots.slice(0, 0, batch_size);
     out.rope_deltas       = frame.rope_deltas.slice(0, 0, batch_size);
     out.verify_ids        = frame.verify_ids.slice(1, 0, batch_size);
     out.target_positions  = frame.target_positions.slice(1, 0, batch_size);
     out.target_tokens     = frame.target_argmax.slice(1, 0, batch_size);
     out.target_logits     = frame.target_logits.slice(2, 0, batch_size);
     out.target_hidden     = frame.target_hidden.slice(2, 0, batch_size);
-    out.selected_hidden   = frame.target_continuation_hidden.slice(1, 0, batch_size);
     out.licensed_tokens   = frame.licensed_tokens.slice(1, 0, batch_size);
     out.licensed_counts   = frame.licensed_counts.slice(0, 0, batch_size);
     out.accepted          = frame.accepted_drafts.slice(0, 0, batch_size);
@@ -93,6 +97,7 @@ TargetVerifyFrameView verify_view(const MtpRoundView& v, const GdnReplayRecords*
         .valid_columns   = v.target_valid,
         .kv_table_rows   = v.text_rows,
         .lanes           = v.lanes,
+        .linear_state_slots = v.linear_state_slots,
         .target_hidden   = v.target_hidden,
         .target_logits   = v.target_logits,
         .target_tokens   = v.target_tokens,
@@ -103,7 +108,6 @@ TargetVerifyFrameView verify_view(const MtpRoundView& v, const GdnReplayRecords*
         .licensed_tokens = v.licensed_tokens,
         .licensed_counts = v.licensed_counts,
         .accepted_drafts = v.accepted,
-        .selected_hidden = v.selected_hidden,
         .replay_records  = records,
         .sampling        = v.sampling,
     };
@@ -241,9 +245,10 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
 
 auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std::uint32_t k,
                            MtpGqaEnvelopes envelopes) {
-    return [&state, batch_size, k, envelopes] {
+    const auto proposal_window = state.proposal_window == 0 ? k : state.proposal_window;
+    return [&state, batch_size, k, proposal_window, envelopes] {
         if (batch_size <= 0 || batch_size > static_cast<std::int32_t>(kMaximumConcurrency) ||
-            k == 0 || k > kMtpDecodeMaximumDrafts) {
+            k == 0 || k > kMtpDecodeMaximumDrafts || proposal_window > k) {
             throw std::logic_error("MTP decode batch state is incomplete");
         }
 
@@ -271,6 +276,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                          &state.mtp_cache, std::span(tp).first(state.execution.peers.size()));
         card.set_pipeline(pipeline_execution(state.execution));
         card.set_volta_long_attention(state.execution.volta_long_attention);
+        card.set_residual_projection(state.execution.residual_projection);
 
         MtpRoundView v = slice_mtp_frame(frame, batch_size);
 
@@ -284,7 +290,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                  envelopes.target_verify, state.greedy_target);
 
             ops::mtp_prepare_next_round(v.verify_ids, v.anchors, v.accepted, v.frontiers,
-                                        v.budgets, v.licensed_counts, v.rope_deltas,
+                                        v.budgets, v.licensed_counts, v.rope_deltas, v.draft_limits,
                                         v.alignment_ids, v.next_extents, v.ar_positions,
                                         v.ar_rope_positions, v.ar_valid_columns,
                                         static_cast<std::int32_t>(state.text_cache.max_context()),
@@ -297,7 +303,7 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
 
             Tensor draft0 = v.next_drafts.slice(1, 0, 1).view({batch_size});
             card.mtp_propose_batch(v.ar_hidden, v.proposal_logits, draft0);
-            for (std::uint32_t step = 0; step + 1 < k; ++step) {
+            for (std::uint32_t step = 0; step + 1 < proposal_window; ++step) {
                 Tensor previous =
                     v.next_drafts.slice(1, static_cast<std::int32_t>(step), 1).view({batch_size});
                 Tensor next = v.next_drafts.slice(1, static_cast<std::int32_t>(step + 1), 1)
@@ -329,6 +335,10 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                     value.anchors, value.current_drafts, value.frontiers, value.current_extents,
                     value.verify_ids, value.target_positions, ec.dev[rank]->stream);
             });
+            const bool packet_argmax = state.single_request_engine && ec.device_count == 4 &&
+                (k == 4 || k == 5) && state.execution.volta_long_attention &&
+                state.execution.model.features.volta_fast_decode;
+            card.set_tp4_fast_greedy_mtp_verifier(packet_argmax && state.greedy_target);
             std::array<TargetVerifyFrameView, kMaximumExecutionDevices - 1> peer_frames{};
             for (int rank = 1; rank < ec.device_count; ++rank) {
                 peer_frames[rank - 1] = verify_view(views[rank], tp[rank - 1].replay_records);
@@ -337,31 +347,69 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                                  verify_view(v, state.execution.replay_records),
                                  std::span(peer_frames).first(state.execution.peers.size()),
                                  envelopes.target_verify, state.greedy_target);
+            if (!state.candidate_streams.empty()) {
+                for_each_rank(ec, [&](int rank) {
+                    const auto& value = views[rank];
+                    const auto& replay = state.candidate_streams[rank];
+                    const auto& pool = rank == 0 ? state.execution.linear_attention
+                        : *state.execution.peers[rank - 1].linear_attention;
+                    const auto& records = rank == 0 ? *state.execution.replay_records
+                        : *state.execution.peers[rank - 1].replay_records;
+                    CUDA_CHECK(cudaEventRecord(replay.inputs_ready, ec.dev[rank]->stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(replay.stream, replay.inputs_ready, 0));
+                    ops::gdn_replay_fold_candidate(records, pool.all_layers_view(),
+                        value.linear_state_slots, value.licensed_counts,
+                        LinearStateSlots::kMtpCandidateSlot, replay.stream);
+                    CUDA_CHECK(cudaEventRecord(replay.complete, replay.stream));
+                });
+            }
             for_each_rank(ec, [&](int rank) {
                 auto& value = views[rank];
                 ops::mtp_prepare_next_round(
                     value.verify_ids, value.anchors, value.accepted, value.frontiers, value.budgets,
-                    value.licensed_counts, value.rope_deltas, value.alignment_ids,
+                    value.licensed_counts, value.rope_deltas, value.draft_limits, value.alignment_ids,
                     value.next_extents, value.ar_positions, value.ar_rope_positions,
                     value.ar_valid_columns, static_cast<std::int32_t>(state.text_cache.max_context()),
                     ec.dev[rank]->stream);
             });
-            card.mtp_forward_decode_batch(
-                v.alignment_ids, field(&MtpRoundView::target_hidden),
-                field(&MtpRoundView::target_positions), field(&MtpRoundView::target_rope),
-                field(&MtpRoundView::licensed_counts), field(&MtpRoundView::mtp_rows),
-                envelopes.batch, field(&MtpRoundView::alignment_hidden));
-            for_each_rank(ec, [&](int rank) {
-                auto& value = views[rank];
-                ops::speculative_select_accepted_hidden(
-                    value.alignment_hidden, value.accepted, value.ar_hidden, ec.dev[rank]->stream);
-            });
-            const auto proposal_logits = field(&MtpRoundView::proposal_logits);
-            Tensor draft0 = v.next_drafts.slice(1, 0, 1).view({batch_size});
-            card.mtp_propose_batch(field(&MtpRoundView::ar_hidden), proposal_logits, draft0);
-            for (std::uint32_t step = 0; step + 1 < k; ++step) {
-                Tensor previous = v.next_drafts.slice(1, step, 1).view({1, batch_size});
-                Tensor next = v.next_drafts.slice(1, step + 1, 1).view({batch_size});
+            const auto selectors = field(&MtpRoundView::accepted);
+            if (ec.device_count == 4 && batch_size == 8 && k == 4 &&
+                state.execution.volta_long_attention) {
+                card.mtp_forward_decode_batch(
+                    field(&MtpRoundView::alignment_ids), field(&MtpRoundView::target_hidden),
+                    field(&MtpRoundView::target_positions), field(&MtpRoundView::target_rope),
+                    field(&MtpRoundView::licensed_counts), field(&MtpRoundView::mtp_rows),
+                    envelopes.batch, field(&MtpRoundView::ar_hidden),
+                    std::span(selectors).first(ec.device_count));
+            } else {
+                const auto visible = envelopes.batch.max_visible_keys;
+                const bool selected_attention = ec.device_count == 4 && batch_size == 1 && k == 4 &&
+                    state.execution.volta_long_attention && (visible <= 4096 || visible > 65536) &&
+                    state.mtp_cache.batch_layer_view(0).dtype == DType::I8;
+                card.mtp_forward_decode_batch(
+                    field(&MtpRoundView::alignment_ids), field(&MtpRoundView::target_hidden),
+                    field(&MtpRoundView::target_positions), field(&MtpRoundView::target_rope),
+                    field(&MtpRoundView::licensed_counts), field(&MtpRoundView::mtp_rows),
+                    envelopes.batch, field(&MtpRoundView::alignment_hidden), {},
+                    selected_attention ? std::span<const Tensor>(selectors).first(ec.device_count)
+                                       : std::span<const Tensor>{});
+                for_each_rank(ec, [&](int rank) {
+                    auto& value = views[rank];
+                    ops::speculative_select_accepted_hidden(
+                        value.alignment_hidden, value.accepted, value.ar_hidden,
+                        ec.dev[rank]->stream);
+                });
+            }
+            const auto drafts_at = [&](int step) {
+                return rank_views(state.execution, [&](int rank) {
+                    return views[rank].next_drafts.slice(1, step, 1).view({batch_size});
+                });
+            };
+            card.mtp_propose_batch(field(&MtpRoundView::ar_hidden), drafts_at(0), packet_argmax);
+            for (std::uint32_t step = 0; step + 1 < proposal_window; ++step) {
+                const auto previous = rank_views(state.execution, [&](int rank) {
+                    return views[rank].next_drafts.slice(1, step, 1).view({1, batch_size});
+                });
                 const auto positions = rank_views(state.execution, [&](int rank) {
                     return views[rank].ar_positions.slice(1, step, 1).view({1, batch_size});
                 });
@@ -377,7 +425,14 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                 card.mtp_forward_decode_batch(previous, hidden, positions, rope, valid,
                                               field(&MtpRoundView::mtp_rows),
                                               envelopes.ar[step], hidden);
-                card.mtp_propose_batch(field(&MtpRoundView::ar_hidden), proposal_logits, next);
+                card.mtp_propose_batch(field(&MtpRoundView::ar_hidden), drafts_at(step + 1),
+                                       packet_argmax);
+            }
+            if (!state.candidate_streams.empty()) {
+                for_each_rank(ec, [&](int rank) {
+                    CUDA_CHECK(cudaStreamWaitEvent(ec.dev[rank]->stream,
+                                                    state.candidate_streams[rank].complete, 0));
+                });
             }
         }
 

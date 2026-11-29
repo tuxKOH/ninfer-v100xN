@@ -62,6 +62,10 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                         cudaStream_t stream);
 
+void launch_replay_fold_candidate(const GdnReplayRecords& records,
+    LinearAttentionStateAllLayersView states, const Tensor& source_slot,
+    const Tensor& licensed_columns, std::int32_t alternate_slot, cudaStream_t stream);
+
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens);
 
 void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,

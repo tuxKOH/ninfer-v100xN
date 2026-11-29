@@ -103,6 +103,23 @@ void launch_recurrent_snapshot_fixed(const Tensor& q, const Tensor& k, const Ten
 }
 
 template <bool Masked>
+__global__ void prepare_replay_qk_inverse(const __nv_bfloat16* q, const __nv_bfloat16* k,
+    const int* valid_columns, float* output, int width) {
+    const int lane = threadIdx.x & 31;
+    const int index = blockIdx.x * 4 + threadIdx.x / 32;
+    const int token = index / 4 % width;
+    const int batch = index / (4 * width);
+    float qs = 0.0f, ks = 0.0f;
+    if (!Masked || token < valid_columns[batch]) {
+        const auto qr = load_raw_qk_lane(q + index * kStateDim, lane * kQkPerLane);
+        const auto kr = load_raw_qk_lane(k + index * kStateDim, lane * kQkPerLane);
+        qs = qk_inverse_norm(qr.value, lane);
+        ks = qk_inverse_norm(kr.value, lane);
+    }
+    if (lane == 0) { reinterpret_cast<float2*>(output)[index] = make_float2(qs, ks); }
+}
+
+template <bool Masked, int Dv = 2>
 void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tensor& v,
                                    const Tensor& g, const Tensor& beta, float scale,
                                    const Tensor& ssm_states, const Tensor& valid_columns,
@@ -111,7 +128,7 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
                                    cudaStream_t stream, const GdnReplayGatedNorm* norm = nullptr) {
     // Independent value columns retain the same per-column warp reduction.
     // The narrow record tile reduces live state and exposes twice as many CTAs.
-    constexpr int Dv = 2, Warps = 4;
+    constexpr int Warps = 4;
     const auto heads = head_map::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
                     static_cast<unsigned>(kStateDim / (Dv * Warps)));
@@ -137,44 +154,99 @@ void launch_recurrent_record_fixed(const Tensor& q, const Tensor& k, const Tenso
         scale,
     };
     if (norm != nullptr) {
-        const auto launch = [&]<bool Fp16Image>() {
-            recurrent_record_norm_kernel<Masked, Fp16Image><<<grid, block, 0, stream>>>(
+        const auto launch = [&]<bool Fp16Image, bool SharedQkNorm, bool PackedImage = false,
+                                int CtaNormalizedWidth = 0>() {
+            recurrent_record_norm_kernel<Masked, Fp16Image, Dv, SharedQkNorm, PackedImage,
+                                         CtaNormalizedWidth>
+                <<<grid, block, 0, stream>>>(
                 access, static_cast<const __nv_bfloat162*>(norm->weight.data),
                 static_cast<const __nv_bfloat162*>(norm->z.data),
                 static_cast<RmsOutputPair<Fp16Image>*>(norm->out.data), norm->eps,
-                static_cast<unsigned*>(norm->completion_counts.data));
+                static_cast<unsigned*>(norm->completion_counts.data),
+                static_cast<const float*>(norm->query_key_inverse.data));
         };
-        if (norm->out.dtype == DType::FP16) launch.template operator()<true>();
-        else launch.template operator()<false>();
+        const auto output = [&]<bool SharedQkNorm>() {
+            if (norm->out.ne[0] == 16) {
+                launch.template operator()<true, SharedQkNorm, true>();
+            } else if (norm->out.dtype == DType::FP16) {
+                launch.template operator()<true, SharedQkNorm>();
+            } else {
+                launch.template operator()<false, SharedQkNorm>();
+            }
+        };
+#ifdef NINFER_VOLTA_BUILD
+        if (q.ne[1] == 4 && v.ne[1] == 12 && (q.ne[2] == 5 || q.ne[2] == 8) && q.ne[3] == 1 &&
+            norm->query_key_inverse.data == nullptr) {
+            const auto normalized = [&]<int Width>() {
+                if (norm->out.dtype == DType::FP16) {
+                    launch.template operator()<true, false, false, Width>();
+                } else {
+                    launch.template operator()<false, false, false, Width>();
+                }
+            };
+            if (q.ne[2] == 5) {
+                normalized.template operator()<5>();
+            } else {
+                normalized.template operator()<8>();
+            }
+        } else
+#endif
+        if (norm->query_key_inverse.data != nullptr) {
+            prepare_replay_qk_inverse<Masked><<<q.ne[2] * q.ne[3], 128, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+                static_cast<const int*>(valid_columns.data),
+                static_cast<float*>(norm->query_key_inverse.data), q.ne[2]);
+            output.template operator()<true>();
+        } else {
+            output.template operator()<false>();
+        }
     } else {
         recurrent_record_kernel<Masked, Dv, Warps><<<grid, block, 0, stream>>>(access);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Geometry>
+template <class Geometry, bool Candidate = false>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                              cudaStream_t stream) {
-    const FoldAccess<Geometry> access{
-        static_cast<const __nv_bfloat16*>(records.key.data),
-        static_cast<const __nv_bfloat16*>(records.value.data),
-        reinterpret_cast<const uint2*>(records.gate.data),
-        static_cast<const __nv_bfloat16*>(records.conv.data),
-        static_cast<float*>(states.recurrent_layer0.data),
-        static_cast<__nv_bfloat16*>(states.conv_layer0.data),
-        states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(float)),
-        states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
-        records.spec.record_capacity,
-        records.spec.width,
-        rows,
+                              cudaStream_t stream, const std::int32_t* source_slot = nullptr,
+                              const std::int32_t* licensed_columns = nullptr,
+                              std::int32_t alternate_slot = 0) {
+    const auto issue = [&]<int Dv>() {
+        using Access = FoldAccess<Geometry, Dv, Candidate>;
+        const Access access{
+            static_cast<const __nv_bfloat16*>(records.key.data),
+            static_cast<const __nv_bfloat16*>(records.value.data),
+            reinterpret_cast<const uint2*>(records.gate.data),
+            static_cast<const __nv_bfloat16*>(records.conv.data),
+            static_cast<float*>(states.recurrent_layer0.data),
+            static_cast<__nv_bfloat16*>(states.conv_layer0.data),
+            states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(float)),
+            states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
+            records.spec.record_capacity,
+            records.spec.width,
+            rows,
+            source_slot,
+            licensed_columns,
+            alternate_slot,
+        };
+        const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads),
+                        static_cast<unsigned>(active_rows),
+                        static_cast<unsigned>(Geometry::kLayers * Access::kTiles));
+        const dim3 block(kWarpSize, kNumWarps, 1);
+        recurrent_fold_kernel<Geometry, Dv, Candidate><<<grid, block, 0, stream>>>(access);
     };
-    const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads),
-                    static_cast<unsigned>(active_rows),
-                    static_cast<unsigned>(Geometry::kLayers * (kStateDim / kBlockDv)));
-    const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_fold_kernel<Geometry><<<grid, block, 0, stream>>>(access);
+    if constexpr (Geometry::kValueHeads == 12) {
+        // More state columns per warp amortize key normalization and the
+        // per-block metadata work at the wide TP4 commit frontier.
+        if (active_rows >= 4) {
+            issue.template operator()<8>();
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    issue.template operator()<kDvPerWarp>();
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -280,6 +352,24 @@ void launch_recurrent_record_norm(const Tensor& q, const Tensor& k, const Tensor
                                   const Tensor& initial_state_slots, Tensor& key_record,
                                   Tensor& value_record, Tensor& gate_record, Tensor& out,
                                   const GdnReplayGatedNorm& norm, cudaStream_t stream) {
+#ifdef NINFER_VOLTA_BUILD
+    if (v.ne[1] == 12 && q.ne[2] == 5 && q.ne[3] >= 4) {
+        const auto launch = [&]<bool Masked>() {
+            if (q.ne[3] >= 8) {
+                launch_recurrent_record_fixed<Masked, 8>(q, k, v, g, beta, scale, ssm_states,
+                    valid_columns, initial_state_slots, key_record, value_record, gate_record,
+                    out, stream, &norm);
+            } else {
+                launch_recurrent_record_fixed<Masked, 4>(q, k, v, g, beta, scale, ssm_states,
+                    valid_columns, initial_state_slots, key_record, value_record, gate_record,
+                    out, stream, &norm);
+            }
+        };
+        if (valid_columns.data == nullptr) { launch.template operator()<false>(); }
+        else { launch.template operator()<true>(); }
+        return;
+    }
+#endif
     if (valid_columns.data == nullptr) {
         launch_recurrent_record_fixed<false>(q, k, v, g, beta, scale, ssm_states, valid_columns,
                                              initial_state_slots, key_record, value_record,
@@ -307,6 +397,14 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
     NINFER_GDN_FOLD_GEOMETRIES(NINFER_GDN_FOLD_DISPATCH_ARM)
 #undef NINFER_GDN_FOLD_DISPATCH_ARM
     throw std::invalid_argument("GDN replay fold launcher received an unregistered geometry");
+}
+
+void launch_replay_fold_candidate(const GdnReplayRecords& records,
+    LinearAttentionStateAllLayersView states, const Tensor& source_slot,
+    const Tensor& licensed_columns, std::int32_t alternate_slot, cudaStream_t stream) {
+    launch_replay_fold_fixed<FoldGeometry48x12Tp4, true>(
+        records, states, {}, 1, stream, static_cast<const std::int32_t*>(source_slot.data),
+        static_cast<const std::int32_t*>(licensed_columns.data), alternate_slot);
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net

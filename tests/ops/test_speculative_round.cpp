@@ -124,7 +124,8 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
                         int token_domain, ops::SamplingConfig config,
                         const std::vector<std::int32_t>& initial_token_counts,
                         const AcceptExpected& expected, bool greedy_only = false,
-                        int current_extent = -1) {
+                        int current_extent = -1,
+                        const ops::SparseDraftDistribution& sparse_drafts = {}) {
     const int k              = static_cast<int>(drafts.size());
     DeviceBuffer d_targets   = to_device(target_tokens);
     DeviceBuffer d_logits    = to_device(logits_bits);
@@ -192,6 +193,7 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
         cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "greedy accept graph");
         for (int replay = 0; replay < 2; ++replay) {
             initialize(d_length, std::vector<std::int32_t>{initial_length});
+            d_counts.copy_from_host(initial_token_counts.data(), d_counts.bytes);
             cuda_check(cudaGraphLaunch(executable, stream), "greedy accept replay");
             cuda_synchronize(stream);
             failures += check();
@@ -200,9 +202,10 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
         cuda_check(cudaGraphDestroy(graph), "greedy accept definition destroy");
         cuda_check(cudaStreamDestroy(stream), "greedy accept stream destroy");
     } else {
-        ops::speculative_accept_greedy_drafts(
+        ops::speculative_accept_drafts(
             targets, logits, draft_tensor, extent, length, token, sampled, num_sampled, accepted,
-            token_domain, static_cast<const ops::SamplingConfig*>(d_config.p), workspace, nullptr);
+            token_domain, static_cast<const ops::SamplingConfig*>(d_config.p), workspace, nullptr,
+            sparse_drafts);
     }
     cuda_synchronize();
 
@@ -231,7 +234,7 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
                              config_before);
 
     auto expected_counts = initial_token_counts;
-    if (config.temperature > 0.0f) {
+    if (config.temperature > 0.0f || config.forced_token_plus_one != 0) {
         for (int i = 0; i < expected.num_sampled; ++i) {
             ++expected_counts[static_cast<std::size_t>(
                 expected.sampled[static_cast<std::size_t>(i)])];
@@ -326,6 +329,24 @@ int deterministic_sampling_case() {
                                token_counts, expected);
 }
 
+int sparse_draft_sampling_case(int vocab) {
+    const std::vector<std::int32_t> drafts{1, 5};
+    const std::vector<std::int32_t> targets{0, 3, 6};
+    const auto ids = to_device<std::int32_t>({0, 1, 3, 5});
+    const auto probability = to_device<float>({0.8F, 0.2F, 0.8F, 0.2F});
+    const ops::SparseDraftDistribution proposal{
+        Tensor(ids.p, DType::I32, {2, 2}), Tensor(probability.p, DType::FP32, {2, 2})};
+    std::vector<std::uint16_t> logits(3 * vocab, f32_to_bf16(-20.0F));
+    logits[0] = logits[1] = logits[vocab + 3] = logits[vocab + 4] = f32_to_bf16(10.0F);
+    logits[2 * vocab + 6] = f32_to_bf16(10.0F);
+    const ops::SamplingConfig config{.temperature = 1.0F, .top_k = 2, .seed = 821};
+    // Column 0 gives the sampled draft probability 1/2 versus q=1/5, so it always
+    // accepts. Column 1 rejects id 5. Subtracting q(3)=4/5 leaves only id 4.
+    return execute_accept_case("sparse draft rejection V=" + std::to_string(vocab),
+        targets, logits, vocab, drafts, 1024, vocab, config, std::vector<std::int32_t>(vocab),
+        accept_state_oracle(drafts, 1, 4, 1024), false, -1, proposal);
+}
+
 int batched_sampling_workspace_stride_case() {
     constexpr int physical_rows = 257;
     constexpr int token_domain  = 257;
@@ -375,7 +396,7 @@ int batched_sampling_workspace_stride_case() {
         ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(token_domain, k, k, batch,
                                                                        batch);
     WorkspaceArena workspace(workspace_bytes);
-    ops::speculative_accept_greedy_drafts(
+    ops::speculative_accept_drafts(
         targets, logits_tensor, draft_tensor, extents, lengths, anchors, licensed, counts, accepted,
         token_domain, static_cast<const ops::SamplingConfig*>(d_configs.p), workspace, nullptr);
     cuda_synchronize();
@@ -447,7 +468,51 @@ int select_hidden_case(int rows, int columns, int accepted_value) {
     failures += verify_exact((label + " accepted unchanged").c_str(),
                              from_device<std::int32_t>(d_accepted, 1), {accepted_value});
     failures += d_out.verify_guards((label + " output guards").c_str());
+    GuardedDeviceBuffer scattered(3 * rows * sizeof(std::uint16_t));
+    scattered.fill(0xcd);
+    const auto lane_storage = to_device<std::int32_t>({2});
+    const Tensor lane(lane_storage.p, DType::I32, {1});
+    Tensor destination(scattered.data(), DType::BF16, {rows, 3});
+    ops::speculative_select_accepted_hidden(hidden_tensor, accepted, lane, destination, nullptr);
+    cuda_synchronize();
+    std::vector<std::uint16_t> scattered_expected(3 * rows, 0xcdcdU);
+    std::copy(expected.begin(), expected.end(), scattered_expected.begin() + 2 * rows);
+    failures += verify_exact((label + " selected destination lane").c_str(),
+                             read<std::uint16_t>(scattered, scattered_expected.size()),
+                             scattered_expected);
+    failures += scattered.verify_guards("selected destination lane");
     return failures;
+}
+
+int select_hidden_sparse_lanes() {
+    constexpr int rows = 5120, columns = 5, batch = 2, lanes = 4;
+    std::vector<std::uint16_t> hidden(rows * columns * batch);
+    for (std::size_t i = 0; i < hidden.size(); ++i) {
+        hidden[i] = static_cast<std::uint16_t>(i * 29 + i / 31);
+    }
+    constexpr int selectors[batch] = {4, 1};
+    constexpr int destinations[batch] = {3, 0};
+    const auto input = to_device(hidden);
+    const auto selected = to_device<std::int32_t>({selectors[0], selectors[1]});
+    const auto lane_ids = to_device<std::int32_t>({destinations[0], destinations[1]});
+    GuardedDeviceBuffer storage(rows * lanes * sizeof(std::uint16_t));
+    storage.fill(0xcd);
+    Tensor out(storage.data(), DType::BF16, {rows, lanes});
+    ops::speculative_select_accepted_hidden(
+        Tensor(input.p, DType::BF16, {rows, columns, batch}),
+        Tensor(selected.p, DType::I32, {batch}), Tensor(lane_ids.p, DType::I32, {batch}),
+        out, nullptr);
+    cuda_synchronize();
+
+    std::vector<std::uint16_t> expected(rows * lanes, 0xcdcdU);
+    for (int row = 0; row < batch; ++row) {
+        const int source_column = row * columns + selectors[row];
+        std::copy_n(hidden.begin() + source_column * rows, rows,
+                    expected.begin() + destinations[row] * rows);
+    }
+    return verify_exact("speculative select sparse destination lanes",
+                        read<std::uint16_t>(storage, expected.size()), expected) +
+           storage.verify_guards("speculative select sparse destination lanes");
 }
 
 int remap_case(int token_count) {
@@ -517,10 +582,29 @@ int main() {
     failures += greedy_accept_case(5, 5);
     failures += greedy_accept_case(15, 7, 257);
     failures += deterministic_sampling_case();
+    failures += sparse_draft_sampling_case(64);
+    failures += sparse_draft_sampling_case(248077);
+    for (int domain : {64, 248077}) {
+        const std::vector<std::int32_t> drafts{3, 4, 5, 6};
+        const std::vector<std::int32_t> targets{3, 4, 5, 6, 7};
+        const std::vector<std::uint16_t> logits(std::size_t(domain) * targets.size(), 0);
+        const std::vector<std::int32_t> counts(domain, 0);
+        const int control = domain - 1;
+        const auto expected = accept_state_oracle(drafts, 0, control, 100);
+        ops::SamplingConfig config;
+        config.forced_token_plus_one = control + 1;
+        failures += execute_accept_case("forced greedy", targets, logits, domain, drafts,
+            100, domain, config, counts, expected, true, 0);
+        config.temperature = 0.7F;
+        failures += execute_accept_case("forced sampled", targets, logits, domain, drafts,
+            100, domain, config, counts, expected, false, 0);
+    }
     failures += batched_sampling_workspace_stride_case();
     failures += select_hidden_case(5120, 6, 0);
     failures += select_hidden_case(5120, 6, 5);
     failures += select_hidden_case(2048, 16, 7);
+    failures += select_hidden_case(17, 3, 1);
+    failures += select_hidden_sparse_lanes();
     failures += remap_case(1);
     failures += remap_case(15);
     failures += remap_case(120);

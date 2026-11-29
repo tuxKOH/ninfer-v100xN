@@ -2,7 +2,12 @@
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gdn_gating_proj.h"
 #include "ninfer/ops/attn_input_proj.h"
+#include "ninfer/ops/allreduce.h"
+#include "ninfer/ops/linear_add.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ops/input_projection_test_common.h"
+
+#include <cuda_fp16.h>
 
 #include <array>
 #include <iostream>
@@ -13,8 +18,49 @@ using namespace ninfer::test;
 using namespace ninfer::test::input_projection;
 
 namespace {
+constexpr int kControlHeads = 12;
+constexpr int kHidden = 5120;
+
+Weight control_weight(const DeviceBuffer& storage) {
+    Weight weight{};
+    weight.qtype = QType::BF16_CTRL;
+    weight.layout = QuantLayout::Contiguous;
+    weight.payload = weight.qdata = storage.p;
+    weight.payload_bytes = storage.bytes;
+    weight.ndim = 2;
+    weight.n = weight.shape[0] = weight.padded_shape[0] = 2 * kControlHeads;
+    weight.k = weight.shape[1] = weight.padded_shape[1] = kHidden;
+    return weight;
+}
+
+int check_control(const std::string& label, const std::vector<float>& activation,
+                  const std::vector<float>& weight, const std::vector<float>& logs,
+                  const std::vector<float>& bias, const DeviceBuffer& g, const DeviceBuffer& beta) {
+    const auto tokens = activation.size() / kHidden;
+    std::vector<double> reference_g(kControlHeads * tokens), reference_beta(kControlHeads * tokens);
+    for (std::size_t token = 0; token < tokens; ++token) {
+        for (int head = 0; head < kControlHeads; ++head) {
+            double a = 0, b = 0;
+            for (int k = 0; k < kHidden; ++k) {
+                const double value = activation[token * kHidden + k];
+                a += value * weight[head * kHidden + k];
+                b += value * weight[(kControlHeads + head) * kHidden + k];
+            }
+            const double v = a + bias[head];
+            reference_g[token * kControlHeads + head] =
+                -std::exp(double(logs[head])) * (std::max(v, 0.0) + std::log1p(std::exp(-std::abs(v))));
+            reference_beta[token * kControlHeads + head] = 1 / (1 + std::exp(-b));
+        }
+    }
+    const ReductionCriterion criterion{1.4e-6, 5e-7, 2.5e-6};
+    const auto actual_g = from_device<float>(g, reference_g.size());
+    const auto actual_beta = from_device<float>(beta, reference_beta.size());
+    return compare(label + " g", {actual_g.begin(), actual_g.end()}, reference_g, criterion) +
+           compare(label + " beta", {actual_beta.begin(), actual_beta.end()}, reference_beta, criterion);
+}
+
 int run_control(const ExecutionContext& ec, int tokens) {
-    constexpr int heads=12, hidden=5120;
+    constexpr int heads=kControlHeads, hidden=kHidden;
     std::array<DeviceBuffer,4> dx,dw,da,dd,dg,db,scratch;
     std::array<std::unique_ptr<WorkspaceArena>,4> arenas;
     std::array<Tensor,4> x,a_log,dt_bias,g,beta;
@@ -42,39 +88,17 @@ int run_control(const ExecutionContext& ec, int tokens) {
         dt_bias[rank]=Tensor(dd[rank].p,DType::FP32,{heads});
         g[rank]=Tensor(dg[rank].p,DType::FP32,{heads,tokens});
         beta[rank]=Tensor(db[rank].p,DType::FP32,{heads,tokens});
-        auto& w=weights[rank];
-        w.qtype=QType::BF16_CTRL;w.layout=QuantLayout::Contiguous;
-        w.payload=w.qdata=dw[rank].p;w.payload_bytes=dw[rank].bytes;
-        w.ndim=2;w.n=w.shape[0]=w.padded_shape[0]=2*heads;
-        w.k=w.shape[1]=w.padded_shape[1]=hidden;
+        weights[rank] = control_weight(dw[rank]);
         CUDA_CHECK(cudaDeviceSynchronize());
     }
     ops::gdn_gating_proj_column_parallel(x,weights,a_log,dt_bias,workspace,g,beta,ec);
     int failures=0;
     for(int rank=0;rank<4;++rank) {
         CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));ec.dev[rank]->synchronize();
-        std::vector<double> reference_g(heads*tokens),reference_beta(heads*tokens);
-        for(int token=0;token<tokens;++token) {
-            for(int head=0;head<heads;++head) {
-                double pa=0,pb=0;
-                for(int k=0;k<hidden;++k) {
-                    const double value=activation[rank][token*hidden+k];
-                    pa+=value*weight[rank][head*hidden+k];
-                    pb+=value*weight[rank][(heads+head)*hidden+k];
-                }
-                const double v=pa+bias[rank][head];
-                reference_g[token*heads+head]=-std::exp(double(logs[rank][head]))*
-                    (std::max(v,0.0)+std::log1p(std::exp(-std::abs(v))));
-                reference_beta[token*heads+head]=1/(1+std::exp(-pb));
-            }
-        }
         const std::string label="TP4 GDN control rank="+std::to_string(rank)+
                                 " T="+std::to_string(tokens);
-        const ReductionCriterion criterion{1.4e-6,5e-7,2.5e-6};
-        const auto actual_g=from_device<float>(dg[rank],reference_g.size());
-        const auto actual_beta=from_device<float>(db[rank],reference_beta.size());
-        failures+=compare(label+" g",{actual_g.begin(),actual_g.end()},reference_g,criterion);
-        failures+=compare(label+" beta",{actual_beta.begin(),actual_beta.end()},reference_beta,criterion);
+        failures += check_control(label, activation[rank], weight[rank], logs[rank], bias[rank],
+                                  dg[rank], db[rank]);
         if(workspace[rank]->used()!=0 || workspace[rank]->peak_used()>bytes) {++failures;}
     }
     return failures;
@@ -211,11 +235,23 @@ int run_projection(const ExecutionContext& ec, QType type, int tokens, bool prep
 // projection/convolution/SiLU formula. The record Op exposes a BF16 projection consumed by
 // convolution, so that named boundary is rounded in the oracle. The composed snapshot route
 // is an additional exact regression check, including the read-only source-state contract.
-int run_record(const ExecutionContext& ec, int tokens, bool fast) {
+int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
+               const ops::PeerEvents* published = nullptr) {
     constexpr int hidden = 5120, channels = 2560, query_rows = 512, value_rows = 1536;
-    const int slots = tokens + 4;
+    constexpr int down_input_rows = 1536;
+    constexpr float norm_eps = 1e-6F;
+    const int columns = tokens * batch;
+    const int slots = columns + batch + 3;
+    std::vector<std::int32_t> initial_slots(batch), snapshot_slots(batch);
+    for (int row = 0; row < batch; ++row) {
+        initial_slots[row] = 2 + row;
+        snapshot_slots[row] = 2 + batch + row * tokens;
+    }
     std::array<std::unique_ptr<DevicePackedWeight>, 4> weights;
-    std::array<DeviceBuffer, 4> dx, dc, ds, snapshot_state, di, db, dv;
+    std::array<DeviceBuffer, 4> dx, dc, ds, snapshot_state, di, db, dv, images;
+    std::array<Tensor, 4> record_input;
+    const bool test_fp16_image = fast && (tokens == 5 || tokens == 8) &&
+                                 batch == 1 && ec.dev[0]->sm() == 70;
     std::array<std::unique_ptr<WorkspaceArena>, 4> arenas;
     std::array<std::unique_ptr<GuardedBf16Tensor>, 4> record, q, k, v, z, sq, sk, sv, sz;
     std::array<Tensor, 4> x, conv, state, snapshot, initial, base, valid, rec, query, key,
@@ -223,12 +259,24 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast) {
     std::array<Weight, 4> w;
     std::array<WorkspaceArena*, 4> ws;
     std::array<std::vector<float>, 4> activation, conv_host, state_host;
-    std::array<int, 4> valid_count;
-    const auto bytes = std::max(
+    struct PublishedRank {
+        std::unique_ptr<DevicePackedWeight> down_weight;
+        DeviceBuffer zero, residual, staging, gamma, normalized;
+        DeviceBuffer control, log, bias, g, beta;
+        std::vector<float> control_host, log_host, bias_host;
+    };
+    std::array<PublishedRank, 4> handoff_rank;
+    std::array<Tensor, 4> zero, residual, staging, gamma, normalized;
+    std::array<Weight, 4> down_weight;
+    std::array<ops::GdnRecordControl, 4> controls;
+    std::array<std::vector<std::int32_t>, 4> valid_count;
+    const auto bytes = std::max({
         ops::gdn_input_proj_conv_record_column_parallel_workspace_capacity_bytes(
-            QType::NVFP4, ops::LinearPolicy::A16Only, 1, tokens, tokens, 4),
+            QType::NVFP4, ops::LinearPolicy::A16Only, batch, tokens, tokens, 4),
         ops::gdn_input_proj_conv_snapshot_column_parallel_workspace_capacity_bytes(
-            QType::NVFP4, ops::LinearPolicy::A16Only, 1, tokens, tokens, 4));
+            QType::NVFP4, ops::LinearPolicy::A16Only, batch, tokens, tokens, 4),
+        published ? ops::linear_add_workspace_capacity_bytes(QType::NVFP4, hidden, down_input_rows,
+            ops::LinearPolicy::A16Only, tokens, tokens) : 0U});
     for (int r = 0; r < 4; ++r) {
         CUDA_CHECK(cudaSetDevice(ec.dev[r]->device));
         quantized_weight::PatternedWeightOptions options;
@@ -236,7 +284,7 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast) {
         options.input_scale_divisor = 3.5F;
         weights[r] = std::make_unique<DevicePackedWeight>(quantized_weight::make_patterned_weight(
             QType::NVFP4, 4096, hidden, 2211U + r, options), true);
-        activation[r] = make_bf16_activation(hidden, tokens, 2221U + r);
+        activation[r] = make_bf16_activation(hidden, columns, 2221U + r);
         conv_host[r].resize(channels * 4);
         state_host[r].resize(channels * 3 * slots);
         fill_uniform(conv_host[r], 2231U + r, -.02F, .02F);
@@ -247,41 +295,109 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast) {
         dc[r] = to_device_bf16(conv_host[r]);
         ds[r] = to_device_bf16(state_host[r]);
         snapshot_state[r] = to_device_bf16(state_host[r]);
-        di[r] = to_device(std::vector<std::int32_t>{2});
-        db[r] = to_device(std::vector<std::int32_t>{3});
-        valid_count[r] = std::max(1, tokens - r);
-        if (r != 0) {
-            dv[r] = to_device(std::vector<std::int32_t>{valid_count[r]});
-            valid[r] = Tensor(dv[r].p, DType::I32, {1});
+        di[r] = to_device(initial_slots);
+        db[r] = to_device(snapshot_slots);
+        valid_count[r].resize(batch);
+        for (int row = 0; row < batch; ++row) {
+            valid_count[r][row] = r == 0 ? tokens :
+                batch == 1 ? std::max(1, tokens - r) : (row + 2 * r) % (tokens + 1);
         }
-        record[r] = std::make_unique<GuardedBf16Tensor>(channels, tokens);
-        q[r] = std::make_unique<GuardedBf16Tensor>(query_rows, tokens);
-        k[r] = std::make_unique<GuardedBf16Tensor>(query_rows, tokens);
-        v[r] = std::make_unique<GuardedBf16Tensor>(value_rows, tokens);
-        z[r] = std::make_unique<GuardedBf16Tensor>(value_rows, tokens);
-        sq[r] = std::make_unique<GuardedBf16Tensor>(query_rows, tokens);
-        sk[r] = std::make_unique<GuardedBf16Tensor>(query_rows, tokens);
-        sv[r] = std::make_unique<GuardedBf16Tensor>(value_rows, tokens);
-        sz[r] = std::make_unique<GuardedBf16Tensor>(value_rows, tokens);
+        if (r != 0) {
+            dv[r] = to_device(valid_count[r]);
+            valid[r] = Tensor(dv[r].p, DType::I32, {batch});
+        }
+        record[r] = std::make_unique<GuardedBf16Tensor>(channels, columns);
+        q[r] = std::make_unique<GuardedBf16Tensor>(query_rows, columns);
+        k[r] = std::make_unique<GuardedBf16Tensor>(query_rows, columns);
+        v[r] = std::make_unique<GuardedBf16Tensor>(value_rows, columns);
+        z[r] = std::make_unique<GuardedBf16Tensor>(value_rows, columns);
+        sq[r] = std::make_unique<GuardedBf16Tensor>(query_rows, columns);
+        sk[r] = std::make_unique<GuardedBf16Tensor>(query_rows, columns);
+        sv[r] = std::make_unique<GuardedBf16Tensor>(value_rows, columns);
+        sz[r] = std::make_unique<GuardedBf16Tensor>(value_rows, columns);
         arenas[r] = std::make_unique<WorkspaceArena>(std::max<std::size_t>(bytes, 256));
         ws[r] = arenas[r].get();
-        x[r] = Tensor(dx[r].p, DType::BF16, {hidden, tokens, 1});
+        x[r] = Tensor(dx[r].p, DType::BF16, {hidden, tokens, batch});
+        record_input[r] = x[r];
+        if (test_fp16_image) {
+            std::vector<__half> image(activation[r].size());
+            std::transform(activation[r].begin(), activation[r].end(), image.begin(),
+                           [](float value) { return __float2half_rn(value); });
+            images[r] = DeviceBuffer(image.size() * sizeof(__half));
+            images[r].copy_from_host(image.data(), image.size() * sizeof(__half));
+            record_input[r] = Tensor(images[r].p, DType::FP16, {hidden, tokens, batch});
+        }
         conv[r] = Tensor(dc[r].p, DType::BF16, {channels, 4});
         state[r] = Tensor(ds[r].p, DType::BF16, {channels, 3, slots});
         snapshot[r] = Tensor(snapshot_state[r].p, DType::BF16, {channels, 3, slots});
-        initial[r] = Tensor(di[r].p, DType::I32, {1});
-        base[r] = Tensor(db[r].p, DType::I32, {1});
-        rec[r] = Tensor(record[r]->data(), DType::BF16, {channels, tokens, 1});
-        query[r] = q[r]->tensor(); key[r] = k[r]->tensor();
-        value[r] = v[r]->tensor(); gate[r] = z[r]->tensor();
-        snapshot_query[r] = sq[r]->tensor(); snapshot_key[r] = sk[r]->tensor();
-        snapshot_value[r] = sv[r]->tensor(); snapshot_gate[r] = sz[r]->tensor();
+        initial[r] = Tensor(di[r].p, DType::I32, {batch});
+        base[r] = Tensor(db[r].p, DType::I32, {batch});
+        rec[r] = Tensor(record[r]->data(), DType::BF16, {channels, tokens, batch});
+        query[r] = q[r]->tensor().view({query_rows, tokens, batch}); key[r] = k[r]->tensor().view({query_rows, tokens, batch});
+        value[r] = v[r]->tensor().view({value_rows, tokens, batch}); gate[r] = z[r]->tensor().view({value_rows, tokens, batch});
+        snapshot_query[r] = sq[r]->tensor().view({query_rows, tokens, batch}).view({query_rows, tokens, batch}); snapshot_key[r] = sk[r]->tensor().view({query_rows, tokens, batch}).view({query_rows, tokens, batch});
+        snapshot_value[r] = sv[r]->tensor().view({value_rows, tokens, batch}).view({value_rows, tokens, batch}); snapshot_gate[r] = sz[r]->tensor().view({value_rows, tokens, batch}).view({value_rows, tokens, batch});
         w[r] = weights[r]->view();
         w[r].volta_fp32_scale = fast;
+        if (published) {
+            auto& rank = handoff_rank[r];
+            // Zero projection contributions preserve the seeded rank-zero residual.
+            // This gives the standalone norm and the published consumer the same input.
+            rank.down_weight = std::make_unique<DevicePackedWeight>(
+                quantized_weight::make_patterned_weight(QType::NVFP4, hidden, down_input_rows,
+                                                        2311U + r, options), true);
+            down_weight[r] = rank.down_weight->view();
+            down_weight[r].volta_fp32_scale = true;
+            rank.zero = to_device_bf16(std::vector<float>(down_input_rows * tokens));
+            rank.residual = to_device_bf16(make_bf16_activation(hidden, tokens, 2321U));
+            rank.staging = DeviceBuffer(4 * columns * hidden * sizeof(std::uint16_t));
+            std::vector<float> norm_weight(hidden);
+            fill_uniform(norm_weight, 2331U, -.75F, .75F);
+            round_to_bf16(norm_weight);
+            rank.gamma = to_device_bf16(norm_weight);
+            rank.normalized = DeviceBuffer(columns * hidden * sizeof(std::uint16_t));
+            zero[r] = Tensor(rank.zero.p, DType::BF16, {down_input_rows, tokens});
+            residual[r] = Tensor(rank.residual.p, DType::BF16, {hidden, tokens});
+            staging[r] = Tensor(rank.staging.p, DType::BF16, {hidden, tokens, 4});
+            gamma[r] = Tensor(rank.gamma.p, DType::BF16, {hidden});
+            normalized[r] = Tensor(rank.normalized.p, DType::BF16, {hidden, tokens});
+            rank.control_host = make_bf16_activation(hidden, 2 * kControlHeads, 2341U + r);
+            rank.log_host.resize(kControlHeads);
+            rank.bias_host.resize(kControlHeads);
+            fill_uniform(rank.log_host, 2351U + r, -2.0F, 1.0F);
+            fill_uniform(rank.bias_host, 2361U + r, -1.0F, 1.0F);
+            rank.control = to_device_bf16(rank.control_host);
+            rank.log = to_device(rank.log_host);
+            rank.bias = to_device(rank.bias_host);
+            rank.g = DeviceBuffer(kControlHeads * tokens * sizeof(float));
+            rank.beta = DeviceBuffer(kControlHeads * tokens * sizeof(float));
+            controls[r] = {control_weight(rank.control),
+                           Tensor(rank.log.p, DType::FP32, {kControlHeads}),
+                           Tensor(rank.bias.p, DType::FP32, {kControlHeads}),
+                           Tensor(rank.g.p, DType::FP32, {kControlHeads, tokens}),
+                           Tensor(rank.beta.p, DType::FP32, {kControlHeads, tokens})};
+            CUDA_CHECK(cudaDeviceSynchronize());
+            ops::rmsnorm(residual[r], gamma[r], norm_eps, true, x[r], ec.dev[r]->stream);
+            ec.dev[r]->synchronize();
+            const auto bits = from_device<std::uint16_t>(x[r].data, hidden * tokens);
+            std::transform(bits.begin(), bits.end(), activation[r].begin(), bf16_to_f32);
+        }
         CUDA_CHECK(cudaDeviceSynchronize());
     }
-    ops::gdn_input_proj_conv_record_column_parallel(x, w, conv, state, valid, initial,
-        rec, query, key, value, gate, ops::LinearPolicy::A16Only, ws, ec);
+    const auto run = [&](const ops::GdnInputNormHandoff* handoff) {
+        ops::gdn_input_proj_conv_record_column_parallel(record_input, w, conv, state, valid, initial,
+            rec, query, key, value, gate, ops::LinearPolicy::A16Only, ws, ec, handoff);
+    };
+    if (published) {
+        const ops::ReplicatedRmsNorm norm{.weight = gamma, .output = normalized, .eps = norm_eps,
+            .unit_offset = true, .fp16_image = record_input, .defer_to_projection = true};
+        const ops::GdnInputNormHandoff handoff{residual, norm, *published, controls};
+        ops::linear_add_row_parallel(zero, down_weight, residual, staging,
+                                     ops::LinearPolicy::A16Only, ws, ec, *published, &norm);
+        run(&handoff);
+    } else {
+        run(nullptr);
+    }
     ops::gdn_input_proj_conv_snapshot_column_parallel(x, w, conv, snapshot, valid, initial,
         base, snapshot_query, snapshot_key, snapshot_value, snapshot_gate,
         ops::LinearPolicy::A16Only, ws, ec);
@@ -290,7 +406,14 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast) {
         CUDA_CHECK(cudaSetDevice(ec.dev[r]->device));
         ec.dev[r]->synchronize();
         const std::string label = "TP4 GDN record rank=" + std::to_string(r) +
-            " T=" + std::to_string(tokens) + " fast=" + std::to_string(fast);
+            " T=" + std::to_string(tokens) + " B=" + std::to_string(batch) + " fast=" + std::to_string(fast);
+        if (published) {
+            const auto& rank = handoff_rank[r];
+            failures += verify_exact(label.c_str(),
+                from_device<std::uint16_t>(rank.normalized, hidden * tokens), bf16_bits(activation[r]));
+            failures += check_control(label + " published", activation[r], rank.control_host,
+                                      rank.log_host, rank.bias_host, rank.g, rank.beta);
+        }
         const ReductionCriterion criterion{3.15e-3, 4.0e-3, 3.2e-3};
         const auto record_values = record[r]->values();
         for (auto section : {std::array{0, query_rows}, std::array{query_rows, query_rows},
@@ -299,47 +422,52 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast) {
                 section[0] == query_rows ? k[r].get() : v[r].get();
             const auto actual = output->values();
             const auto actual_bits = output->bits();
-            for (int t = valid_count[r]; t < tokens; ++t) {
-                if (!std::all_of(actual_bits.begin() + t * section[1],
-                                 actual_bits.begin() + (t + 1) * section[1],
-                                 [](std::uint16_t bits) { return bits == 0; })) {
-                    std::cerr << label << ": masked output is not exact zero\n";
-                    ++failures;
-                }
-            }
             std::vector<double> expected, observed, expected_record, observed_record;
-            for (int local : sampled_rows(section[1])) {
-                const int row = section[0] + local;
-                double history[3];
-                for (int h = 0; h < 3; ++h) {
-                    history[h] = state_host[r][(2 * 3 + h) * channels + row];
-                }
-                for (int t = 0; t < tokens; ++t) {
-                    const double projected = quantized_weight::dot_fp64(weights[r]->host,
-                        row, activation[r].data() + t * hidden, hidden);
-                    double result = 0;
-                    if (t < valid_count[r]) {
-                        const double represented = bf16_to_f32(
-                            f32_to_bf16(static_cast<float>(projected)));
-                        double sum = conv_host[r][3 * channels + row] * represented;
-                        for (int h = 0; h < 3; ++h) {
-                            sum += conv_host[r][h * channels + row] * history[h];
-                        }
-                        result = sum / (1.0 + std::exp(-sum));
-                        history[0] = history[1]; history[1] = history[2]; history[2] = represented;
-                        expected_record.push_back(projected);
-                        observed_record.push_back(record_values[t * channels + row]);
+            for (int batch_row = 0; batch_row < batch; ++batch_row) {
+                const int valid = valid_count[r][batch_row];
+                for (int t = valid; t < tokens; ++t) {
+                    const int column = batch_row * tokens + t;
+                    if (!std::all_of(actual_bits.begin() + column * section[1],
+                                     actual_bits.begin() + (column + 1) * section[1],
+                                     [](std::uint16_t bits) { return bits == 0; })) {
+                        std::cerr << label << ": masked output is not exact zero\n";
+                        ++failures;
                     }
-                    expected.push_back(result);
-                    observed.push_back(actual[t * section[1] + local]);
+                }
+                for (int local : sampled_rows(section[1])) {
+                    const int row = section[0] + local;
+                    double history[3];
+                    for (int h = 0; h < 3; ++h) {
+                        history[h] = state_host[r][(initial_slots[batch_row] * 3 + h) * channels + row];
+                    }
+                    for (int t = 0; t < tokens; ++t) {
+                        const int column = batch_row * tokens + t;
+                        const double projected = quantized_weight::dot_fp64(
+                            weights[r]->host, row, activation[r].data() + column * hidden, hidden);
+                        double result = 0.0;
+                        if (t < valid) {
+                            const double represented = bf16_to_f32(
+                                f32_to_bf16(static_cast<float>(projected)));
+                            double sum = conv_host[r][3 * channels + row] * represented;
+                            for (int h = 0; h < 3; ++h) {
+                                sum += conv_host[r][h * channels + row] * history[h];
+                            }
+                            result = sum / (1.0 + std::exp(-sum));
+                            history[0] = history[1]; history[1] = history[2]; history[2] = represented;
+                            expected_record.push_back(projected);
+                            observed_record.push_back(record_values[column * channels + row]);
+                        }
+                        expected.push_back(result);
+                        observed.push_back(actual[column * section[1] + local]);
+                    }
                 }
             }
             failures += compare(label + " conv", observed, expected, criterion);
             failures += compare(label + " record", observed_record, expected_record, criterion);
         }
         failures += compare(label + " z", gather_rows(z[r]->values(), value_rows, 0,
-            value_rows, tokens), projection_oracle(weights[r]->host, channels,
-            value_rows, activation[r], hidden, tokens), criterion);
+            value_rows, columns), projection_oracle(weights[r]->host, channels,
+            value_rows, activation[r], hidden, columns), criterion);
         for (const auto pair : {std::pair{q[r].get(), sq[r].get()},
                                std::pair{k[r].get(), sk[r].get()},
                                std::pair{v[r].get(), sv[r].get()},
@@ -354,11 +482,16 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast) {
         const auto history = from_device<std::uint16_t>(snapshot_state[r],
                                                        state_host[r].size());
         const auto bits = record[r]->bits();
-        for (int t = 0; t < valid_count[r]; ++t) {
-            if (!std::equal(bits.begin() + t * channels, bits.begin() + (t + 1) * channels,
-                            history.begin() + ((3 + t) * 3 + 2) * channels)) {
-                std::cerr << label << ": record and snapshot newest history differ\n";
-                ++failures;
+        for (int batch_row = 0; batch_row < batch; ++batch_row) {
+            for (int t = 0; t < valid_count[r][batch_row]; ++t) {
+                const int column = batch_row * tokens + t;
+                const int slot = snapshot_slots[batch_row] + t;
+                if (!std::equal(bits.begin() + column * channels,
+                                bits.begin() + (column + 1) * channels,
+                                history.begin() + (slot * 3 + 2) * channels)) {
+                    std::cerr << label << ": record and snapshot newest history differ\n";
+                    ++failures;
+                }
             }
         }
         failures += record[r]->verify_guards(label);
@@ -390,6 +523,14 @@ int main(int argc, char** argv) {
                     failures += run_projection(ec, QType::NVFP4, tokens, true, fast);
                     if (tokens >= 2) { failures += run_record(ec, tokens, fast); }
                 }
+                failures += run_record(ec, 5, fast, 8);
+            }
+            if (std::all_of(ec.dev.begin(), ec.dev.begin() + ec.device_count, [](const auto& dev) {
+                    return dev->sm() == 70 && dev->props.cooperativeLaunch &&
+                           dev->props.multiProcessorCount >= 80;
+                }) && ops::enable_peer_access(ec)) {
+                const ops::PeerEvents events(ec, true);
+                failures += run_record(ec, 5, true, 1, &events);
             }
             std::cout << (failures ? "FAIL" : "OK")
                       << " TP4 prepacked GDN projection/record (FP64 and composed checks)\n";
@@ -406,7 +547,7 @@ int main(int argc, char** argv) {
                       << " TP4 prepacked NVFP4 normal/fast decode projections\n";
             return failures ? 1 : 0;
         }
-        for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 128, 2560}) {
+        for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 40, 128, 2560}) {
             failures += run_control(ec, tokens);
         }
         if (controls_only) {

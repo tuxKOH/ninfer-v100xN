@@ -1,10 +1,14 @@
 #include "ninfer/ops/linear.h"
 
+#include "ops/launcher/allreduce.h"
+#include "ninfer/ops/argmax.h"
+
 #include "ops/common/split_launch.h"
 #include "ops/linear/linear_dispatch.h"
 #include "ops/linear/ggml_k/ggml_k.h"
 #ifdef NINFER_VOLTA_BUILD
 #include "ops/linear/ggml_k/ggml_k_cutlass_sm70.h"
+#include "ops/linear/w8/w8_prepack_sm70.h"
 #endif
 #include "ops/linear/bf16/bf16_config.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
@@ -22,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -174,7 +179,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         (void)detail::select_q4_launch(output_rows, input_rows, max_tokens, policy);
 #ifdef NINFER_VOLTA_BUILD
         {
-            std::size_t capacity = 0;
+            std::size_t capacity = min_tokens <= 8
+                ? detail::q4_qpn_input_image_bytes(output_rows, input_rows, std::min(max_tokens, 8))
+                : 0;
             for (int t = std::max(min_tokens, 9); t <= std::min(max_tokens, 64); ++t) {
                 if (detail::q4_volta_mma_supported(output_rows, input_rows, t)) {
                     capacity = std::max(capacity,
@@ -319,10 +326,10 @@ void linear_column_parallel(std::span<const Tensor> x, std::span<const Weight> w
                            std::span(workspace).first(ec.device_count), ec);
 }
 
-void linear_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
-                         std::span<const Tensor> out, std::span<const Tensor> staging,
-                         LinearPolicy policy, std::span<WorkspaceArena* const> workspace,
-                         const ExecutionContext& ec, const PeerEvents& events) {
+static void project_row_shards(std::span<const Tensor> x, std::span<const Weight> w,
+                               std::span<const Tensor> out, std::span<const Tensor> staging,
+                               LinearPolicy policy, std::span<WorkspaceArena* const> workspace,
+                               const ExecutionContext& ec, const PeerEvents& events) {
     validate_split_pair(x, w, ec, /*column_parallel=*/false);
     auto destination = validated_outputs(x, w, out, policy, workspace);
     validate_split_residency(x, w, out, ec);
@@ -336,6 +343,13 @@ void linear_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
     // is what orders the peer's read after the partial is complete.
     detail::for_each_rank(
         ec, [&](int rank) { issue_rank(rank, x, w, destination, policy, workspace, ec); });
+}
+
+void linear_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
+                         std::span<const Tensor> out, std::span<const Tensor> staging,
+                         LinearPolicy policy, std::span<WorkspaceArena* const> workspace,
+                         const ExecutionContext& ec, const PeerEvents& events) {
+    project_row_shards(x, w, out, staging, policy, workspace, ec, events);
     // Scratch capacity follows allreduce_sum: one output contribution at TP2, four at TP4.
     allreduce_sum(out, staging, ec, events);
 }
@@ -346,6 +360,121 @@ void linear_row_parallel(std::span<const Tensor> x, std::span<const Weight> w,
     const std::array<WorkspaceArena*, kMaximumExecutionDevices> workspace{};
     linear_row_parallel(x, w, out, staging, LinearPolicy::A16Only,
                         std::span(workspace).first(ec.device_count), ec, events);
+}
+
+void linear_row_parallel_rmsnorm(
+    std::span<const Tensor> x, std::span<const Weight> w, std::span<const Tensor> sum,
+    std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+    const ExecutionContext& ec, const PeerEvents& events) {
+    const std::array<WorkspaceArena*, kMaximumExecutionDevices> workspace{};
+    project_row_shards(x, w, sum, staging, LinearPolicy::A16Only,
+                       std::span(workspace).first(ec.device_count), ec, events);
+    detail::allreduce_projected_sum_rmsnorm(sum, staging, norm, ec, events);
+}
+
+void linear_row_parallel_residual_rmsnorm(
+    std::span<const Tensor> x, std::span<const Weight> w, std::span<const Tensor> partial,
+    std::span<const Tensor> residual, std::span<const Tensor> staging, const ReplicatedRmsNorm& norm,
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec, const PeerEvents& events) {
+    project_row_shards(x, w, partial, staging, LinearPolicy::A16Only, workspace, ec, events);
+    allreduce_sum_residual_rmsnorm(partial, residual, staging, norm, ec, events);
+}
+
+void linear_argmax(const Tensor& x, const Weight& weight, Tensor& scratch,
+                   Tensor& values, Tensor& indices, std::int32_t valid_rows,
+                   WorkspaceArena& workspace, int device_sm, cudaStream_t stream) {
+    validate_linear_semantics(x, weight, scratch, LinearPolicy::A16Only);
+    const auto output_ok = [&](const Tensor& tensor, DType dtype) {
+        return tensor.dtype == dtype && tensor.data && tensor.is_contiguous() &&
+               tensor.ne[0] == x.ne[1] && tensor.ne[1] == 1 && tensor.ne[2] == 1 &&
+               tensor.ne[3] == 1;
+    };
+    if (!output_ok(values, DType::FP32) || !output_ok(indices, DType::I32) ||
+        valid_rows < 1 || valid_rows > weight.n) {
+        throw std::invalid_argument("linear_argmax: invalid score/index output or row interval");
+    }
+    auto* projection_workspace = &workspace;
+#ifdef NINFER_VOLTA_BUILD
+    if (device_sm == 70 && weight.qtype == QType::W8G32_F16S &&
+        weight.layout == QuantLayout::VoltaQpnPrepacked && weight.k == 5120 &&
+        weight.n == 62080 && (x.ne[1] == 5 || x.ne[1] == 40)) {
+        const auto cursor = reinterpret_cast<std::uintptr_t>(workspace.base()) + workspace.used();
+        const auto padding = (std::uintptr_t{0} - cursor) & 255U;
+        if (workspace.capacity() - workspace.used() >= x.bytes() + padding) {
+            detail::launch_w8_prepacked_vocab_argmax_sm70(
+                x, weight, scratch, values, indices, valid_rows, workspace, stream);
+            return;
+        }
+        projection_workspace = nullptr;
+    }
+#endif
+    dispatch_linear(x, weight, scratch, LinearPolicy::A16Only, projection_workspace, stream);
+    argmax_with_value(scratch, values, indices, valid_rows, stream);
+}
+
+bool try_linear_argmax_tp4_packet(std::span<const Tensor> input,
+    std::span<const Weight> heads, int valid_rows, std::span<const Tensor> tokens,
+    std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec, const PeerEvents& events) {
+#ifdef NINFER_VOLTA_BUILD
+    constexpr int Ranks = 4, Rows = 62080, Domain = 248077, Width = 5120;
+    if (ec.device_count != Ranks || events.ranks() != Ranks || valid_rows != Domain ||
+        events.tp4_winner_mailboxes(0) == nullptr) return false;
+    if (input.size() != Ranks || heads.size() != Ranks || tokens.size() != Ranks ||
+        workspace.size() != Ranks) {
+        throw std::invalid_argument("TP4 target packet requires one view per rank");
+    }
+    const int columns = input[0].ne[1];
+    if (columns != 5 && columns != 6) return false;
+    std::array<void*, Ranks> votes{};
+    std::array<std::optional<WorkspaceArena::Scope>, Ranks> scopes;
+    std::array<Tensor, Ranks> scratch;
+    for (int rank = 0; rank < Ranks; ++rank) {
+        const auto& weight = heads[rank];
+        if (ec.dev[rank]->sm() != 70 || weight.n != Rows || weight.k != Width ||
+            weight.qtype != QType::W8G32_F16S || weight.layout != QuantLayout::VoltaQpnPrepacked ||
+            input[rank].ne[1] != columns) return false;
+        votes[rank] = events.tp4_winner_mailboxes(rank);
+        if (!votes[rank] || !workspace[rank]) {
+            throw std::invalid_argument("TP4 target packet has incomplete workspace storage");
+        }
+        const auto& result = tokens[rank];
+        if (!result.data || result.dtype != DType::I32 || !result.is_contiguous() ||
+            result.numel() != columns) {
+            throw std::invalid_argument("TP4 target packet has invalid winner storage");
+        }
+        scopes[rank].emplace(workspace[rank]->scope());
+        scratch[rank] = workspace[rank]->alloc(DType::BF16, {Rows, columns});
+        validate_linear_semantics(input[rank], heads[rank], scratch[rank], LinearPolicy::A16Only);
+        const auto& arena = *workspace[rank];
+        const auto cursor = reinterpret_cast<std::uintptr_t>(arena.base()) + arena.used();
+        const auto padding = (std::uintptr_t{0} - cursor) & 255U;
+        if (arena.capacity() - arena.used() < input[rank].bytes() + padding) return false;
+    }
+    int previous = 0;
+    CUDA_CHECK(cudaGetDevice(&previous));
+    try {
+        for (int rank = 0; rank < Ranks; ++rank) {
+            CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
+            detail::launch_w8_prepacked_vocab_argmax_tp4(input[rank], heads[rank], scratch[rank],
+                tokens[rank], std::min(Rows, Domain - rank * Rows), *workspace[rank], votes, rank,
+                ec.dev[rank]->stream);
+        }
+    } catch (...) {
+        (void)cudaSetDevice(previous);
+        throw;
+    }
+    CUDA_CHECK(cudaSetDevice(previous));
+    return true;
+#else
+    (void)input;
+    (void)heads;
+    (void)valid_rows;
+    (void)tokens;
+    (void)workspace;
+    (void)ec;
+    (void)events;
+    return false;
+#endif
 }
 
 } // namespace ninfer::ops

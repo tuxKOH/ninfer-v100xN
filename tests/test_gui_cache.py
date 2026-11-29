@@ -223,6 +223,22 @@ class GuiCacheDisplay(unittest.TestCase):
         self.assertEqual(self.gui._command(), before)
         self.assertNotIn(flag, self.gui.command.text())
 
+    def test_esp_strength_reaches_launch_command_and_saved_configuration(self):
+        self.assertNotIn('--esp-vectors', self.gui._command())
+        self.gui.esp_strength_percent.setValue(25)
+        configuration = self.gui.configuration()
+        self.gui.esp_strength_percent.setValue(0)
+        self.gui.apply_configuration(configuration)
+        self.assertIsNone(self.gui._validate())
+        command = self.gui._command()
+        self.assertEqual(command[command.index('--esp-strength') + 1], '0.25')
+        self.assertTrue(Path(command[command.index('--esp-vectors') + 1]).is_file())
+        self.gui.tp.setCurrentText('4')
+        self.gui.devices.setText('0,1,2,3')
+        self.assertIsNone(self.gui._validate())
+        self.gui.volta_fast_decode.setChecked(True)
+        self.assertIn('ESP requires', self.gui._validate())
+
     def test_history_budget_configuration_and_concurrent_long_attention(self):
         self.assertEqual(self.gui.prefix_cache_tokens.value(), 384000)
         for budget in (0, 123456):
@@ -260,7 +276,7 @@ class GuiCacheDisplay(unittest.TestCase):
         self.gui.spec.setCurrentText("none")
         self.assertIsNone(self.gui._validate())
 
-    def test_dflash_tp2_accepts_both_experimental_profiles(self):
+    def test_dflash_tp2_tp4_accept_both_experimental_profiles(self):
         self.gui.spec.setCurrentText("dflash")
         self.gui.draft_tokens.setValue(7)
         self.gui.volta_long_attention.setChecked(True)
@@ -270,7 +286,7 @@ class GuiCacheDisplay(unittest.TestCase):
         self.assertIn('--volta-fast-decode', self.gui._command())
         self.gui.tp.setCurrentText("4")
         self.gui.devices.setText("0,1,2,3")
-        self.assertIsNotNone(self.gui._validate())
+        self.assertIsNone(self.gui._validate())
 
     def test_named_configuration_replaces_previous_execution_and_sampling(self):
         initial = self.gui.configuration()
@@ -423,9 +439,10 @@ class GuiCacheDisplay(unittest.TestCase):
         self.assertIsNone(self.gui._validate())
         command = self.gui._command()
         for option, value in (('--pp', '2'), ('--pipeline-chunks', '8'),
-                              ('--kv-capacity', '32768'), ('--ram-kv-window', '32768'),
+                              ('--ram-kv-window', '32768'),
                               ('--ram-kv-budget-bytes', '32000000000')):
             self.assertEqual(command[command.index(option) + 1], value)
+        self.assertNotIn('--kv-capacity', command)
         self.gui.seed.setText('18446744073709551616')
         self.assertIn('seed', self.gui._validate())
         self.gui.seed.clear()
@@ -507,14 +524,14 @@ class GuiCacheDisplay(unittest.TestCase):
             restored.close()
         self.app.processEvents()
 
-    def test_vision_on_off_command_settings_and_experiment_exclusion(self):
+    def test_vision_on_off_command_settings_and_experiment_admission(self):
         self.assertEqual(self.gui.draft_tokens.value(), 4)
         self.assertFalse(self.gui.vision.isChecked())
         self.assertNotIn('--vision', self.gui._command())
         self.gui.volta_fast_decode.setChecked(True)
         self.gui.volta_long_attention.setChecked(True)
         self.gui.vision.setChecked(True)
-        self.assertFalse(self.gui.volta_fast_decode.isChecked())
+        self.assertTrue(self.gui.volta_fast_decode.isChecked())
         self.assertTrue(self.gui.volta_long_attention.isChecked())
         self.assertFalse(self.gui.prefix_reuse.isChecked())
         self.gui.vision_max_tokens.setValue(512)
@@ -534,13 +551,16 @@ class GuiCacheDisplay(unittest.TestCase):
             self.assertEqual(restored.vision_device.currentText(), "cpu")
             self.assertTrue(restored.volta_long_attention.isChecked())
             self.assertIn('--vision', restored._command())
+            self.assertIn('--volta-fast-decode', restored._command())
         finally:
             restored.close()
         self.gui.spec.setCurrentText('dflash')
         self.assertIn('视觉', self.gui._validate())
         self.gui.spec.setCurrentText('mtp')
-        self.gui.volta_fast_decode.setChecked(True)
-        self.assertIn('纯文本', self.gui._validate())
+        self.gui.volta_long_attention.setChecked(False)
+        self.gui.tp.setCurrentText("4")
+        self.gui.devices.setText("0,1,2,3")
+        self.assertIsNone(self.gui._validate())
         self.gui.volta_fast_decode.setChecked(False)
         self.gui.vision.setChecked(False)
         self.assertNotIn('--vision', self.gui._command())

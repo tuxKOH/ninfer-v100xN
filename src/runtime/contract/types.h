@@ -23,6 +23,7 @@ struct ResolvedExecutionOptions {
     ResolvedSamplingParameters sampling;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
+    std::optional<std::uint32_t> thinking_budget;
 };
 
 struct ResolvedRequestOptions {
@@ -83,6 +84,7 @@ struct PrefillStepResult {
 
 struct RoundBudget {
     std::uint32_t generated_tokens_remaining = 0;
+    TokenId forced_token = -1;
 };
 
 // Target-produced affine reservation curve for one Main KV physical-capacity axis. The byte

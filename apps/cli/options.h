@@ -18,6 +18,7 @@ struct Options {
     std::filesystem::path messages_path;
 
     std::uint32_t max_new        = 128;
+    std::optional<std::uint32_t> thinking_budget;
     std::uint32_t max_context    = 2048;
     // Rotary regime. `--rope yarn` raises the ceiling `--max-context` is checked against from the
     // artifact's registered native capacity to `--yarn-origin x --yarn-factor`; Engine performs

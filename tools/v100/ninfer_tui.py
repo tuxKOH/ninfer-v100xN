@@ -22,12 +22,18 @@ from urllib.request import ProxyHandler, build_opener
 
 if __package__:
     from .gui_cache import CacheMonitor
+    from .launcher_command import esp_arguments, validate_esp
+    from .launcher_configs import HARDWARE_PROFILES, hardware_configuration
     from .launcher_sampling import SAMPLING_LIMITS, validate_sampling
     from .launcher_model import ModelControl
+    from .launcher_resources import DEFAULT_RAM_RATIO, QUASAR_V3_ID, ram_kv_cap
 else:
     from gui_cache import CacheMonitor
+    from launcher_command import esp_arguments, validate_esp
+    from launcher_configs import HARDWARE_PROFILES, hardware_configuration
     from launcher_sampling import SAMPLING_LIMITS, validate_sampling
     from launcher_model import ModelControl
+    from launcher_resources import DEFAULT_RAM_RATIO, QUASAR_V3_ID, ram_kv_cap
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL_ROOT = Path(os.environ.get('NINFER_MODEL_DIR', '/Models/ninfer-V100X2'))
@@ -53,6 +59,7 @@ class Profile:
     chunk: int = 2560
     backend: str = 'mtp'
     drafts: int = 4
+    adaptive_mtp: bool = False
     optimized: bool = True
     long_attention: bool = False
     fast_decode: bool = False
@@ -90,16 +97,22 @@ class Settings:
     chunk: int = 2560
     backend: str = 'mtp'
     drafts: int = 4
+    adaptive_mtp: bool = False
     optimized: bool = True
     long_attention: bool = False
     fast_decode: bool = False
     vision: bool = False
     vision_device: str = 'gpu'
     vision_max_tokens: int = 1024
+    vision_api_base_url: str = ''
+    vision_api_model: str = ''
+    vision_api_key: str = field(default='', repr=False)
     graphs: bool = True
     prefix_reuse: bool = True
     prefix_cache_tokens: int = 384000
     thinking: bool = True
+    thinking_budget: int = 0
+    esp_strength_percent: int = 0
     preserve_thinking: bool = False
     greedy: bool = False
     host: str = '127.0.0.1'
@@ -116,26 +129,50 @@ class Settings:
     frequency_penalty: str = ''
     seed: str = ''
     ram_kv: bool = False
-    ram_window: int = 32768
+    ram_window: int = 0
+    ram_ratio: str = DEFAULT_RAM_RATIO
     ram_budget: int = 32000000000
     log: str = str(ROOT / 'profiles/tui-server.jsonl')
 
     def apply_profile(self, name: str) -> None:
+        if name in HARDWARE_PROFILES:
+            self.apply_hardware_profile(name)
+            return
         preset = PROFILES[name]
         self.artifact = str(MODELS[preset.model])
         self.tp, self.context, self.chunk = preset.tp, preset.context, preset.chunk
         self.pp, self.pipeline_chunks = 1, 8
         self.kv_capacity, self.kv_dtype = '', 'int8'
         self.ram_kv, self.max_concurrency = False, 1
+        self.esp_strength_percent = 0
         self.graphs = True
         for name in SAMPLING_LIMITS:
             setattr(self, name, '')
         self.devices = ','.join(map(str, range(preset.tp)))
         self.backend, self.drafts = preset.backend, preset.drafts
+        self.adaptive_mtp = preset.adaptive_mtp
         self.optimized, self.long_attention = preset.optimized, preset.long_attention
         self.fast_decode, self.vision = preset.fast_decode, preset.vision
         self.vision_max_tokens = preset.vision_max_tokens
         self.greedy, self.prefix_reuse = preset.greedy, preset.prefix_reuse
+
+    def apply_hardware_profile(self, name: str) -> None:
+        artifact = ROOT / 'models/quasar-v3/qwen3_8_27b_nvfp4.ninfer'
+        if not artifact.is_file():
+            artifact = MODELS['quasar']
+        if self.artifact and local_path(self.artifact).is_file():
+            with local_path(self.artifact).open('rb') as source:
+                header = source.read(32)
+            if header[:8] == b'NINFER\0\3' and header[16:] == QUASAR_V3_ID:
+                artifact = local_path(self.artifact)
+        values, _ = hardware_configuration(name, str(artifact))
+        aliases = {'max_context': 'context', 'prefill_chunk': 'chunk', 'spec': 'backend',
+                   'draft_tokens': 'drafts', 'lm_head_draft': 'optimized',
+                   'cuda_graph': 'graphs', 'volta_fast_decode': 'fast_decode',
+                   'volta_long_attention': 'long_attention'}
+        for name, value in values.items():
+            field_name = aliases.get(name, name)
+            setattr(self, field_name, type(getattr(self, field_name))(value))
 
     def command(self) -> list[str]:
         args = [str(local_path(self.binary)), str(local_path(self.artifact)),
@@ -149,7 +186,8 @@ class Settings:
         if self.pp != 1:
             args += ['--pp', str(self.pp), '--pipeline-chunks', str(self.pipeline_chunks)]
         if self.ram_kv:
-            args += ['--ram-kv-window', str(self.ram_window), '--kv-capacity', str(self.ram_window),
+            args += ['--ram-kv-window', str(self.ram_window or 'auto'),
+                     '--ram-kv-ratio', self.ram_ratio.strip(),
                      '--ram-kv-budget-bytes', str(self.ram_budget)]
         elif self.kv_capacity.strip():
             args += ['--kv-capacity', self.kv_capacity.strip()]
@@ -161,6 +199,8 @@ class Settings:
                 args += ['--' + name.replace('_', '-'), value]
         if self.backend != 'none':
             args += ['--spec', self.backend, '--draft-tokens', str(self.drafts)]
+            if self.backend == 'mtp' and self.adaptive_mtp:
+                args += ['--mtp-adaptive']
             if self.optimized:
                 args += ['--lm-head-draft']
         if self.vision:
@@ -168,6 +208,14 @@ class Settings:
                      '--vision-max-tokens', str(self.vision_max_tokens)]
             if self.vision_device == 'cpu':
                 args += ['--pending-timeout-ms', '600000']
+        if self.vision_api_base_url.strip():
+            args += ['--vision-api-base-url', self.vision_api_base_url.strip(),
+                     '--vision-api-model', self.vision_api_model.strip()]
+            if self.vision_api_key:
+                args += ['--vision-api-key', self.vision_api_key]
+        if self.thinking_budget:
+            args += ['--thinking-budget', str(self.thinking_budget)]
+        args.extend(esp_arguments(self.esp_strength_percent))
         for enabled, flag in ((self.long_attention, '--volta-long-attention'),
                               (self.fast_decode, '--volta-fast-decode'),
                               (not self.graphs, '--no-cuda-graph'),
@@ -180,13 +228,15 @@ class Settings:
 
     def display_command(self) -> str:
         args = self.command()
-        if '--api-key' in args:
-            args[args.index('--api-key') + 1] = '<API_KEY>'
+        for flag in ('--api-key', '--vision-api-key'):
+            if flag in args:
+                args[args.index(flag) + 1] = '<API_KEY>'
         return shlex.join(args)
 
     def save(self, path: Path) -> None:
         data = asdict(self)
         del data['api_key']
+        del data['vision_api_key']
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(path.suffix + '.tmp')
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
@@ -201,7 +251,7 @@ class Settings:
             raise ValueError('Saved settings must be a JSON object')
         values = {}
         for item in fields(self):
-            if item.name == 'api_key' or item.name not in data:
+            if item.name in ('api_key', 'vision_api_key') or item.name not in data:
                 continue
             value = data[item.name]
             if type(value) is not type(getattr(self, item.name)):
@@ -235,21 +285,29 @@ class Settings:
             raise ValueError('Speculation must be none, mtp or dflash')
         if self.backend == 'mtp' and not 1 <= self.drafts <= 5:
             raise ValueError('MTP draft window must be 1..5; accepting zero is valid')
-        if self.backend == 'dflash' and (self.tp == 4 or not 1 <= self.drafts <= 7):
-            raise ValueError('27B DFlash requires TP1/TP2 and a draft window of 1..7')
+        if self.backend == 'dflash' and not 1 <= self.drafts <= 7:
+            raise ValueError('27B DFlash requires a draft window of 1..7; TP4 requires QUASAR NVFP4')
+        if self.backend == 'dflash' and self.tp == 4 and self.max_concurrency != 1:
+            raise ValueError('QUASAR TP4 DFlash requires concurrency 1')
         if not 0 <= self.prefix_cache_tokens <= 100000000:
             raise ValueError('Historical prefix cache budget must be 0..100000000 tokens (host RAM)')
-        if self.long_attention and (self.tp not in (2, 4) or (self.backend == 'dflash' and self.tp != 2) or
-                                    self.kv_dtype != 'int8' or self.ram_kv):
-            raise ValueError('Experimental long attention requires TP2/TP4 INT8 KV concurrency 1..8, Vision/DFlash TP2 only, no RAM-KV')
-        if self.fast_decode and ((self.backend == 'dflash' and self.tp != 2) or self.vision):
-            raise ValueError('Experimental fast decode requires QUASAR SM70 TP1/TP2/TP4 Text, DFlash TP2 only')
-        if self.vision and (self.tp != 2 or self.backend == 'dflash'):
-            raise ValueError('Vision requires TP2 None/MTP; fast decode remains Text-only')
+        if self.long_attention and (self.tp not in (2, 4) or self.kv_dtype != 'int8' or self.ram_kv):
+            raise ValueError('Experimental long attention requires TP2/TP4 with complete INT8 KV')
+        if self.vision and (self.backend == 'dflash' or (self.tp == 1 and self.vision_device != 'cpu')):
+            raise ValueError('Vision requires None/MTP; single-GPU QUASAR requires CPU Vision')
         if self.vision and local_path(self.artifact).name in ('qwen3_8_27b_q4_k_m.ninfer', 'qwen3_8_27b_fp8.ninfer'):
             raise ValueError('Q4_K_M and native FP8 do not support Vision')
         if self.vision_device not in ('gpu', 'cpu'):
             raise ValueError('Vision device must be gpu or cpu')
+        if bool(self.vision_api_base_url.strip()) != bool(self.vision_api_model.strip()):
+            raise ValueError('External Vision requires a base URL and model ID')
+        if self.vision and self.vision_api_base_url.strip():
+            raise ValueError('Choose built-in Vision or an external Vision API')
+        validate_esp(self.esp_strength_percent, self.tp, self.pp, self.max_concurrency, self.backend,
+                     vision=self.vision or bool(self.vision_api_base_url.strip()), ram_kv=self.ram_kv,
+                     fast_decode=self.fast_decode, long_attention=self.long_attention)
+        if not 0 <= self.thinking_budget <= 2147483647:
+            raise ValueError('Thinking budget must be 0..2147483647')
         if not 1 <= self.vision_max_tokens <= 32768:
             raise ValueError('Vision budget must be 1..32768')
         if self.kv_dtype not in ('int8', 'bf16') or not 1 <= self.max_concurrency <= 8:
@@ -259,12 +317,13 @@ class Settings:
                 not capacity.isdecimal() or int(capacity) < self.context):
             raise ValueError('KV capacity must be auto, empty, or at least context capacity')
         if self.ram_kv:
-            if self.vision or self.backend == 'dflash' or self.tp == 4 or self.max_concurrency != 1:
-                raise ValueError('RAM-KV requires TP1/TP2/PP2 concurrency 1 Text None/MTP')
-            minimum = self.chunk * (self.pipeline_chunks if self.pp == 2 else 1) + 8192
-            if (self.ram_window % 64 or not minimum <= self.ram_window <= self.context or
-                    not 0 < self.ram_budget <= 18446744073709551615):
-                raise ValueError(f'RAM-KV window must be a multiple of 64 in {minimum}..{self.context}; budget must be positive')
+            if ((self.vision and self.vision_device != 'cpu') or self.backend == 'dflash' or self.tp == 4 or
+                    (self.max_concurrency > 1 and (self.tp, self.pp) != (2, 1))):
+                raise ValueError('RAM-KV requires None/MTP, CPU Vision if enabled, and TP2 PP1 for concurrency')
+            wave = self.chunk * (self.pipeline_chunks if self.pp == 2 else 1)
+            ram_kv_cap(self.context, wave, self.ram_window, self.ram_ratio)
+            if not 0 < self.ram_budget <= 18446744073709551615:
+                raise ValueError('RAM-KV archive budget must be a positive uint64 value')
         for name in SAMPLING_LIMITS:
             validate_sampling(name, getattr(self, name))
         if local_path(self.artifact).name == 'qwen3_8_27b_fp8.ninfer' and self.tp != 4:
@@ -430,17 +489,24 @@ FIELDS = [
     ('context', 'Context capacity', None), ('kv_capacity', 'KV capacity / auto', None),
     ('kv_dtype', 'KV dtype', ('int8', 'bf16')), ('chunk', 'Prefill chunk', None),
     ('backend', 'Speculation', ('mtp', 'dflash', 'none')), ('drafts', 'Max drafts', None),
+    ('adaptive_mtp', 'Adaptive MTP drafts', (False, True)),
     ('optimized', 'Optimized draft head', (False, True)),
     ('vision', 'Vision ON / OFF', (False, True)),
     ('vision_device', 'Vision encoder GPU / CPU', ('gpu', 'cpu')),
     ('vision_max_tokens', 'Visual token budget', None),
-    ('fast_decode', 'Fast math (Text only)', (False, True)),
+    ('vision_api_base_url', 'Vision API base URL', None),
+    ('vision_api_model', 'Vision API model ID', None),
+    ('vision_api_key', 'Vision key (not saved)', None),
+    ('fast_decode', 'Experimental fast decode', (False, True)),
     ('long_attention', 'Long attention (Text/Vision)', (False, True)),
+    ('esp_strength_percent', 'ESP strength % (0 off)', None),
     ('ram_kv', 'Experimental RAM-KV', (False, True)),
-    ('ram_window', 'RAM-KV GPU tokens', None), ('ram_budget', 'RAM archive bytes', None),
+    ('ram_window', 'RAM-KV GPU cap per request (0 auto)', None),
+    ('ram_ratio', 'RAM-KV context tokens per GPU token', None), ('ram_budget', 'RAM archive bytes', None),
     ('graphs', 'CUDA Graphs', (False, True)), ('prefix_reuse', 'Prefix cache', (False, True)),
     ('prefix_cache_tokens', 'History RAM tokens (384K ~12.8 GiB + state; 0 off)', None),
     ('thinking', 'Default thinking', (False, True)), ('greedy', 'Force greedy', (False, True)),
+    ('thinking_budget', 'Thinking token cap (0 off)', None),
     ('preserve_thinking', 'Preserve thinking', (False, True)),
     ('max_concurrency', 'Max active requests', None),
     ('max_output', 'Max output tokens', None), ('host', 'API host', None),
@@ -482,7 +548,7 @@ class Launcher:
             self.draw(screen)
             height, width = screen.getmaxyx()
             put(screen, height - 3, 0, ' ' * (width - 1))
-            shown = '*' * len(text) if key == 'api_key' else text
+            shown = '*' * len(text) if key in ('api_key', 'vision_api_key') else text
             put(screen, height - 3, 1, label + ' (Enter save, Esc cancel): ' + shown,
                 curses.A_REVERSE)
             screen.refresh()
@@ -559,9 +625,11 @@ class Launcher:
     def show_experiments(self, screen) -> None:
         lines = [
             'EXPERIMENTAL INFERENCE - startup switches, default OFF',
-            'Fast math (Text only): NVFP4 FP32 scale-after-reduction and packed MTP W8 reductions.',
+            'ESP residual projection can change output. Try 25% with QUASAR v3 TP2/TP4 Text/None or MTP.',
+            'ESP requires concurrency 1, complete GPU KV and standard attention/decode. Restart to change strength.',
+            'Fast math: NVFP4 FP32 scale-after-reduction and packed MTP W8 reductions; Vision TP2/TP4 is experimental.',
             'Long attention (Text/images/video): complete history; different softmax/PV reduction order.',
-            'Long attention: TP2 Text None/MTP/DFlash; Vision None/MTP; complete INT8 KV.',
+            'Long attention: TP2/TP4 with complete INT8 KV, including QUASAR Vision.',
             'DFlash fast math changes target NVFP4 only; native W8/BF16 drafter is retained.',
             'DFlash7 TP2 / 85K raw-prefix: normal 122.65, long 167.49, fast 128.11, both 168.15 tok/s.',
             'DFlash both: +37.10%; HumanEval32 x2: 301.21->302.38 tok/s, not pass@1.',
@@ -575,7 +643,7 @@ class Launcher:
             'Prior 25 full-vocabulary probes: argmax 25/25, min cosine 0.998830814,',
             'max KL 0.001903103; only 9/25 pass the near-lossless bounds.',
             'Output and draft acceptance may change. IQ impact unknown; no current GPQA.',
-            'Vision keeps long attention enabled; fast math and RAM-KV remain Text-only.',
+            'CPU Vision with RAM-KV uses only the dense GPU window; text can use the full context.',
             'Vision preset starts with experiments OFF: 98K context / 4096 visual tokens.',
             'PP2: TP1 on two devices; serial decode, no established speed gain.',
             'RAM-KV: approximate retrieved history during prefill AND decode; quality can drop.',
@@ -649,7 +717,7 @@ class Launcher:
         start = max(0, self.selected - visible + 1)
         for row, (key, label, _) in enumerate(FIELDS[start:start + visible]):
             value = getattr(self.settings, key)
-            if key == 'api_key':
+            if key in ('api_key', 'vision_api_key'):
                 value = 'set (hidden)' if value else ''
             value = ('ON' if value else 'OFF') if isinstance(value, bool) else str(value)
             if len(value) > divider - 25:
@@ -678,7 +746,7 @@ class Launcher:
         put(screen, height - 4, 1, residency or self.notice)
         put(screen, height - 3, 1, 'u unload->RAM  g load->GPU  s start/stop  r restart  v metrics  l logs  q quit')
         persistence = 'settings autosaved' if self.settings_path else 'session settings only'
-        put(screen, height - 2, 1, 'Arrows/Tab field  Enter edit  c command  i impact  p preset  m model  (' + persistence + ')')
+        put(screen, height - 2, 1, 'Enter edit  c command  i impact  p preset  h hardware  m model  (' + persistence + ')')
         screen.refresh()
 
     def run(self, screen) -> None:
@@ -730,6 +798,14 @@ class Launcher:
                             self.profile = choice
                             self.notice = 'Preset applied; edit paths before starting if needed'
                             self.save_settings()
+                    elif key == ord('h'):
+                        choice = self.choose(screen, 'Generate V100 hardware configuration',
+                                             [(name, profile[0]) for name, profile in HARDWARE_PROFILES.items()])
+                        if choice:
+                            self.settings.apply_hardware_profile(choice)
+                            self.profile = choice
+                            self.notice = 'Configuration generated. Edit device IDs or show command with c.'
+                            self.save_settings()
                     elif key == ord('m'):
                         choices = [(str(path), name + ' / ' + str(path))
                                    for name, path in MODELS.items() if path.is_file()]
@@ -747,9 +823,9 @@ class Launcher:
                             value = getattr(self.settings, field)
                             setattr(self.settings, field, choices[(choices.index(value) + 1) % len(choices)])
                             if field == 'vision' and self.settings.vision:
-                                self.settings.fast_decode = False
                                 self.settings.prefix_reuse = False
-                                self.settings.ram_kv = False
+                                if self.settings.vision_device != 'cpu':
+                                    self.settings.ram_kv = False
                             if field == 'backend' and self.settings.backend in ('none', 'dflash'):
                                 self.settings.optimized = False
                             self.profile = 'custom'
@@ -763,7 +839,8 @@ class Launcher:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--profile', choices=PROFILES, help='apply a preset after loading saved settings')
+    parser.add_argument('--profile', choices=(*PROFILES, *HARDWARE_PROFILES),
+                        help='apply a preset or generate a V100 hardware configuration')
     parser.add_argument('--settings', type=Path, default=Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'ninfer/tui.json')
     parser.add_argument('--no-settings', action='store_true', help='do not read or save preferences')
     parser.add_argument('--binary', type=Path, help='explicit ninfer-serve executable')
@@ -772,7 +849,8 @@ def main() -> int:
     parser.add_argument('--log', type=Path, help='override the request JSONL log path')
     parser.add_argument('--print-command', action='store_true', help='print command without loading a model')
     args = parser.parse_args()
-    candidates = [ROOT / 'build-v100/apps/ninfer-serve', ROOT / 'build-v100-tp4/apps/ninfer-serve']
+    candidates = [ROOT / folder / 'apps/ninfer-serve'
+                  for folder in ('build-v100', 'build-v100-tp4', 'build-release', 'build')]
     binary = args.binary or next((path for path in candidates if path.is_file()), candidates[0])
     settings = Settings(binary=str(binary), artifact='')
     settings.apply_profile('quasar-mtp4')

@@ -61,7 +61,7 @@ void verify(const char* path) {
     {
         Binder binder(reader, 1);
         const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-            {.speculative = ninfer::SpeculativeBackend::Mtp}, 1);
+            {.speculative = ninfer::SpeculativeBackend::Mtp}, 1, 1, true);
         int mapped_embeddings = 0;
         for (const auto& placement : plan.materialization.host_objects) {
             if (placement.device_readable) {
@@ -75,6 +75,20 @@ void verify(const char* path) {
             require(object_name(binder.descriptor(placement.object)) != "text/token_embedding",
                     "single-GPU token embedding has a duplicate device copy");
         }
+    }
+    {
+        Binder binder(reader, 1);
+        const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
+            {.vision = true, .vision_device = ninfer::VisionDevice::Cpu,
+             .speculative = ninfer::SpeculativeBackend::Mtp}, 1);
+        bool embedding_on_gpu = false;
+        for (const auto& placement : plan.materialization.device_objects) {
+            const auto name = object_name(binder.descriptor(placement.object));
+            require(!name.starts_with("vision/"), "CPU Vision has GPU weights");
+            embedding_on_gpu |= name == "text/token_embedding";
+        }
+        require(embedding_on_gpu, "complete-KV single-GPU embedding must reside on the GPU");
+        require(plan.bindings.features.vision, "CPU Vision was not bound");
     }
     {
         Binder binder(reader, 1);
@@ -106,7 +120,6 @@ void verify(const char* path) {
     for (const int tp : {2, 4}) {
         for (const auto backend : {ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp,
                                    ninfer::SpeculativeBackend::DFlash}) {
-            if (tp == 4 && backend == ninfer::SpeculativeBackend::DFlash) { continue; }
             Binder binder(reader, tp);
             const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
                 {.speculative = backend,
@@ -171,7 +184,8 @@ void verify(const char* path) {
             require(backend == ninfer::SpeculativeBackend::Mtp ? mtp_objects > 0 : mtp_objects == 0,
                     "MTP startup selection is incorrect");
             require(dflash_objects == (backend == ninfer::SpeculativeBackend::DFlash
-                        ? std::array{66, 66, 0, 0} : std::array{0, 0, 0, 0}),
+                        ? (tp == 4 ? std::array{66, 10, 10, 10} : std::array{66, 0, 0, 0})
+                        : std::array{0, 0, 0, 0}),
                     "DFlash startup selection is incorrect");
             for (int rank = 0; rank < tp; ++rank) {
                 require(output_heads.at(rank) == 1 &&
@@ -182,51 +196,30 @@ void verify(const char* path) {
                     "QUASAR DFlash projections lost their W8 format");
         }
     }
-    for (int mode = 0; mode < 2; ++mode) {
-        Binder binder(reader, 4);
-        bool rejected = false;
-        try {
-            (void)bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-                {.vision = mode == 0, .volta_fast_decode = false,
-                 .speculative = mode == 1 ? ninfer::SpeculativeBackend::DFlash
-                                          : ninfer::SpeculativeBackend::Mtp}, 4);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        require(rejected, "unsupported TP4 Vision/DFlash combination admitted");
-    }
-    {
-        Binder binder(reader, 4);
-        const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-            {.volta_fast_decode = true, .speculative = ninfer::SpeculativeBackend::Mtp}, 4);
-        require(plan.bindings.features.volta_fast_decode,
-                "TP4 experimental fast-decode profile was not selected");
-    }
-    for (const auto device : {ninfer::VisionDevice::Gpu, ninfer::VisionDevice::Cpu}) {
-    for (const auto backend : {ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp}) {
-        Binder binder(reader, 2);
-        const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-            {.vision = true, .vision_device = device, .speculative = backend}, 2);
-        int vision_objects = 0;
-        int host_vision_objects = 0;
-        for (const auto& placement : plan.materialization.host_objects) {
-            host_vision_objects += object_name(binder.descriptor(placement.object)).starts_with("vision/");
-        }
-        for (const auto& placement : plan.materialization.device_objects) {
-            if (object_name(binder.descriptor(placement.object)).starts_with("vision/")) {
-                require(placement.device == 0, "Vision must live only on the primary TP2 device");
-                ++vision_objects;
+    for (const int tp : {2, 4}) {
+        for (const auto device : {ninfer::VisionDevice::Gpu, ninfer::VisionDevice::Cpu}) {
+            for (const auto backend : {ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp}) {
+                Binder binder(reader, tp);
+                const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
+                    {.vision = true, .vision_device = device, .volta_fast_decode = true,
+                     .speculative = backend}, tp);
+                int gpu_objects = 0;
+                int host_objects = 0;
+                for (const auto& placement : plan.materialization.host_objects) {
+                    host_objects += object_name(binder.descriptor(placement.object)).starts_with("vision/");
+                }
+                for (const auto& placement : plan.materialization.device_objects) {
+                    if (object_name(binder.descriptor(placement.object)).starts_with("vision/")) {
+                        require(placement.device == 0, "Vision weights must live on the primary rank");
+                        ++gpu_objects;
+                    }
+                }
+                require(plan.bindings.features.volta_fast_decode &&
+                            (device == ninfer::VisionDevice::Gpu ? gpu_objects == 333 && host_objects == 0
+                                                                : gpu_objects == 0 && host_objects == 333),
+                        "Vision fast-decode placement does not match the selected encoder device");
             }
         }
-        require((device == ninfer::VisionDevice::Gpu ? vision_objects > 0 && host_vision_objects == 0
-                                                    : vision_objects == 0 && host_vision_objects > 0) &&
-                !plan.bindings.features.volta_fast_decode,
-                "Vision weights must reside only on the selected encoder device");
-    }
-    }
-    {
-        Binder binder(reader, 2);
-        const auto plan = bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-            {.volta_fast_decode = true, .speculative = ninfer::SpeculativeBackend::Mtp}, 2);
-        require(plan.bindings.features.volta_fast_decode, "experimental profile was not selected");
     }
     {
         Binder binder(reader, 2);
@@ -236,18 +229,19 @@ void verify(const char* path) {
                     plan.bindings.dflash.projection_format == NumericFormat::W8G32_F16S,
                 "DFlash fast target profile changed the native W8 drafter");
     }
-    for (int mode = 0; mode < 3; ++mode) {
-        Binder binder(reader, 2);
-        bool rejected = false;
+    const auto require_rejection = [&](int tp, int pp, ninfer::targets::qwen3_6::StartupFeatures features) {
+        Binder binder(reader, tp * pp);
         try {
-            (void)bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4,
-                {.vision = true, .volta_fast_decode = mode == 0,
-                 .speculative = mode == 1 ? ninfer::SpeculativeBackend::DFlash
-                                          : ninfer::SpeculativeBackend::Mtp},
-                mode == 2 ? 1 : 2, mode == 2 ? 2 : 1);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        require(rejected, "unsupported experimental/Vision/DFlash/PP2 combination admitted");
+            (void)bind_artifact(binder, WeightsProfile::Qwen38QuasarNvfp4, features, tp, pp);
+        } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("unsupported QUASAR Vision/DFlash/PP2 profile admitted");
+    };
+    for (const int tp : {2, 4}) {
+        require_rejection(tp, 1, {.vision = true, .volta_fast_decode = true,
+                                  .speculative = ninfer::SpeculativeBackend::DFlash});
     }
+    require_rejection(1, 1, {.vision = true, .volta_fast_decode = true});
+    require_rejection(1, 2, {.vision = true, .volta_fast_decode = true});
 }
 } // namespace
 
@@ -256,8 +250,8 @@ int main() {
     if (!path || !*path) { std::cout << "SKIP: set NINFER_QUASAR_ARTIFACT\n"; return 77; }
     try {
         verify(path);
-        std::cout << "OK QUASAR exact packed ranges, 256 scale pairs, TP2/TP4 None/MTP placement, TP2 DFlash "
-                     "zero Text GPU Vision objects, TP2 Vision placement and experimental admission\n";
+        std::cout << "OK QUASAR exact packed ranges, 256 scale pairs, TP2/TP4 None/MTP placement, TP2/TP4 "
+                     "Vision fast-decode placement, TP2/TP4 DFlash and PP2 Vision rejection\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

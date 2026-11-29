@@ -13,13 +13,14 @@
 namespace ninfer::ops::detail {
 
 void gqa_remap_positions_launch(const Tensor& positions, const Tensor& page_indices,
-                                Tensor& out, cudaStream_t stream);
+                                const Tensor& table_rows, Tensor& out, cudaStream_t stream);
 
 enum class GqaAttentionRoute { SmallT, ChunkedSmallT, Prompt, VoltaFlash };
 
 struct GqaSmallTInvocation {
     const Tensor* valid_columns = nullptr;
     const Tensor* table_rows    = nullptr;
+    const Tensor* selected_column = nullptr;
     std::int32_t full_width     = 0;
     std::int32_t column_begin   = 0;
     std::int32_t width          = 0;
@@ -32,8 +33,9 @@ std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tok
 inline bool gqa_attention_uses_wide_long_verify(std::int32_t q_heads, std::int32_t tokens,
                                                DType cache_dtype, GqaExecutionEnvelope envelope) {
 #ifdef NINFER_VOLTA_BUILD
-    return q_heads == 12 && (tokens == 7 || tokens == 8) && cache_dtype == DType::I8 &&
-           envelope.volta_long_attention && envelope.max_visible_keys > 16390;
+    return (q_heads == 6 || (q_heads == 12 && envelope.max_visible_keys > 16390)) &&
+           (tokens == 7 || tokens == 8) && cache_dtype == DType::I8 &&
+           envelope.volta_long_attention;
 #else
     return false;
 #endif
@@ -64,7 +66,8 @@ void gqa_attention_small_t_launch(const Tensor& q, const Tensor& k, const Tensor
                                   PagedKVBatchLayerView cache, GqaExecutionEnvelope envelope,
                                   std::int32_t column_begin, std::int32_t width,
                                   Tensor& partial_acc, Tensor& partial_m, Tensor& partial_l,
-                                  Tensor& out, cudaStream_t stream);
+                                  Tensor& out, cudaStream_t stream, const Tensor* fused_gate = nullptr,
+                                  const Tensor* selected_column = nullptr);
 
 void gqa_attention_cached_small_t_launch(const Tensor& q, const Tensor& positions, float scale,
                                          const PagedKVLayerView& cache,

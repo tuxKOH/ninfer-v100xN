@@ -106,13 +106,14 @@ void speculative_prepare_verify_ids(const Tensor& anchors, const Tensor& drafts,
                                                   stream);
 }
 
-void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits,
+void speculative_accept_drafts(const Tensor& target_tokens, const Tensor& logits,
                                       const Tensor& drafts, const Tensor& current_extents,
                                       Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
                                       Tensor& licensed_counts, Tensor& accepted,
                                       std::int32_t token_domain, const SamplingConfig* configs,
-                                      WorkspaceArena& workspace, cudaStream_t stream) {
-    constexpr const char* op = "speculative_accept_greedy_drafts";
+                                      WorkspaceArena& workspace, cudaStream_t stream,
+                                      const SparseDraftDistribution& sparse_drafts) {
+    constexpr const char* op = "speculative_accept_drafts";
     const std::int32_t k     = drafts.ne[0];
     const std::int32_t batch = drafts.ne[1];
     if (k < 1) { throw std::invalid_argument("speculative_accept_greedy_drafts: K must be >=1"); }
@@ -139,13 +140,24 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
     if (configs == nullptr) {
         throw std::invalid_argument("speculative_accept_greedy_drafts: configs must be non-null");
     }
+    if (sparse_drafts.ids.data || sparse_drafts.probabilities.data) {
+        require_dtype(sparse_drafts.ids, DType::I32, op, "proposal ids");
+        require_dtype(sparse_drafts.probabilities, DType::FP32, op, "proposal probabilities");
+        const auto& ids = sparse_drafts.ids;
+        const auto& probabilities = sparse_drafts.probabilities;
+        if (ids.ne[0] <= 0 || ids.ne[0] > token_domain || ids.ne[1] != k || ids.ne[2] != batch ||
+            ids.ne[3] != 1 || probabilities.ne[0] != ids.ne[0] || probabilities.ne[1] != k ||
+            probabilities.ne[2] != batch || probabilities.ne[3] != 1) {
+            throw std::invalid_argument("speculative accept: invalid sparse proposal shape");
+        }
+    }
     auto scratch_scope = workspace.scope();
     const std::size_t bytes =
         speculative_accept_greedy_drafts_workspace_capacity_bytes(token_domain, k, k, batch, batch);
     const DeviceSpan scratch = bytes == 0 ? DeviceSpan{} : workspace.alloc_bytes(bytes);
-    detail::speculative_accept_greedy_drafts_launch(
+    detail::speculative_accept_drafts_launch(
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
-        licensed_counts, accepted, token_domain, configs, scratch, stream);
+        licensed_counts, accepted, token_domain, configs, scratch, stream, sparse_drafts);
 }
 
 void speculative_accept_greedy_tokens(const Tensor& target_tokens, const Tensor& drafts,
@@ -173,20 +185,34 @@ void speculative_accept_greedy_tokens(const Tensor& target_tokens, const Tensor&
         licensed_counts, accepted, token_domain, configs, stream);
 }
 
-void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors, Tensor& out,
-                                        cudaStream_t stream) {
+static void select_accepted_hidden(const Tensor& hidden, const Tensor& selectors,
+                                   const Tensor* lanes, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "speculative_select_accepted_hidden";
     require_dtype(hidden, DType::BF16, op, "hidden");
     if (hidden.ne[0] <= 0 || hidden.ne[1] <= 0 || hidden.ne[2] <= 0 || hidden.ne[3] != 1) {
         throw std::invalid_argument("speculative_select_accepted_hidden: invalid hidden shape");
     }
     require_vector(selectors, DType::I32, hidden.ne[2], op, "selectors");
+    if (lanes != nullptr) {
+        require_vector(*lanes, DType::I32, hidden.ne[2], op, "lanes");
+    }
     require_dtype(out, DType::BF16, op, "out");
-    if (out.ne[0] != hidden.ne[0] || out.ne[1] != hidden.ne[2] || out.ne[2] != 1 ||
-        out.ne[3] != 1) {
+    const bool valid_lanes = lanes != nullptr ? out.ne[1] >= hidden.ne[2]
+                                              : out.ne[1] == hidden.ne[2];
+    if (out.ne[0] != hidden.ne[0] || !valid_lanes || out.ne[2] != 1 || out.ne[3] != 1) {
         throw std::invalid_argument("speculative_select_accepted_hidden: invalid output shape");
     }
-    detail::speculative_select_accepted_hidden_launch(hidden, selectors, out, stream);
+    detail::speculative_select_accepted_hidden_launch(hidden, selectors, lanes, out, stream);
+}
+
+void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors,
+                                        Tensor& out, cudaStream_t stream) {
+    select_accepted_hidden(hidden, selectors, nullptr, out, stream);
+}
+
+void speculative_select_accepted_hidden(const Tensor& hidden, const Tensor& selectors,
+                                        const Tensor& lanes, Tensor& out, cudaStream_t stream) {
+    select_accepted_hidden(hidden, selectors, &lanes, out, stream);
 }
 
 void proposal_remap_token_ids(Tensor& proposal_tokens, const std::int32_t* id_map, std::int32_t n,

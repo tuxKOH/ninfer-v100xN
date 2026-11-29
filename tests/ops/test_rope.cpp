@@ -1,4 +1,5 @@
 #include "ninfer/ops/rope.h"
+#include "ninfer/ops/rmsnorm.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -410,6 +411,103 @@ int run_vision_packed_case() {
     return failures;
 }
 
+int run_qk_rmsnorm_rope_case(int tokens, int first_position) {
+    constexpr int dim = 256;
+    constexpr float eps = 1.0e-6F;
+    const Geometry geometry{"TP4 qk rmsnorm + rope", dim, 64, 1, tokens, kTextTheta};
+    const auto q = make_bf16_input(dense_elements(dim, 6, tokens), 0x5001U);
+    const auto k = make_bf16_input(dense_elements(dim, 1, tokens), 0x5002U);
+    const auto qw = make_bf16_input(dim, 0x5003U);
+    const auto kw = make_bf16_input(dim, 0x5004U);
+    const auto positions = make_positions(1, tokens, first_position);
+    GuardedDeviceBuffer q_input(q.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer k_input(k.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer q_weight(dim * sizeof(std::uint16_t));
+    GuardedDeviceBuffer k_weight(dim * sizeof(std::uint16_t));
+    GuardedDeviceBuffer q_output(q_input.bytes()), k_output(k_input.bytes());
+    GuardedDeviceBuffer q_separate(q_input.bytes()), k_separate(k_input.bytes());
+    GuardedDeviceBuffer pos_buffer(positions.size() * sizeof(int));
+    q_input.copy_from_host(to_bf16_bits(q).data(), q_input.bytes());
+    k_input.copy_from_host(to_bf16_bits(k).data(), k_input.bytes());
+    q_weight.copy_from_host(to_bf16_bits(qw).data(), q_weight.bytes());
+    k_weight.copy_from_host(to_bf16_bits(kw).data(), k_weight.bytes());
+    pos_buffer.copy_from_host(positions.data(), pos_buffer.bytes());
+    const Tensor tq(q_input.data(), DType::BF16, {dim, 6, tokens});
+    const Tensor tk(k_input.data(), DType::BF16, {dim, 1, tokens});
+    const Tensor twq(q_weight.data(), DType::BF16, {dim});
+    const Tensor twk(k_weight.data(), DType::BF16, {dim});
+    const Tensor tp(pos_buffer.data(), DType::I32, {tokens});
+    Tensor oq(q_output.data(), DType::BF16, {dim, 6, tokens});
+    Tensor ok(k_output.data(), DType::BF16, {dim, 1, tokens});
+    Tensor rq(q_separate.data(), DType::BF16, {dim, 6, tokens});
+    Tensor rk(k_separate.data(), DType::BF16, {dim, 1, tokens});
+    ops::qk_rmsnorm_rope(tq, tk, twq, twk, eps, tp, 64, kTextTheta, {}, oq, ok, nullptr);
+    ops::rmsnorm(tq, twq, eps, true, rq, nullptr);
+    ops::rmsnorm(tk, twk, eps, true, rk, nullptr);
+    ops::rope(tp, 64, kTextTheta, rq, rk, nullptr);
+    cuda_synchronize();
+
+    const auto verify = [&](int heads, const std::vector<float>& input,
+                            const std::vector<float>& weight, const GuardedDeviceBuffer& output,
+                            const GuardedDeviceBuffer& separate) {
+        std::vector<float> normalized(input.size());
+        for (std::size_t base = 0; base < input.size(); base += dim) {
+            double sum = 0.0;
+            for (int i = 0; i < dim; ++i) {
+                const double x = input[base + i];
+                sum += x * x;
+            }
+            const double denominator = std::sqrt(sum / dim + eps);
+            for (int i = 0; i < dim; ++i) {
+                const double value = input[base + i] * (1.0 + weight[i]) / denominator;
+                normalized[base + i] = bf16_to_f32(f32_to_bf16(static_cast<float>(value)));
+            }
+        }
+        const auto bits = from_device<std::uint16_t>(output.data(), input.size());
+        const auto expected = rope_oracle(normalized, positions, geometry, heads);
+        const auto actual = gather_dense(bits, dim * heads, dim * heads, tokens);
+        int failures = verify_rope_profile(geometry.label, actual, expected, normalized,
+                                           geometry, heads);
+        failures += verify_exact(geometry.label, bits,
+                                 from_device<std::uint16_t>(separate.data(), input.size()));
+        failures += output.verify_guards(geometry.label);
+        return failures;
+    };
+    int failures = verify(6, q, qw, q_output, q_separate) +
+                   verify(1, k, kw, k_output, k_separate);
+#ifdef NINFER_VOLTA_BUILD
+    GuardedDeviceBuffer coefficients(2 * 32 * tokens * sizeof(float));
+    Tensor image(coefficients.data(), DType::FP32, {2, 32, tokens});
+    cudaStream_t stream = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "rope image stream");
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "rope image capture");
+    ops::prepare_rope_r64_image(tp, kTextTheta, image, stream);
+    ops::qk_rmsnorm_rope(tq, tk, twq, twk, eps, tp, 64, kTextTheta, {}, oq, ok, stream, image);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "rope image capture end");
+    cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "rope image graph");
+    for (int offset : {0, 1, 85'002, 177'009}) {
+        const auto changed = make_positions(1, tokens, first_position + offset);
+        pos_buffer.copy_from_host(changed.data(), pos_buffer.bytes());
+        cuda_check(cudaGraphLaunch(executable, stream), "rope image replay");
+        ops::qk_rmsnorm_rope(tq, tk, twq, twk, eps, tp, 64, kTextTheta, {}, rq, rk, stream);
+        cuda_check(cudaStreamSynchronize(stream), "rope image replay completion");
+        failures += verify_exact("rope image Q",
+            from_device<std::uint16_t>(q_output.data(), q.size()),
+            from_device<std::uint16_t>(q_separate.data(), q.size()));
+        failures += verify_exact("rope image K",
+            from_device<std::uint16_t>(k_output.data(), k.size()),
+            from_device<std::uint16_t>(k_separate.data(), k.size()));
+        failures += coefficients.verify_guards("rope image guards");
+    }
+    cuda_check(cudaGraphExecDestroy(executable), "rope image executable destroy");
+    cuda_check(cudaGraphDestroy(graph), "rope image definition destroy");
+    cuda_check(cudaStreamDestroy(stream), "rope image stream destroy");
+#endif
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -432,6 +530,9 @@ int main() {
     failures += run_single_case({"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
     failures += run_vision_packed_case();
+    failures += run_qk_rmsnorm_rope_case(1, 2048);
+    failures += run_qk_rmsnorm_rope_case(5, 85'000);
+    failures += run_qk_rmsnorm_rope_case(8, 2'048);
 
     // DFlash proposal consumes 2..16 tokens; context append uses the single-K form.
     failures += run_pair_case({"35b dflash proposal", 128, 128, 1, 16, kTextTheta}, 32, 8, 262'128);

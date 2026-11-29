@@ -59,15 +59,16 @@ PagedKVCacheLayout plan_cache(LayoutBuilder& builder, std::uint32_t layers, std:
         // Key summaries are written per KV page and scanned only on a retrieval
         // refresh. The hot attention KV and query statistics remain device-local.
         LayoutBuilder host;
+        const auto lane_layers = static_cast<int>(layers) * table_rows;
         layout.host_retrieval_keys = host_retrieval_keys;
         layout.retrieval_keys = (host_retrieval_keys ? host : builder).add_tensor(DType::FP32,
-            {head_dim, kv_heads, static_cast<int>(logical_pages), static_cast<int>(layers)}, 256, "retrieval K");
+            {head_dim, kv_heads, static_cast<int>(logical_pages), lane_layers}, 256, "retrieval K");
         layout.retrieval_query = builder.add_tensor(DType::FP32,
-            {head_dim, kv_heads, static_cast<int>(layers)}, 256, "retrieval Q");
+            {head_dim, kv_heads, lane_layers}, 256, "retrieval Q");
         layout.retrieval_fallback = builder.add_tensor(DType::FP32,
-            {head_dim, kv_heads, static_cast<int>(layers)}, 256, "retrieval fallback Q");
-        layout.retrieval_counts = builder.add_tensor(DType::I32, {static_cast<int>(layers)}, 256, "retrieval counts");
-        layout.retrieval_span = builder.add_tensor(DType::I32, {2}, 256, "retrieval span");
+            {head_dim, kv_heads, lane_layers}, 256, "retrieval fallback Q");
+        layout.retrieval_counts = builder.add_tensor(DType::I32, {lane_layers}, 256, "retrieval counts");
+        layout.retrieval_span = builder.add_tensor(DType::I32, {2, table_rows}, 256, "retrieval span");
         layout.retrieval_scores = builder.add_tensor(DType::FP32,
             {static_cast<int>((logical_pages + 1) / 2)}, 256, "retrieval scores");
     }
@@ -115,8 +116,8 @@ PagedKVCache::PagedKVCache(DeviceSpan backing, const PagedKVCacheLayout& layout)
     }
 }
 
-PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, Tensor block_table) noexcept
-    : cache_(&cache), block_table_(block_table) {}
+PagedKVCacheView::PagedKVCacheView(const PagedKVCache& cache, std::int32_t row) noexcept
+    : cache_(&cache), row_(row) {}
 
 std::uint32_t PagedKVCacheView::max_context() const noexcept {
     return cache_ == nullptr ? 0 : cache_->max_context();
@@ -124,17 +125,18 @@ std::uint32_t PagedKVCacheView::max_context() const noexcept {
 
 PagedKVLayerView PagedKVCacheView::layer_view(std::uint32_t layer) const {
     if (cache_ == nullptr) { throw std::logic_error("Paged KV execution view is empty"); }
-    return cache_->layer_view(layer, block_table_);
+    return cache_->layer_view(layer, row_);
 }
 
 PagedKVCacheView PagedKVCache::execution_view(const PagedKVAllocation& allocation) const {
     if (!allocation.belongs_to(pool_)) {
         throw std::invalid_argument("Paged KV allocation belongs to another cache pool");
     }
-    return PagedKVCacheView(*this, allocation.block_table());
+    if (allocation.bound_row() < 0) { throw std::logic_error("Paged KV allocation is not bound"); }
+    return PagedKVCacheView(*this, allocation.bound_row());
 }
 
-PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, Tensor block_table) const {
+PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, std::int32_t row) const {
     if (layer >= layers_) { throw std::out_of_range("Paged KV layer is out of range"); }
     const bool quantized     = dtype_ == DType::I8;
     const std::size_t stride = quantized ? 4ULL : 2ULL;
@@ -144,14 +146,14 @@ PagedKVLayerView PagedKVCache::layer_view(std::uint32_t layer, Tensor block_tabl
         .v_pages       = pool_.plane(base + 1),
         .k_scale_pages = quantized ? pool_.plane(base + 2) : Tensor(),
         .v_scale_pages = quantized ? pool_.plane(base + 3) : Tensor(),
-        .block_table   = block_table,
+        .block_table   = pool_.block_table_row(row),
         .head_dim      = head_dim_,
         .num_kv_heads  = kv_heads_,
         .dtype         = dtype_,
         .quant_group   = quant_group_,
-        .read_indices = pool_.read_indices(),
-        .read_table = pool_.read_tables(),
-        .read_capacity = pool_.ram_enabled() ? pool_.page_group_count() * kPagedKVPageSize : 0U,
+        .read_indices = pool_.ram_enabled() ? pool_.read_indices().slice(1, row, 1) : Tensor{},
+        .read_table = pool_.ram_enabled() ? pool_.read_tables().slice(1, row, 1) : Tensor{},
+        .read_capacity = pool_.ram_enabled() ? pool_.page_group_count() / pool_.table_row_count() * kPagedKVPageSize : 0U,
     };
 }
 
@@ -172,7 +174,7 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer) const 
         .quant_group   = quant_group_,
         .read_indices = pool_.read_indices(),
         .read_tables = pool_.read_tables(),
-        .read_capacity = pool_.ram_enabled() ? pool_.page_group_count() * kPagedKVPageSize : 0U,
+        .read_capacity = pool_.ram_enabled() ? pool_.page_group_count() / pool_.table_row_count() * kPagedKVPageSize : 0U,
     };
 }
 

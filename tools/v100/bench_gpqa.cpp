@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <regex>
@@ -159,8 +160,10 @@ void check_frontends(int argc, char** argv) {
 }
 
 void run(const char* artifact, const char* cases_path, const char* report_path,
-         const std::string& profile, std::size_t count, unsigned max_output, unsigned capacity) {
-    require(profile == "default" || profile == "long" || profile == "nvfp4" || profile == "q4",
+         const std::string& profile, std::size_t count, unsigned max_output, unsigned capacity,
+         unsigned streams, unsigned kv_capacity) {
+    require(profile == "default" || profile == "long" || profile == "fast" ||
+                profile == "nvfp4" || profile == "q4",
             "invalid profile");
     const auto suite = read_json(cases_path);
     Json report{{"benchmark", suite.at("benchmark")}, {"source", suite.at("source")},
@@ -182,17 +185,26 @@ void run(const char* artifact, const char* cases_path, const char* report_path,
     options.tp = 2;
     options.devices = {0, 1};
     require(capacity >= 85000 + max_output, "capacity cannot hold the full prompt and output budget");
+    require(streams >= 1 && streams <= 8, "streams must be in [1,8]");
+    const auto tokens_per_request = ((std::min(capacity, 85000 + max_output + 3) + 63) / 64) * 64;
+    require(kv_capacity >= capacity, "shared KV capacity must be at least the context capacity");
     options.max_context = capacity;
-    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(capacity);
+    // A request reserves space for its full output budget before admission.
+    const unsigned active = std::min(streams, kv_capacity / tokens_per_request);
+    options.max_concurrency = active;
+    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(kv_capacity);
+    options.pending_timeout_ms = 1800000;
     options.prefill_chunk = 2560;
     options.kv_cache = ninfer::KvCacheStorage::Int8Group64;
     options.use_cuda_graph = true;
     options.enable_vision = false;
     options.volta_long_attention = profile == "long";
+    options.volta_fast_decode = profile == "fast";
     options.speculative.backend = ninfer::SpeculativeBackend::Mtp;
     options.speculative.draft_tokens = 4;
     options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
-    std::cout << "loading " << profile << std::endl;
+    std::cout << "loading " << profile << ", streams=" << streams << ", active=" << active
+              << ", shared KV=" << kv_capacity << std::endl;
     ninfer::artifact::Reader artifact_reader(artifact);
     auto decoder = tokenizer(artifact_reader);
     const auto close_think = decoder.encode("</think>");
@@ -216,15 +228,28 @@ void run(const char* artifact, const char* cases_path, const char* report_path,
     request.execution.sampling.frequency_penalty = 0;
     request.stop.include_model_defaults = false;
     request.stop.token_ids = {248044, 248046};
-    std::size_t completed = 0;
+    struct Pending {
+        const Json* test;
+        std::future<ninfer::GenerationResult> result;
+    };
+    std::vector<Pending> pending;
     for (const auto& test : suite.at("cases")) {
+        if (pending.size() == count) break;
         const bool exists = std::any_of(report["runs"].begin(), report["runs"].end(),
             [&](const Json& saved) { return saved.at("id") == test.at("id"); });
         if (exists) continue;
-        if (completed++ == count) break;
-        std::cout << "start " << profile << " id=" << test.at("id") << std::endl;
+        pending.push_back({&test, {}});
+    }
+    const auto generate = [&](Pending& item) {
+        const auto& test = *item.test;
+        std::cout << "submit " << profile << " id=" << test.at("id") << std::endl;
         auto prompt = test.at("prompt_ids").get<Tokens>();
-        const auto result = engine.generate(engine.prepare_tokens(std::move(prompt), false), request);
+        auto handle = engine.submit(engine.prepare_tokens(std::move(prompt), false), request);
+        item.result = std::async(std::launch::async, [handle = std::move(handle)]() mutable {
+            return handle.wait();
+        });
+    };
+    const auto save_result = [&](const Json& test, const ninfer::GenerationResult& result) {
         const auto text = decoder.decode(result.generated_token_ids);
         const auto closed = text.find("</think>");
         const bool thinking_ended = closed != std::string::npos;
@@ -248,6 +273,8 @@ void run(const char* artifact, const char* cases_path, const char* report_path,
             {"thinking_ended", thinking_ended},
             {"prefill_seconds", result.timings.prefill_seconds}, {"decode_seconds", seconds},
             {"committed_wall_tps", seconds > 0 ? timed_tokens / seconds : 0},
+            {"submitted_streams", streams}, {"max_active_requests", active},
+            {"shared_kv_capacity", kv_capacity},
             {"speculative", {{"rounds", result.speculative.rounds},
                 {"drafted", result.speculative.drafted_tokens}, {"accepted", result.speculative.accepted_tokens},
                 {"fallback", result.speculative.fallback_steps}}},
@@ -257,6 +284,21 @@ void run(const char* artifact, const char* cases_path, const char* report_path,
         save(report_path, report);
         row.erase("content"); row.erase("reasoning"); row.erase("token_ids");
         std::cout << row.dump() << std::endl;
+    };
+    for (std::size_t begin = 0; begin < pending.size(); begin += streams) {
+        const auto end = std::min(pending.size(), begin + streams);
+        for (auto i = begin; i < end; ++i) generate(pending[i]);
+        auto remaining = end - begin;
+        while (remaining > 0) {
+            for (auto i = begin; i < end; ++i) {
+                auto& item = pending[i];
+                if (item.result.valid() &&
+                    item.result.wait_for(std::chrono::milliseconds(20)) == std::future_status::ready) {
+                    save_result(*item.test, item.result.get());
+                    --remaining;
+                }
+            }
+        }
     }
 }
 } // namespace
@@ -271,14 +313,16 @@ int main(int argc, char** argv) {
             prepare(argv[2], argv[3], argv[4], argv[5]);
             return 0;
         }
-        if (argc == 9 && std::string(argv[1]) == "run") {
+        if ((argc == 9 || argc == 11) && std::string(argv[1]) == "run") {
+            const unsigned capacity = std::stoul(argv[8]);
             run(argv[2], argv[3], argv[4], argv[5], std::stoul(argv[6]), std::stoul(argv[7]),
-                std::stoul(argv[8]));
+                capacity, argc == 11 ? std::stoul(argv[9]) : 1,
+                argc == 11 ? std::stoul(argv[10]) : capacity);
             return 0;
         }
         std::cerr << "usage: probe prepare WEIGHTS QUESTIONS CORPUS CASES\n"
                      "       probe frontends REFERENCE CANDIDATE...\n"
-                     "       probe run WEIGHTS CASES REPORT default|long|nvfp4|q4 COUNT MAX_OUTPUT CAPACITY\n";
+                     "       probe run WEIGHTS CASES REPORT default|long|fast|nvfp4|q4 COUNT MAX_OUTPUT CAPACITY [STREAMS SHARED_KV_CAPACITY]\n";
         return 2;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

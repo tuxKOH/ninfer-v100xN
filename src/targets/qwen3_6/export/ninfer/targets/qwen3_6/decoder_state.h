@@ -63,10 +63,10 @@ public:
 
 private:
     friend class PagedKVCache;
-    PagedKVCacheView(const PagedKVCache& cache, Tensor block_table) noexcept;
+    PagedKVCacheView(const PagedKVCache& cache, std::int32_t row) noexcept;
 
     const PagedKVCache* cache_ = nullptr;
-    Tensor block_table_;
+    std::int32_t row_ = 0;
 };
 
 class PagedKVCache {
@@ -90,7 +90,7 @@ public:
 
     [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
 
-    // Persistent single-request retrieval state; empty on the full-history route.
+    // Persistent retrieval state, laid out as one contiguous layer group per lane.
     Tensor retrieval_keys;
     Tensor retrieval_query;
     Tensor retrieval_fallback;
@@ -100,7 +100,7 @@ public:
 
 private:
     friend class PagedKVCacheView;
-    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, Tensor block_table) const;
+    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, std::int32_t row) const;
 
     std::unique_ptr<PinnedHostBuffer> host_keys_;
     PagedKVPool pool_;

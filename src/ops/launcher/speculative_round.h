@@ -15,13 +15,14 @@ void speculative_prepare_verify_ids_launch(const Tensor& anchors, const Tensor& 
                                            const Tensor& current_extents, Tensor& verify_ids,
                                            cudaStream_t stream);
 
-void speculative_accept_greedy_drafts_launch(const Tensor& target_tokens, const Tensor& logits,
+void speculative_accept_drafts_launch(const Tensor& target_tokens, const Tensor& logits,
                                              const Tensor& drafts, const Tensor& current_extents,
                                              Tensor& lengths, Tensor& anchors,
                                              Tensor& licensed_tokens, Tensor& licensed_counts,
                                              Tensor& accepted, std::int32_t token_domain,
                                              const SamplingConfig* configs, DeviceSpan workspace,
-                                             cudaStream_t stream);
+                                             cudaStream_t stream,
+                                             const SparseDraftDistribution& sparse_drafts);
 void speculative_accept_greedy_tokens_launch(const Tensor& target_tokens, const Tensor& drafts,
                                              const Tensor& current_extents, Tensor& lengths,
                                              Tensor& anchors, Tensor& licensed_tokens,
@@ -30,7 +31,7 @@ void speculative_accept_greedy_tokens_launch(const Tensor& target_tokens, const 
                                              const SamplingConfig* configs, cudaStream_t stream);
 
 void speculative_select_accepted_hidden_launch(const Tensor& hidden, const Tensor& selectors,
-                                               Tensor& out, cudaStream_t stream);
+    const Tensor* lanes, Tensor& out, cudaStream_t stream);
 
 void proposal_remap_token_ids_launch(Tensor& proposal_tokens, const std::int32_t* id_map,
                                      std::int32_t n, cudaStream_t stream);

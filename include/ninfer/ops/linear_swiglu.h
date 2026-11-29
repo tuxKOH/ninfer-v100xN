@@ -146,8 +146,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
 //     convenience overload of THIS Op therefore still requires a non-null workspace, unlike
 //     NVFP4's).
 //
-// W8G32_F16S is NOT registered here: its linear_swiglu profile ([12288,2048]) belongs only to the
-// MTP head, which stays single-device (never sharded by the qwen3_6_27b ShardPlan).
+// SM70 TP4 T1 also admits the prepacked W8G32_F16S MTP gate/up shard. One
+// block evaluates each pair while retaining the BF16 gate and up projections
+// before SiLU. This specialization needs no transient workspace.
 //
 // SM70 TP4 NVFP4 VoltaQpnPrepacked A16 at T1..8 additionally accepts a replicated
 // FP16 input, including the BF16-rounded FP16 image produced by the published collective
@@ -165,10 +166,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
 
 /**
  * Returns the caller-owned transient capacity required by linear_swiglu_column_parallel() for
- * every T in [min_tokens,max_tokens], evaluated at the SHARD shape (gate_up_rows=17408,
- * input_rows=5120 for the registered formats). NVFP4 admits A16Only and AllowA4; Q4G64_F16S and
- * GGML_K admit only A16Only. Q4/GGML_K split routes use a caller-owned projected plane, so this
- * function reports their nonzero capacity. Invalid formats, policies, or intervals throw.
+ * every T in [min_tokens,max_tokens]. The supported shards have K=5120 and
+ * gate_up_rows=17408 at TP2 or 8704 at TP4. NVFP4 admits A16Only and AllowA4.
+ * Q4G64_F16S and GGML_K use a caller-owned projection. The SM70 TP4 T1 W8G32_F16S
+ * specialization admits A16Only. Invalid formats, policies, or intervals throw.
  */
 [[nodiscard]] std::size_t linear_swiglu_column_parallel_workspace_capacity_bytes(
     QType qtype, LinearPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens, int tp);
@@ -201,5 +202,15 @@ void linear_swiglu_column_parallel(std::span<const Tensor> x, std::span<const We
  */
 void linear_swiglu_column_parallel(std::span<const Tensor> x, std::span<const Weight> w,
                                    std::span<const Tensor> out, const ExecutionContext& ec);
+
+struct ReplicatedRmsNorm;
+class PeerEvents;
+
+// Consume an SM70 TP4 width-five published residual and form its rounded
+// normalization image before the local gate/up projection.
+void linear_swiglu_published_norm_column_parallel(
+    std::span<const Tensor> residual, std::span<const Weight> gate_up,
+    std::span<const Tensor> output, const ReplicatedRmsNorm& norm,
+    const ExecutionContext& ec, const PeerEvents& events);
 
 } // namespace ninfer::ops

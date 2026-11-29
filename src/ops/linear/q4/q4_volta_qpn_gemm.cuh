@@ -54,6 +54,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 
@@ -72,10 +73,10 @@ struct Q4VoltaQpnSchedule {
 //
 // `kBlk` is how many Q4 groups a lane reads before consuming any of them; kBlk * kCodeB bytes.
 // It trades registers for read efficiency and the right value depends on n -- see the launcher.
-template <int kTiles, int kBlk>
+template <int kTiles, int kBlk, class Activation = __nv_bfloat16, bool Prepacked = false>
 __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_gemm_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales,
-    const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int n, int k, int t,
+    const Activation* __restrict__ x, __nv_bfloat16* __restrict__ out, int n, int k, int t,
     int padded_groups, int out_ld) {
     using S = Q4VoltaQpnSchedule;
     constexpr int kGroupK = Q4RowSplitStorage::kGroupK;
@@ -141,9 +142,17 @@ __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_
         for (int e = 0; e < kBlk; ++e) {
             const int g           = min(gb + e, last);
             const std::uint8_t* p = crow + static_cast<std::int64_t>(g) * kCodeB;
-            cw[2 * e]             = __ldg(reinterpret_cast<const uint4*>(p));
-            cw[2 * e + 1]         = __ldg(reinterpret_cast<const uint4*>(p + 16));
-            scv[e]                = good ? srow[g] : static_cast<std::uint16_t>(0);
+            if constexpr (Prepacked) {
+                const int index = blockIdx.x * padded_groups + g;
+                const auto* packed = reinterpret_cast<const uint4*>(codes) + index * 64 + lane;
+                cw[2 * e] = __ldg(packed);
+                cw[2 * e + 1] = __ldg(packed + 32);
+                scv[e] = __ldg(reinterpret_cast<const std::uint16_t*>(scales) + index * 32 + lane);
+            } else {
+                cw[2 * e] = __ldg(reinterpret_cast<const uint4*>(p));
+                cw[2 * e + 1] = __ldg(reinterpret_cast<const uint4*>(p + 16));
+                scv[e] = good ? srow[g] : static_cast<std::uint16_t>(0);
+            }
         }
 
     for (int e = 0; e < blk; ++e) {
@@ -172,25 +181,22 @@ __global__ __launch_bounds__(Q4VoltaQpnSchedule::kThreads, 8) void q4_volta_qpn_
 #pragma unroll
             for (int tile = 0; tile < kTiles; ++tile) {
                 const int row = tile * S::kRowsPerTile + r;
-                half2 a[4];
+                uint4 operand{};
                 if (row < t) {
-                    const __nv_bfloat16* xrow = x + static_cast<std::int64_t>(row) * k + kbase;
-                    const uint4 raw           = *reinterpret_cast<const uint4*>(xrow);
-                    const auto* src           = reinterpret_cast<const __nv_bfloat16*>(&raw);
-                    __half tmp[8];
+                    const Activation* xrow = x + static_cast<std::int64_t>(row) * k + kbase;
+                    operand = *reinterpret_cast<const uint4*>(xrow);
+                    if constexpr (!std::is_same_v<Activation, half>) {
+                        const auto* src = reinterpret_cast<const __nv_bfloat16*>(&operand);
+                        alignas(16) half tmp[8];
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        tmp[j] = __float2half(__bfloat162float(src[j]));
+                        for (int j = 0; j < 8; ++j) {
+                            tmp[j] = __float2half(__bfloat162float(src[j]));
+                        }
+                        operand = *reinterpret_cast<const uint4*>(tmp);
                     }
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) { a[j] = *reinterpret_cast<const half2*>(tmp + 2 * j); }
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) { a[j] = __half2half2(__ushort_as_half(0)); }
                 }
-                const unsigned* A = reinterpret_cast<const unsigned*>(a);
-                volta_mma_qp_n(c[tile], A[0], A[1], B[0], B[1]); // k slice 0
-                volta_mma_qp_n(c[tile], A[2], A[3], B[2], B[3]); // k slice 1
+                volta_mma_qp_n(c[tile], operand.x, operand.y, B[0], B[1]);
+                volta_mma_qp_n(c[tile], operand.z, operand.w, B[2], B[3]);
             }
         }
     }

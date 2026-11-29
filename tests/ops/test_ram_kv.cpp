@@ -17,10 +17,19 @@ namespace {
 int retrieval_oracles(int heads, DType dtype, int base) {
     const Geometry geometry{"retrieval", heads * 6, heads};
     const int tokens = 193, end = base + tokens;
-    auto host = make_cache(geometry, dtype, end, 773);
+    const int logical_base = (base / kPagedKVPageSize) * kPagedKVPageSize;
+    const int first_page = logical_base / kPagedKVPageSize;
+    auto host = make_cache(geometry, dtype, end - logical_base, 773);
     DeviceCache cache(host, MappingPattern::Fragmented);
-    const auto view = cache.batch_view();
-    const int pages = view.block_tables.ne[0];
+    auto view = cache.batch_view();
+    // Only the pages touched by this append are resident, even at a large logical offset.
+    const int pages = first_page + view.block_tables.ne[0];
+    std::vector<int> page_table(pages, -1);
+    CUDA_CHECK(cudaMemcpy(page_table.data() + first_page, view.block_tables.data,
+                          view.block_tables.bytes(), cudaMemcpyDeviceToHost));
+    GuardedDeviceBuffer dtable(pages * sizeof(int));
+    dtable.copy_from_host(page_table.data(), pages * sizeof(int));
+    view.block_tables = Tensor(dtable.data(), DType::I32, {pages, 1});
     std::vector<int> positions(tokens);
     for (int t = 0; t < tokens; ++t) { positions[t] = base + t; }
     const int span[2] = {base + 13, base + 129};
@@ -59,39 +68,56 @@ int retrieval_oracles(int heads, DType dtype, int base) {
             }
             max_q = std::max({max_q, std::abs(actual_q[h * 256 + d] - expected_q),
                                        std::abs(actual_f[h * 256 + d] - expected_f)});
-            for (int p = base / 64; p <= (end - 1) / 64; ++p) {
+            for (int p = base / 64; p < end / 64; ++p) {
                 double expected_k = 0;
-                const int n = std::min(64, end - p * 64);
-                for (int t = 0; t < n; ++t) {
+                for (int t = 0; t < 64; ++t) {
                     const int position = p * 64 + t;
-                    double x = cache_value(host, true, h, position, d);
+                    double x = cache_value(host, true, h, position - logical_base, d);
                     if (d < 64) {
                         const int partner = d < 32 ? d + 32 : d - 32;
-                        const double y = cache_value(host, true, h, position, partner);
+                        const double y = cache_value(host, true, h, position - logical_base, partner);
                         const double angle = position * std::pow(1e7, -2.0 * (d % 32) / 64);
                         x = x * std::cos(angle) + (d < 32 ? y : -y) * std::sin(angle);
                     }
-                    expected_k += x / n;
+                    expected_k += x / 64;
                 }
                 max_k = std::max(max_k, std::abs(actual_k[(p * heads + h) * 256 + d] - expected_k));
             }
+            if (end % 64) { failures += actual_k[((end / 64) * heads + h) * 256 + d] != 0; }
         }
     }
     failures += max_q > 2e-5 || max_k > (base == 0 ? 2e-6 : 3e-4);
-    // Recompute an overwritten/truncated partial page with a masked provisional suffix.
-    const int valid = 7;
-    GuardedDeviceBuffer dv(4); dv.copy_from_host(&valid, 4);
-    ops::kv_retrieval_key_summary(view, tp, Tensor(dv.data(), DType::I32, {1}), keys, {}, nullptr);
-    cuda_synchronize();
-    const auto overwritten = copy_from_guarded<float>(dk, pages * heads * 256);
-    for (int h = 0; h < heads; ++h) {
-        for (int d = 64; d < 256; ++d) {
-            double expected = 0;
-            const int page = base / 64, n = base + valid - page * 64;
-            for (int t = 0; t < n; ++t) { expected += cache_value(host, true, h, page * 64 + t, d) / n; }
-            failures += std::abs(overwritten[(page * heads + h) * 256 + d] - expected) > 2e-6;
+    // Replay the same graph with a masked provisional suffix, then close the page.
+    // Clearing the destination distinguishes a recomputed mean from a stale entry.
+    const int page = base / 64;
+    const int closing_width = (page + 1) * 64 - base;
+    const int page_values = heads * 256;
+    auto* summary = static_cast<float*>(keys.data) + page * page_values;
+    GuardedDeviceBuffer dv(sizeof(int));
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaMemsetAsync(summary, 0, page_values * sizeof(float), stream));
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    ops::kv_retrieval_key_summary(view, tp, Tensor(dv.data(), DType::I32, {1}), keys, {}, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    std::vector<float> replayed(page_values);
+    for (int valid : {closing_width - 1, closing_width}) {
+        dv.copy_from_host(&valid, sizeof(int));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(replayed.data(), summary, page_values * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < page_values; ++i) {
+            const float expected = valid == closing_width ? actual_k[page * page_values + i] : 0.0F;
+            failures += replayed[i] != expected;
         }
     }
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+    failures += dk.verify_guards("retrieval page summaries");
     std::cout << "retrieval FP64 Q/K oracle H=" << heads << " base=" << base
               << " " << cache_name(dtype) << " max Q=" << max_q << " K=" << max_k
               << " failures=" << failures << '\n';
@@ -181,6 +207,23 @@ int archive_roundtrip() {
             if (actual != expected) { ++failures; }
         }
     }
+    allocation.set_ram_resident_limit(74);
+    allocation.materialize_pages(200);
+    failures += allocation.mapped_page_count() != 74;
+    allocation.set_ram_resident_limit(80);
+    allocation.materialize_pages(200);
+    failures += allocation.mapped_page_count() != 80;
+    for (int page : ranking) {
+        const int physical = allocation.page_ids()[page];
+        failures += physical < 0;
+        if (physical >= 0) {
+            const auto bytes = pool.plane(0).nb[3];
+            std::vector<unsigned char> actual(bytes);
+            CUDA_CHECK(cudaMemcpy(actual.data(), static_cast<char*>(pool.plane(0).data) +
+                physical * bytes, bytes, cudaMemcpyDeviceToHost));
+            failures += actual != payload(page, 0, bytes);
+        }
+    }
     // Retained-prefix entitlement resize must not truncate logical history to resident count.
     PagedKVResize resize{&allocation, allocation.mapped_page_count(), 80};
     resize_paged_kv_bundle(std::span(&resize, 1));
@@ -262,16 +305,93 @@ int sparse_attention(DType dtype, int tokens, bool cached) {
     return failures;
 }
 
+int sparse_batch_attention() {
+    constexpr int batch = 2, width = 4, context = 1028;
+    const Geometry geometry{"tp2", 12, 2};
+    const auto dtype = DType::I8;
+    std::array caches{make_cache(geometry, dtype, context, 410),
+                      make_cache(geometry, dtype, context, 706)};
+    BatchDeviceCache device_cache(caches, MappingPattern::Fragmented);
+    auto view = device_cache.view();
+    const int pages = view.block_tables.ne[0];
+    const std::array<std::array<int, 4>, batch> selected{{{0, 6, 12, 16}, {1, 2, 10, 15}}};
+    const std::array rows{1, 0};
+    const std::array starts{980, 1024};
+    std::vector<int> original(batch * pages), indices(batch * pages, -1), compact(batch * pages, -1);
+    CUDA_CHECK(cudaMemcpy(original.data(), view.block_tables.data, original.size() * sizeof(int),
+                          cudaMemcpyDeviceToHost));
+    for (int row = 0; row < batch; ++row) {
+        for (int index = 0; index < static_cast<int>(selected[row].size()); ++index) {
+            const int page = selected[row][index];
+            indices[row * pages + page] = index;
+            compact[row * pages + index] = original[row * pages + page];
+        }
+    }
+    const int q_elements = kHeadDim * geometry.q_heads * width;
+    const int kv_elements = kHeadDim * geometry.kv_heads * width;
+    std::vector<std::uint16_t> queries, keys, values;
+    std::vector<int> positions;
+    std::vector<double> expected;
+    const auto append_bits = [](auto& destination, const auto& source) {
+        auto bits = to_bf16_bits(source);
+        destination.insert(destination.end(), bits.begin(), bits.end());
+    };
+    for (int row = 0; row < batch; ++row) {
+        const auto q = make_bf16_values(q_elements, 550 + row, -0.25f, 0.25f);
+        const auto k = make_bf16_values(kv_elements, 552 + row, -0.25f, 0.25f);
+        const auto v = make_bf16_values(kv_elements, 554 + row, -1.0f, 1.0f);
+        std::vector<int> row_positions(width);
+        for (int column = 0; column < width; ++column) { row_positions[column] = starts[row] + column; }
+        append_cache(caches[rows[row]], k, v, row_positions);
+        const auto reference = ideal_attention(q, caches[rows[row]], row_positions, selected[rows[row]]);
+        expected.insert(expected.end(), reference.begin(), reference.end());
+        append_bits(queries, q);
+        append_bits(keys, k);
+        append_bits(values, v);
+        positions.insert(positions.end(), row_positions.begin(), row_positions.end());
+    }
+    auto upload = [](const auto& data) {
+        const auto bytes = std::span(data).size_bytes();
+        DeviceBuffer buffer(bytes);
+        CUDA_CHECK(cudaMemcpy(buffer.p, data.data(), bytes, cudaMemcpyHostToDevice));
+        return buffer;
+    };
+    auto d_queries = upload(queries), d_keys = upload(keys), d_values = upload(values);
+    auto d_positions = upload(positions), d_rows = upload(rows);
+    auto d_indices = upload(indices), d_compact = upload(compact);
+    view.read_indices = Tensor(d_indices.p, DType::I32, {pages, batch});
+    view.read_tables = Tensor(d_compact.p, DType::I32, {pages, batch});
+    view.read_capacity = 4 * kPagedKVPageSize;
+    const ops::GqaExecutionEnvelope envelope{1, context};
+    const auto capacity = ops::gqa_attention_workspace_capacity_bytes(
+        geometry.q_heads, dtype, envelope, batch, width, width, true);
+    GuardedDeviceBuffer scratch(capacity), output(queries.size() * sizeof(std::uint16_t));
+    WorkspaceArena arena({scratch.data(), capacity});
+    Tensor result(output.data(), DType::BF16, {kHeadDim, geometry.q_heads, width, batch});
+    ops::gqa_attention(Tensor(d_queries.p, DType::BF16, {kHeadDim, geometry.q_heads, width, batch}),
+        Tensor(d_keys.p, DType::BF16, {kHeadDim, geometry.kv_heads, width, batch}),
+        Tensor(d_values.p, DType::BF16, {kHeadDim, geometry.kv_heads, width, batch}),
+        Tensor(d_positions.p, DType::I32, {width, batch}), Tensor{},
+        Tensor(d_rows.p, DType::I32, {batch}), kAttentionScale, view, envelope, arena, result, nullptr);
+    cuda_synchronize();
+    const std::string label = "sparse attention with reordered table rows";
+    const auto represented = bf16_bits_to_double(
+        copy_from_guarded<std::uint16_t>(output, queries.size()));
+    return verify_attention(label, represented, expected, attention_criterion(dtype)) +
+        device_cache.verify(label, caches) + scratch.verify_guards(label.c_str());
+}
+
 } // namespace
 
 int main() {
     if (cuda_unavailable()) { return 77; }
-    int failures = archive_roundtrip();
+    int failures = archive_roundtrip() + sparse_batch_attention();
     for (int heads : {2, 4}) {
         failures += score_oracle(heads);
         for (auto dtype : {DType::BF16, DType::I8}) {
             failures += retrieval_oracles(heads, dtype, 0);
             failures += retrieval_oracles(heads, dtype, 85019);
+            failures += retrieval_oracles(heads, dtype, 98285);
             failures += retrieval_oracles(heads, dtype, 260013);
         }
     }

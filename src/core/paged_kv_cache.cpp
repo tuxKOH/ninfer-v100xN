@@ -78,12 +78,12 @@ PagedKVPoolLayout plan_paged_kv_pool(LayoutBuilder& builder, const PagedKVPoolSp
     layout.block_tables = builder.add_tensor(DType::I32, {logical_pages, spec.table_rows}, 256,
                                              "Paged KV block tables");
     if (spec.ram_enabled) {
-        if (spec.table_rows != 1 || spec.plane_order != PagedKVPlaneOrder::PageMajor) {
-            throw std::invalid_argument("RAM KV requires one PageMajor table row");
+        if (spec.plane_order != PagedKVPlaneOrder::PageMajor) {
+            throw std::invalid_argument("RAM KV requires PageMajor planes");
         }
-        layout.read_indices = builder.add_tensor(DType::I32, {logical_pages, 1}, 256,
+        layout.read_indices = builder.add_tensor(DType::I32, {logical_pages, spec.table_rows}, 256,
                                                  "RAM KV read indices");
-        layout.read_tables = builder.add_tensor(DType::I32, {logical_pages, 1}, 256,
+        layout.read_tables = builder.add_tensor(DType::I32, {logical_pages, spec.table_rows}, 256,
                                                 "RAM KV chronological read table");
     }
     return layout;
@@ -315,6 +315,7 @@ struct PagedKVAllocation::RamState {
     bool dirty = true;
     std::uint32_t required_begin = 0;
     std::uint32_t required_end = 0;
+    std::uint32_t resident_limit = 0;
 
     explicit RamState(const PagedKVPool& pool) : bytes(pool.ram_archive_bytes()),
         archived(pool.logical_page_capacity(), false),
@@ -514,6 +515,14 @@ void PagedKVAllocation::require_pages(std::uint32_t begin, std::uint32_t end) {
     ram_->required_end = end;
 }
 
+void PagedKVAllocation::set_ram_resident_limit(std::uint32_t pages) {
+    if (!ram_ || pages == 0 || pages > page_entitlement_) {
+        throw std::invalid_argument("RAM KV resident limit exceeds the allocation");
+    }
+    if (pages != ram_->resident_limit) { ram_->dirty = true; }
+    ram_->resident_limit = pages;
+}
+
 std::uint64_t PagedKVAllocation::ram_transfer_bytes() const noexcept {
     return ram_ ? ram_->transfers : 0;
 }
@@ -524,17 +533,21 @@ void PagedKVAllocation::materialize_ram_pages(std::uint32_t pages, cudaStream_t 
     }
     const auto old_pages = static_cast<std::uint32_t>(page_ids_.size());
     if (pages == old_pages && !ram_->dirty) { return; }
+    const auto limit = ram_->resident_limit == 0 ? page_entitlement_
+                                                : std::min(ram_->resident_limit, page_entitlement_);
     // A previous eager prefill unit may still be consuming this allocation's host-to-device
     // metadata upload. Do not mutate its stable host source until the stream boundary settles.
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (pages - old_pages > page_entitlement_) {
+    const auto required_prefix = std::min(ram_->required_end, old_pages) -
+                                 std::min(ram_->required_begin, old_pages);
+    if (pages - old_pages + required_prefix > limit) {
         throw std::invalid_argument("RAM KV append exceeds resident window");
     }
     page_ids_.resize(pages, -1);
     std::vector<bool> wanted(pages, false);
     std::uint32_t count = 0;
     const auto add = [&](std::uint32_t p) {
-        if (p < pages && !wanted[p] && count < page_entitlement_) {
+        if (p < pages && !wanted[p] && count < limit) {
             wanted[p] = true; ++count;
         }
     };
@@ -619,9 +632,9 @@ void PagedKVAllocation::publish_ram_mapping(cudaStream_t stream) const {
         CUDA_CHECK(cudaMemcpyAsync(original.data, page_ids_.data(), page_ids_.size() * sizeof(int),
                                    cudaMemcpyHostToDevice, stream));
     }
-    CUDA_CHECK(cudaMemcpyAsync(pool_->read_indices().data, indices.data(),
+    CUDA_CHECK(cudaMemcpyAsync(pool_->read_indices().slice(1, bound_row_, 1).data, indices.data(),
                                indices.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(pool_->read_tables().data, table.data(), table.size() * sizeof(int),
+    CUDA_CHECK(cudaMemcpyAsync(pool_->read_tables().slice(1, bound_row_, 1).data, table.data(), table.size() * sizeof(int),
                                cudaMemcpyHostToDevice, stream));
     ram_->dirty = false;
 }

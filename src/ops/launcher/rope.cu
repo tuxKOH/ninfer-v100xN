@@ -252,4 +252,31 @@ void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Te
     CUDA_CHECK(cudaGetLastError());
 }
 
+#ifdef NINFER_VOLTA_BUILD
+void prepare_rope_r64_image_launch(const Tensor& positions, float theta, Tensor& image,
+                                   cudaStream_t stream) {
+    prepare_rope_r64_image_kernel<<<positions.ne[0], 32, 0, stream>>>(
+        static_cast<const std::int32_t*>(positions.data), theta, static_cast<float2*>(image.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void qk_rmsnorm_rope_tp4_launch(const Tensor& q, const Tensor& k, const Tensor& q_weight,
+                               const Tensor& k_weight, float eps, const Tensor& positions,
+                               float theta, const Tensor& image, Tensor& q_out, Tensor& k_out,
+                               cudaStream_t stream) {
+    const auto launch = [&]<bool ReuseImage>() {
+        qk_rmsnorm_rope_tp4_kernel<ReuseImage><<<positions.ne[0] * 7, 32, 0, stream>>>(
+            static_cast<const __nv_bfloat162*>(q.data), static_cast<const __nv_bfloat162*>(k.data),
+            static_cast<const __nv_bfloat162*>(q_weight.data),
+            static_cast<const __nv_bfloat162*>(k_weight.data),
+            static_cast<const std::int32_t*>(positions.data), theta, eps,
+            static_cast<const float2*>(image.data), static_cast<__nv_bfloat162*>(q_out.data),
+            static_cast<__nv_bfloat162*>(k_out.data));
+    };
+    if (image.data) { launch.template operator()<true>(); }
+    else { launch.template operator()<false>(); }
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 } // namespace ninfer::ops::detail

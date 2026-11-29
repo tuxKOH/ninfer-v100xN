@@ -317,7 +317,8 @@ struct ArtifactLoadPlan {
 // arena size), and at tp > 1 a shard resolver derived from `shard_mapping_for` is installed on the
 // binder so each device's arena receives only its own rows/columns.
 ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_profile,
-                               qwen3_6::StartupFeatures features, int tp = 1, int pp = 1);
+                               qwen3_6::StartupFeatures features, int tp = 1, int pp = 1,
+                               bool map_single_embedding = false);
 
 struct DensePostMixerPayload {
     Weight gate_up;

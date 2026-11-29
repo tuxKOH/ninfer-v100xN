@@ -10,6 +10,9 @@
 namespace ninfer::ops {
 namespace {
 
+constexpr int kKeyFeatureTile = 32;
+constexpr int kKeyTokenLanes = 8;
+
 void tensor(const Tensor& t, DType dtype, const char* label) {
     if (!t.data || t.dtype != dtype || !t.is_contiguous()) {
         throw std::invalid_argument(label);
@@ -53,19 +56,26 @@ __device__ float key_value(PagedKVBatchLayerView cache, int physical, int token,
 
 template <bool Quantized>
 __global__ void key_kernel(PagedKVBatchLayerView cache, const int* pos, const int* valid,
-                            float* means, int tokens, int pages, RopeFrequencyOverride frequency) {
-    const int n = valid ? *valid : tokens;
+                            const int* table_rows, float* means, int tokens, int pages,
+                            std::size_t lane_stride, RopeFrequencyOverride frequency) {
+    const int batch = blockIdx.y / cache.num_kv_heads;
+    const int row = table_rows ? table_rows[batch] : 0;
+    const int n = valid ? valid[batch] : tokens;
     if (n <= 0) { return; }
-    const int first = pos[0] / 64;
-    const int last = pos[n - 1];
+    pos += batch * tokens;
+    means += row * lane_stride;
+    const int first = pos[0] / kPagedKVPageSize;
+    const int complete_pages = (pos[n - 1] + 1) / kPagedKVPageSize;
     const int p = first + blockIdx.x;
-    if (p > last / 64 || p >= pages) { return; }
-    const int physical = static_cast<const int*>(cache.block_tables.data)[p];
-    const int h = blockIdx.y;
-    const int d = threadIdx.x;
-    const int size = min(64, last + 1 - p * 64);
-    float sum = 0;
-    for (int t = 0; t < size; ++t) {
+    if (p >= complete_pages || p >= pages) { return; }
+    const int physical = static_cast<const int*>(cache.block_tables.data)[row * pages + p];
+    if (physical < 0) { return; }
+    const int h = blockIdx.y % cache.num_kv_heads;
+    const int feature = threadIdx.x % kKeyFeatureTile;
+    const int d = blockIdx.z * kKeyFeatureTile + feature;
+    const int token_lane = threadIdx.x / kKeyFeatureTile;
+    __shared__ float values[kPagedKVPageSize][kKeyFeatureTile];
+    for (int t = token_lane; t < kPagedKVPageSize; t += kKeyTokenLanes) {
         float x = key_value<Quantized>(cache, physical, t, h, d);
         if (d < 64) {
             const int pair = d % 32;
@@ -74,13 +84,21 @@ __global__ void key_kernel(PagedKVBatchLayerView cache, const int* pos, const in
             const float freq = frequency.inv_frequency ? frequency.inv_frequency[pair]
                                                        : kTextRopeInvFrequency[pair];
             float sine, cosine;
-            sincosf(static_cast<float>(p * 64 + t) * freq, &sine, &cosine);
+            sincosf(static_cast<float>(p * kPagedKVPageSize + t) * freq, &sine, &cosine);
             const float scale = frequency.inv_frequency ? frequency.mscale : 1.0f;
             x = (x * cosine + (d < 32 ? other : -other) * sine) / scale;
         }
-        sum += x;
+        values[t][feature] = x;
     }
-    means[(p * cache.num_kv_heads + h) * 256 + d] = sum / size;
+    __syncthreads();
+    if (token_lane != 0) { return; }
+    // Parallelize decoding and inverse RoPE while retaining the sequential FP32 sum.
+    float sum = 0.0f;
+#pragma unroll 8
+    for (int t = 0; t < kPagedKVPageSize; ++t) {
+        sum += values[t][feature];
+    }
+    means[(p * cache.num_kv_heads + h) * 256 + d] = sum / kPagedKVPageSize;
 }
 
 __device__ float warp_sum(float value) {
@@ -148,27 +166,38 @@ void kv_retrieval_query_summary(const Tensor& q, const Tensor& positions, const 
 
 void kv_retrieval_key_summary(PagedKVBatchLayerView cache, const Tensor& positions,
                               const Tensor& valid_columns, Tensor means,
-                              RopeFrequencyOverride frequency, cudaStream_t stream) {
+                              RopeFrequencyOverride frequency, cudaStream_t stream,
+                              const Tensor& table_rows, std::size_t lane_stride) {
     tensor(positions, DType::I32, "KV retrieval positions must be I32");
     tensor(means, DType::FP32, "KV retrieval key means must be FP32");
     if (cache.head_dim != 256 || (cache.num_kv_heads != 2 && cache.num_kv_heads != 4) ||
         means.ne[0] != 256 || means.ne[1] != cache.num_kv_heads ||
-        means.ne[2] != cache.block_tables.ne[0] || cache.block_tables.ne[1] != 1 ||
+        means.ne[2] != cache.block_tables.ne[0] ||
+        (table_rows.data == nullptr && (cache.block_tables.ne[1] != 1 || positions.ne[1] != 1)) ||
+        (cache.block_tables.ne[1] > 1 && lane_stride < means.numel()) ||
         (cache.dtype != DType::BF16 && cache.dtype != DType::I8) ||
         (cache.dtype == DType::I8 && cache.quant_group != 64)) {
         throw std::invalid_argument("KV retrieval key geometry is invalid");
     }
     if (valid_columns.data) { tensor(valid_columns, DType::I32, "KV retrieval valid columns must be I32"); }
-    const int tokens = static_cast<int>(positions.numel());
-    const dim3 grid((tokens + 63) / 64 + 1, cache.num_kv_heads);
+    if (table_rows.data) { tensor(table_rows, DType::I32, "KV retrieval table rows must be I32"); }
+    const int tokens = positions.ne[0], batch = positions.ne[1];
+    if ((valid_columns.data && valid_columns.numel() != batch) ||
+        (table_rows.data && table_rows.numel() != batch) || positions.ne[2] != 1 || positions.ne[3] != 1) {
+        throw std::invalid_argument("KV retrieval key batch is invalid");
+    }
+    // A span of T positions can finish at most ceil(T / page size) pages.
+    const dim3 grid((tokens + kPagedKVPageSize - 1) / kPagedKVPageSize,
+                    cache.num_kv_heads * batch, cache.head_dim / kKeyFeatureTile);
+    constexpr int threads = kKeyFeatureTile * kKeyTokenLanes;
     if (cache.dtype == DType::I8) {
-        key_kernel<true><<<grid, 256, 0, stream>>>(cache, static_cast<const int*>(positions.data),
-            static_cast<const int*>(valid_columns.data), static_cast<float*>(means.data),
-            tokens, means.ne[2], frequency);
+        key_kernel<true><<<grid, threads, 0, stream>>>(cache, static_cast<const int*>(positions.data),
+            static_cast<const int*>(valid_columns.data), static_cast<const int*>(table_rows.data),
+            static_cast<float*>(means.data), tokens, means.ne[2], lane_stride, frequency);
     } else {
-        key_kernel<false><<<grid, 256, 0, stream>>>(cache, static_cast<const int*>(positions.data),
-            static_cast<const int*>(valid_columns.data), static_cast<float*>(means.data),
-            tokens, means.ne[2], frequency);
+        key_kernel<false><<<grid, threads, 0, stream>>>(cache, static_cast<const int*>(positions.data),
+            static_cast<const int*>(valid_columns.data), static_cast<const int*>(table_rows.data),
+            static_cast<float*>(means.data), tokens, means.ne[2], lane_stride, frequency);
     }
     CUDA_CHECK(cudaGetLastError());
 }

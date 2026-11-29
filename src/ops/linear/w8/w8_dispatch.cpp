@@ -85,6 +85,7 @@ W8Launch select_w8_a16_registered(std::int32_t n, std::int32_t k, std::int32_t t
         }
         break;
     case 17408:
+        if (n == 1280) { return launch_w8_mma_r64_c128; }
         if (n == 5120) {
             if (t <= 48) { return launch_w8_small_t; }
             return launch_w8_mma_r64_c128;
@@ -280,6 +281,7 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
     case LinearPolicy::AllowA8: {
         const W8Launch launch = select_w8_a16_launch(n, k, t);
 #ifdef NINFER_VOLTA_BUILD
+        if (k == 5120 && n == 1024 && t <= 8) { return launch_w8_volta_draft_kv; }
         if (t == 1 && ((k == 5120 && (n == 5120 || n == 7168 || n == 17408)) ||
                        (n == 5120 && (k == 3072 || k == 8704)))) {
             return launch_w8_volta_gemv;
@@ -308,8 +310,13 @@ W8Launch select_w8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 std::size_t w8_prepacked_workspace_bytes(std::int32_t n, std::int32_t k,
                                         std::int32_t first, std::int32_t last) noexcept {
 #ifdef NINFER_VOLTA_BUILD
-    const bool dflash = (k == 5120 && (n == 4096 || n == 34816)) ||
-        (n == 5120 && (k == 4096 || k == 17408 || k == 25600));
+    const bool tp4_verify = (k == 5120 && (n == 3584 || n == 5120 || n == 8704 || n == 62080)) ||
+                            (n == 5120 && (k == 1536 || k == 2560 || k == 4352));
+    if (tp4_verify && first <= 40 && last >= 40) {
+        return static_cast<std::size_t>(k) * 40 * 2;
+    }
+    const bool dflash = (k == 5120 && (n == 4096 || n == 8704 || n == 34816)) ||
+        (n == 1280 && k == 17408) || (n == 5120 && (k == 4096 || k == 17408 || k == 25600));
     if ((dflash || (n == 62080 && k == 5120)) && first <= 8 && last >= 3) {
         return static_cast<std::size_t>(k) * std::min(last, 8) * 2;
     }

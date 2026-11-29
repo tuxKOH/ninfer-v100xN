@@ -46,6 +46,8 @@ int main(int argc, char** argv) {
     if (!path || !*path) { std::cout << "SKIP: set NINFER_QUASAR_ARTIFACT\n"; return 77; }
     try {
         bool cpu = false, image = false, eager = false, vision = true;
+        bool fast = false, long_attention = true;
+        int tp = 2;
         std::size_t wanted = 85000;
         std::uint32_t output_tokens = 129;
         for (int i = 1; i < argc; ++i) {
@@ -54,17 +56,21 @@ int main(int argc, char** argv) {
             else if (flag == "--image") { image = true; }
             else if (flag == "--eager") { eager = true; }
             else if (flag == "--no-vision") { vision = false; }
+            else if (flag == "--fast-decode") { fast = true; }
+            else if (flag == "--no-long-attention") { long_attention = false; }
+            else if (flag == "--tp" && i + 1 < argc) { tp = std::stoi(argv[++i]); }
             else if (flag == "--prompt-tokens" && i + 1 < argc) { wanted = std::stoul(argv[++i]); }
             else if (flag == "--output-tokens" && i + 1 < argc) { output_tokens = std::stoul(argv[++i]); }
             else { throw std::invalid_argument("unknown Vision qualification option: " + flag); }
         }
-        if ((!vision && (cpu || image)) || wanted < 256 || wanted > 85000 || output_tokens < 2) {
+        if ((!vision && (cpu || image)) || (tp != 2 && tp != 4) ||
+            wanted < 256 || wanted > 85000 || output_tokens < 2) {
             throw std::invalid_argument("invalid Vision qualification dimensions/options");
         }
         ninfer::EngineOptions options;
         options.artifact_path = path;
-        options.tp = 2;
-        options.devices = {0, 1};
+        options.tp = tp;
+        for (int rank = 0; rank < tp; ++rank) { options.devices.push_back(rank); }
         options.max_context = static_cast<std::uint32_t>(wanted + 1024);
         options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context);
         options.kv_cache = ninfer::KvCacheStorage::Int8Group64;
@@ -73,7 +79,8 @@ int main(int argc, char** argv) {
         options.enable_vision = vision;
         options.vision_device = cpu ? ninfer::VisionDevice::Cpu : ninfer::VisionDevice::Gpu;
         options.vision_max_tokens = 4096;
-        options.volta_long_attention = true;
+        options.volta_long_attention = long_attention;
+        options.volta_fast_decode = fast;
         options.use_cuda_graph = !eager;
         options.speculative = {ninfer::SpeculativeBackend::Mtp, 4, ninfer::ProposalHead::Optimized};
         ninfer::Engine engine(options);
@@ -107,6 +114,8 @@ int main(int argc, char** argv) {
         getrusage(RUSAGE_SELF, &usage);
         std::cout << "{\"cpu\":" << (cpu ? "true" : "false") << ",\"vision\":" << (vision ? "true" : "false")
                   << ",\"image\":" << (image ? "true" : "false") << ",\"graphs\":" << (!eager ? "true" : "false")
+                  << ",\"tp\":" << tp << ",\"fast_decode\":" << (fast ? "true" : "false")
+                  << ",\"long_attention\":" << (long_attention ? "true" : "false")
                   << ",\"prompt_tokens\":" << wanted << ",\"output_tokens\":" << output_tokens
                   << ",\"vision_seconds\":" << t.vision_seconds << ",\"prefill_seconds\":" << t.prefill_seconds
                   << ",\"first_token_seconds\":" << t.first_token_seconds << ",\"total_seconds\":" << t.total_seconds
@@ -119,7 +128,7 @@ int main(int argc, char** argv) {
             std::cout << result.generated_token_ids[i];
         }
         std::cout << "]}\n";
-        std::cerr << "Vision long-context public Engine PASS\n";
+        std::cerr << "Vision public Engine PASS\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return 0;
 }

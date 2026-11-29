@@ -1,4 +1,5 @@
 #include "ninfer/ops/rope.h"
+#include "ninfer/ops/rmsnorm.h"
 
 #include "ops/launcher/rope.h"
 
@@ -168,6 +169,67 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
 
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x, cudaStream_t stream) {
     rope(positions, rotary_dim, theta, x, RopeFrequencyOverride{}, stream);
+}
+
+namespace {
+
+bool is_rope_r64_image(const Tensor& image, int tokens) {
+    return image.dtype == DType::FP32 && image.data && image.is_contiguous() &&
+           reinterpret_cast<std::uintptr_t>(image.data) % 8 == 0 &&
+           image.ne[0] == 2 && image.ne[1] == 32 && image.ne[2] == tokens && image.ne[3] == 1;
+}
+
+} // namespace
+
+void prepare_rope_r64_image(const Tensor& positions, float theta, Tensor& image,
+                            cudaStream_t stream) {
+    require_common(positions, 64, theta);
+    require_positions_storage(positions);
+    const int tokens = positions.ne[0];
+    if (tokens < 1 || (tokens > 6 && tokens != 8) || position_axes(positions, tokens) != 1 ||
+        !is_rope_r64_image(image, tokens)) {
+        throw std::invalid_argument("rope: invalid TP4 R64 image geometry");
+    }
+#ifdef NINFER_VOLTA_BUILD
+    detail::prepare_rope_r64_image_launch(positions, theta, image, stream);
+#else
+    (void)stream;
+    throw std::invalid_argument("rope: TP4 R64 image requires the Volta build");
+#endif
+}
+
+void qk_rmsnorm_rope(const Tensor& q, const Tensor& k, const Tensor& q_weight,
+                    const Tensor& k_weight, float eps, const Tensor& positions,
+                    int rotary_dim, float theta, const RopeFrequencyOverride& frequency,
+                    Tensor& q_out, Tensor& k_out, cudaStream_t stream, const Tensor& image) {
+#ifdef NINFER_VOLTA_BUILD
+    const int tokens = q.ne[2];
+    const auto matches = [](const Tensor& t, int heads, int columns) {
+        return t.dtype == DType::BF16 && t.data && t.is_contiguous() &&
+               reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 &&
+               t.ne[0] == 256 && t.ne[1] == heads && t.ne[2] == columns && t.ne[3] == 1;
+    };
+    if (rotary_dim == 64 && frequency.inv_frequency == nullptr &&
+        tokens >= 1 && (tokens <= 6 || tokens == 8) &&
+        eps > 0.0F && std::isfinite(eps) && theta > 0.0F && std::isfinite(theta) &&
+        positions.dtype == DType::I32 && positions.data && positions.is_contiguous() &&
+        positions.ne[0] == tokens && positions.ne[1] == 1 &&
+        positions.ne[2] == 1 && positions.ne[3] == 1 &&
+        matches(q, 6, tokens) && matches(k, 1, tokens) &&
+        matches(q_out, 6, tokens) && matches(k_out, 1, tokens) &&
+        matches(q_weight, 1, 1) && matches(k_weight, 1, 1)) {
+        if (image.data && !is_rope_r64_image(image, tokens)) {
+            throw std::invalid_argument("rope: invalid TP4 R64 image geometry");
+        }
+        detail::qk_rmsnorm_rope_tp4_launch(q, k, q_weight, k_weight, eps, positions, theta, image,
+                                         q_out, k_out, stream);
+        return;
+    }
+#endif
+    if (image.data) { throw std::invalid_argument("rope: image requires TP4 Text R64"); }
+    rmsnorm(q, q_weight, eps, true, q_out, stream);
+    rmsnorm(k, k_weight, eps, true, k_out, stream);
+    rope(positions, rotary_dim, theta, q_out, k_out, frequency, stream);
 }
 
 } // namespace ninfer::ops

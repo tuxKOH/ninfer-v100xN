@@ -10,6 +10,10 @@
 #include <cmath>
 #include <cstdint>
 
+#ifdef NINFER_VOLTA_BUILD
+#include "ops/kernel/rmsnorm.cuh"
+#endif
+
 namespace ninfer::ops {
 
 enum class RopeKernelMode : std::int32_t {
@@ -326,5 +330,91 @@ static __global__ void rope_generic_kernel(const std::int32_t* positions, std::i
         }
     }
 }
+
+#ifdef NINFER_VOLTA_BUILD
+__device__ __forceinline__ void rope_r64_sincos(int position, int pair, float theta,
+                                                float* sine, float* cosine) {
+    const float frequency = powf(theta, -2.0F * static_cast<float>(pair) / 64.0F);
+    sincosf(static_cast<float>(position) * frequency, sine, cosine);
+}
+
+static __global__ void prepare_rope_r64_image_kernel(const std::int32_t* positions,
+                                                     float theta, float2* image) {
+    const int token = blockIdx.x, pair = threadIdx.x;
+    float2 value;
+    rope_r64_sincos(positions[token], pair, theta, &value.x, &value.y);
+    image[token * 32 + pair] = value;
+}
+
+// One warp owns a complete D256 head. The rotary halves occupy opposite half-warps,
+// so the rounded BF16 norm can pass directly between the lanes that rotate it.
+template <bool ReuseImage>
+static __global__ void qk_rmsnorm_rope_tp4_kernel(
+    const __nv_bfloat162* q, const __nv_bfloat162* k, const __nv_bfloat162* q_weight,
+    const __nv_bfloat162* k_weight, const std::int32_t* positions, float theta, float eps,
+    const float2* image, __nv_bfloat162* q_out, __nv_bfloat162* k_out) {
+    constexpr int q_heads = 6, k_heads = 1, pairs = 128, rotary_pairs = 32;
+    const int token = blockIdx.x / (q_heads + k_heads);
+    const int head = blockIdx.x % (q_heads + k_heads);
+    const int lane = threadIdx.x;
+    const bool query = head < q_heads;
+    const int row = query ? token * q_heads + head : token * k_heads + head - q_heads;
+    const auto* input = (query ? q : k) + row * pairs;
+    const auto* weight = query ? q_weight : k_weight;
+    auto* output = (query ? q_out : k_out) + row * pairs;
+
+    __shared__ float sines[rotary_pairs], cosines[rotary_pairs];
+    if constexpr (!ReuseImage) {
+        rope_r64_sincos(positions[token], lane, theta, &sines[lane], &cosines[lane]);
+        __syncwarp();
+    }
+
+    float2 values[4];
+    float sum = 0.0F;
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+        const float2 v = __bfloat1622float2(input[lane + item * 32]);
+        values[item] = v;
+        sum += v.x * v.x + v.y * v.y;
+    }
+    sum = warp_reduce_sum(sum);
+    float inverse = lane == 0 ? rsqrtf(sum / 256.0F + eps) : 0.0F;
+    inverse = __shfl_sync(kFullWarpMask, inverse, 0);
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+        const int pair = lane + item * 32;
+        const float2 w = __bfloat1622float2(weight[pair]);
+        const auto normalized = rmsnorm_output_pair<false>(
+            rmsnorm_epilogue<RmsEpilogue::Offset>(values[item].x, inverse, w.x, 0.0F),
+            rmsnorm_epilogue<RmsEpilogue::Offset>(values[item].y, inverse, w.y, 0.0F));
+        if (item == 0) {
+            const unsigned bits = *reinterpret_cast<const unsigned*>(&normalized);
+            const unsigned peer = __shfl_xor_sync(kFullWarpMask, bits, 16);
+            const auto a = __bfloat1622float2(normalized);
+            const auto b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&peer));
+            const int rotary = 2 * (lane & 15);
+            const auto coefficients = [&](int pair) {
+                if constexpr (ReuseImage) { return image[token * rotary_pairs + pair]; }
+                else { return make_float2(sines[pair], cosines[pair]); }
+            };
+            const auto [s0, c0] = coefficients(rotary);
+            const auto [s1, c1] = coefficients(rotary + 1);
+            // Keep the cosine product fused in both halves, as in the
+            // SM70 generic RoPE kernel after instruction selection.
+            if (lane < 16) {
+                output[pair] = __floats2bfloat162_rn(
+                    __fmaf_rn(a.x, c0, -__fmul_rn(b.x, s0)),
+                    __fmaf_rn(a.y, c1, -__fmul_rn(b.y, s1)));
+            } else {
+                output[pair] = __floats2bfloat162_rn(
+                    __fmaf_rn(a.x, c0, __fmul_rn(b.x, s0)),
+                    __fmaf_rn(a.y, c1, __fmul_rn(b.y, s1)));
+            }
+        } else {
+            output[pair] = normalized;
+        }
+    }
+}
+#endif
 
 } // namespace ninfer::ops

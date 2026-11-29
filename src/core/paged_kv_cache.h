@@ -202,6 +202,8 @@ public:
     void prefer_pages(std::span<const std::int32_t> ranked_pages);
     // A PP prefill wave may contain multiple not-yet-written chunks in already mapped pages.
     void require_pages(std::uint32_t begin, std::uint32_t end);
+    // Runtime resident limit within the allocation's fixed admission entitlement.
+    void set_ram_resident_limit(std::uint32_t pages);
     [[nodiscard]] std::uint64_t ram_transfer_bytes() const noexcept;
 
 private:

@@ -29,8 +29,9 @@ bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
-void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, const char* label) {
-    if (tensor.dtype != DType::BF16 || tensor.ne[0] != rows || tensor.ne[1] != cols ||
+void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, const char* label,
+                    DType dtype = DType::BF16) {
+    if (tensor.dtype != dtype || tensor.ne[0] != rows || tensor.ne[1] != cols ||
         tensor.ne[2] != 1 || tensor.ne[3] != 1 || !tensor.is_contiguous() ||
         !aligned_to(tensor.data, 16)) {
         throw std::invalid_argument(std::string("attn_input_proj: invalid ") + label);
@@ -306,7 +307,10 @@ void validate_fused_column_rank_semantics(const Tensor& x, const Weight& w, cons
     validate_policy(policy);
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj column-parallel: T must be positive"); }
-    require_matrix(x, kShardHidden, cols, "x");
+    const bool fp16_image = tp == 4 && (cols == 5 || cols == 6 || cols == 8) && policy == LinearPolicy::A16Only &&
+        w.volta_fp32_scale && w.qtype == QType::NVFP4 && w.layout == QuantLayout::VoltaQpnPrepacked &&
+        x.dtype == DType::FP16;
+    require_matrix(x, kShardHidden, cols, "x", fp16_image ? DType::FP16 : DType::BF16);
     require_matrix(q, 6144 / tp, cols, "q");
     require_matrix(gate, 6144 / tp, cols, "gate");
     require_matrix(k, 1024 / tp, cols, "k");
@@ -361,7 +365,8 @@ void validate_fused_split_pair(std::span<const Tensor> x, std::span<const Weight
         throw std::invalid_argument(
             "attn_input_proj column-parallel: both ranks must carry the same token count");
     }
-    if (w[0].qtype != w[rank].qtype || w[0].layout != w[rank].layout) {
+    if (x[0].dtype != x[rank].dtype || w[0].qtype != w[rank].qtype ||
+        w[0].layout != w[rank].layout) {
         throw std::invalid_argument(
             "attn_input_proj column-parallel: both ranks must carry the same weight format");
     }

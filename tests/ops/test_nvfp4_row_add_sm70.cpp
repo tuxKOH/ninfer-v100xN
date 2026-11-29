@@ -1,4 +1,5 @@
 #include "ninfer/ops/linear_add.h"
+#include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/rmsnorm.h"
 
@@ -30,6 +31,7 @@ struct Rank {
     std::vector<float> activation;
     DeviceBuffer input;
     DeviceBuffer input_image;
+    DeviceBuffer owned_residual;
     GuardedDeviceBuffer residual, contribution, normalized;
     std::vector<float> norm_weight;
     DeviceBuffer norm_weight_device;
@@ -50,11 +52,18 @@ struct Rank {
 
 template<int Width>
 int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int tokens,
-        bool fp16_image = false, bool fp16_input = false) {
+        bool fp16_image = false, bool fp16_input = false, bool packed_norm = false, bool project_swiglu = false) {
     std::array<std::unique_ptr<Rank>, Width> ranks;
     std::array<Tensor, Width> input, residual, contribution, norm_weight, normalized;
     std::array<Weight, Width> weight;
     std::array<WorkspaceArena*, Width> ws;
+    const bool packed_input = fp16_input && tokens == 40;
+    const auto image_index = [&](std::size_t logical) {
+        if (!packed_input) return logical;
+        const auto token = logical / k;
+        const auto channel = logical % k;
+        return (channel / 16 * tokens + token) * 16 + channel % 16;
+    };
     for (int rank = 0; rank < Width; ++rank) {
         cuda_check(cudaSetDevice(ec.dev[rank]->device), "select rank");
         ranks[rank] = std::make_unique<Rank>(k, tokens, rank, Width);
@@ -63,27 +72,55 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
         if (fp16_input) {
             std::vector<std::uint16_t> image(r.activation.size());
             for (std::size_t i = 0; i < image.size(); ++i) {
-                image[i] = qw::detail::f32_to_f16(r.activation[i]);
+                const auto bits = qw::detail::f32_to_f16(r.activation[i]);
+                image[image_index(i)] = bits;
                 // The oracle consumes the represented public FP16 input, including
                 // subnormal rounding. This value also has an exact BF16 image for
                 // the composed reference because the source was already BF16.
-                r.activation[i] = qw::detail::f16_to_f32(image[i]);
+                r.activation[i] = qw::detail::f16_to_f32(bits);
             }
             r.input = to_device_bf16(r.activation);
             r.input_image = to_device(image);
-            input[rank] = Tensor(r.input_image.p, DType::FP16, {k, tokens});
+            input[rank] = packed_input ? Tensor(r.input_image.p, DType::FP16, {16, tokens, k / 16})
+                                       : Tensor(r.input_image.p, DType::FP16, {k, tokens});
         }
         residual[rank] = Tensor(r.residual.data(), DType::BF16, {N, tokens});
         contribution[rank] = Tensor(r.contribution.data(), DType::BF16, {N, tokens, Width == 4 ? 4 : 1});
         norm_weight[rank] = Tensor(r.norm_weight_device.p, DType::BF16, {N});
-        normalized[rank] = Tensor(r.normalized.data(), fp16_image ? DType::FP16 : DType::BF16, {N, tokens});
+        normalized[rank] = packed_norm
+            ? Tensor(r.normalized.data(), DType::FP16, {16, tokens, N / 16})
+            : Tensor(r.normalized.data(), fp16_image ? DType::FP16 : DType::BF16, {N, tokens});
         weight[rank] = r.weight.view();
         weight[rank].volta_fp32_scale = fp32_scale;
         ws[rank] = &r.workspace;
         cuda_synchronize();
     }
     const ops::ReplicatedRmsNorm norm{norm_weight, normalized, 1e-6F, true};
+    constexpr int Intermediate = 4352;
+    std::array<std::unique_ptr<fixture::DevicePackedWeight>, Width> gate_storage{};
+    std::array<std::unique_ptr<GuardedDeviceBuffer>, Width> swiglu_storage{};
+    std::array<Weight, Width> gate{};
+    std::array<Tensor, Width> swiglu{};
+    if (project_swiglu) {
+        for (int rank = 0; rank < Width; ++rank) {
+            cuda_check(cudaSetDevice(ec.dev[rank]->device), "select SwiGLU weight rank");
+            qw::PatternedWeightOptions options;
+            options.decorrelate_coordinates = true;
+            options.weight_scale_divisor = .125F;
+            options.input_scale_divisor = 3.5F;
+            gate_storage[rank] = std::make_unique<fixture::DevicePackedWeight>(
+                qw::make_patterned_weight(QType::NVFP4, 2 * Intermediate, N, 691U + rank, options), true);
+            gate[rank] = gate_storage[rank]->view();
+            gate[rank].volta_fp32_scale = true;
+            swiglu_storage[rank] = std::make_unique<GuardedDeviceBuffer>(
+                2ULL * Intermediate * tokens);
+            swiglu[rank] = Tensor(swiglu_storage[rank]->data(), DType::FP16,
+                                 {Intermediate, tokens});
+            cuda_synchronize();
+        }
+    }
     std::array<std::vector<std::uint16_t>, Width> reference_norm;
+    std::vector<float> projection_sum;
     std::vector<float> initial(N * tokens);
     fill_uniform(initial, 607u, -.05F, .05F); round_to_bf16(initial);
     const auto sync = [&] {
@@ -101,53 +138,85 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
             cuda_synchronize();
         }
     };
+    const bool post_sum = Width == 4 && tokens == 40 && fp32_scale;
     const auto compose = [&] {
+        std::array<std::vector<std::uint16_t>, Width> partial;
         for (int rank = 0; rank < Width; ++rank) {
             cuda_check(cudaSetDevice(ec.dev[rank]->device), "select compose rank");
-            Tensor out = rank == 0 ? Tensor(contribution[rank].data, DType::BF16, {N, tokens}) : residual[rank];
+            Tensor out = rank == 0 || post_sum
+                ? Tensor(contribution[rank].data, DType::BF16, {N, tokens}) : residual[rank];
             const Tensor bf16_input(ranks[rank]->input.p, DType::BF16, {k, tokens});
             ops::linear(bf16_input, weight[rank], out, ops::LinearPolicy::A16Only,
                          *ws[rank], ec.dev[rank]->stream);
-            if (rank == 0) {
+            if (post_sum) {
+                cuda_synchronize(ec.dev[rank]->stream);
+                partial[rank] = from_device<std::uint16_t>(out.data, N * tokens);
+            } else if (rank == 0) {
                 Tensor destination = residual[rank];
                 ops::residual_add(out, destination, ec.dev[rank]->stream);
             }
         }
-        ops::allreduce_sum(residual, contribution, ec, events);
+        if (post_sum) {
+            std::vector<std::uint16_t> rounded(initial.size());
+            projection_sum.resize(initial.size());
+            for (std::size_t i = 0; i < rounded.size(); ++i) {
+                float sum = bf16_to_f32(partial[0][i]);
+                for (int rank = 1; rank < Width; ++rank) sum += bf16_to_f32(partial[rank][i]);
+                projection_sum[i] = sum;
+                rounded[i] = f32_to_bf16(sum + initial[i]);
+            }
+            for (int rank = 0; rank < Width; ++rank) {
+                cuda_check(cudaSetDevice(ec.dev[rank]->device), "select residual reference rank");
+                cuda_check(cudaMemcpy(residual[rank].data, rounded.data(), rounded.size() * 2,
+                                      cudaMemcpyHostToDevice), "copy residual reference");
+            }
+        } else {
+            ops::allreduce_sum(residual, contribution, ec, events);
+        }
         for (int rank = 0; rank < Width; ++rank) {
             cuda_check(cudaSetDevice(ec.dev[rank]->device), "select norm reference rank");
-            Tensor bf16 = normalized[rank];
-            bf16.dtype = DType::BF16;
+            Tensor bf16(normalized[rank].data, DType::BF16, {N, tokens});
             ops::rmsnorm(residual[rank], norm_weight[rank], norm.eps, norm.unit_offset,
                          bf16, ec.dev[rank]->stream);
         }
     };
-    const auto invoke = [&] {
+    const auto invoke = [&](bool allow_handoff = true) {
+        auto handoff = norm;
+        handoff.defer_to_projection = project_swiglu && allow_handoff;
         ops::linear_add_row_parallel(input, weight, residual, contribution,
-                                     ops::LinearPolicy::A16Only, ws, ec, events, &norm);
+                                     ops::LinearPolicy::A16Only, ws, ec, events, &handoff);
+        if (handoff.defer_to_projection) {
+            ops::linear_swiglu_published_norm_column_parallel(residual, gate, swiglu,
+                                                               handoff, ec, events);
+        }
     };
     const auto reference_bits = [&] {
         reset(); compose(); sync();
-        if (fp16_image || fp16_input) {
+        cuda_check(cudaSetDevice(ec.dev[0]->device), "select residual reference rank");
+        const auto expected = from_device<std::uint16_t>(residual[0].data, N * tokens);
+        if (fp16_image || fp16_input || packed_norm) {
             reset();
             const auto saved_input = input;
+            const auto saved_normalized = normalized;
             for (int rank = 0; rank < Width; ++rank) {
                 input[rank] = Tensor(ranks[rank]->input.p, DType::BF16, {k, tokens});
             }
-            for (auto& output : normalized) output.dtype = DType::BF16;
-            invoke(); sync();
+            for (auto& output : normalized) { output = Tensor(output.data, DType::BF16, {N, tokens}); }
+            invoke(false); sync();
             input = saved_input;
-            for (auto& output : normalized) output.dtype = fp16_image ? DType::FP16 : DType::BF16;
+            normalized = saved_normalized;
         }
         for (int rank = 0; rank < Width; ++rank) {
             cuda_check(cudaSetDevice(ec.dev[rank]->device), "select norm reference rank");
             reference_norm[rank] = from_device<std::uint16_t>(normalized[rank].data, N * tokens);
         }
+        if (post_sum) return expected;
         cuda_check(cudaSetDevice(ec.dev[0]->device), "select reference rank");
         return from_device<std::uint16_t>(residual[0].data, N * tokens);
     };
     const auto label = "NVFP4 TP" + std::to_string(Width) + " row add K=" + std::to_string(k) + " T=" + std::to_string(tokens) +
-        (fp16_image ? " BF16-to-FP16 norm image" : "") + (fp16_input ? " FP16 input image" : "");
+        (packed_norm ? " packed norm" : (fp16_image ? " BF16-to-FP16 norm image" : "")) +
+        (packed_input ? " K16 FP16 input" : (fp16_input ? " FP16 input image" : ""));
     int failures = 0;
     const auto verify = [&](const std::vector<std::uint16_t>& expected) {
         std::vector<double> oracle;
@@ -170,13 +239,23 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
                 ReductionCriterion{2.0 / 256, 1e-5, 2.0 / 256});
             failures += verify_exact(label.c_str(),
                 from_device<std::uint16_t>(residual[rank].data, N * tokens), expected);
-            const auto norm_bits = from_device<std::uint16_t>(normalized[rank].data, N * tokens);
+            auto norm_bits = from_device<std::uint16_t>(normalized[rank].data, N * tokens);
+            if (packed_norm) {
+                const auto packed = norm_bits;
+                for (int token = 0; token < tokens; ++token) {
+                    for (int channel = 0; channel < N; ++channel) {
+                        norm_bits[token * N + channel] =
+                            packed[(channel / 16 * tokens + token) * 16 + channel % 16];
+                    }
+                }
+            }
+            const bool has_fp16_norm = fp16_image || packed_norm;
             std::vector<double> norm_values(norm_bits.size());
             for (std::size_t i = 0; i < norm_bits.size(); ++i) {
-                norm_values[i] = fp16_image ? qw::detail::f16_to_f32(norm_bits[i])
+                norm_values[i] = has_fp16_norm ? qw::detail::f16_to_f32(norm_bits[i])
                                            : bf16_to_f32(norm_bits[i]);
             }
-            if (fp16_image) {
+            if (has_fp16_norm) {
                 auto expected_image = reference_norm[rank];
                 for (auto& v : expected_image) v = qw::detail::f32_to_f16(bf16_to_f32(v));
                 failures += verify_exact((label + " exact cast image").c_str(),
@@ -205,6 +284,25 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
                 failures += verify_exact((label + " norm composition").c_str(),
                     from_device<std::uint16_t>(normalized[rank].data, N * tokens), reference_norm[rank]);
             }
+            if (project_swiglu) {
+                const auto result = from_device<std::uint16_t>(
+                    swiglu[rank].data, Intermediate * tokens);
+                std::vector<double> predicted, observed;
+                std::vector<float> exact_input(norm_values.begin(), norm_values.end());
+                const auto& packed = gate_storage[rank]->host;
+                for (const int row : fixture::sampled_rows(Intermediate, 17)) {
+                    for (int token = 0; token < tokens; ++token) {
+                        const auto* hidden = exact_input.data() + token * N;
+                        const double value = qw::dot_fp64(packed, row, hidden, N);
+                        const double up = qw::dot_fp64(packed, row + Intermediate, hidden, N);
+                        predicted.push_back(value / (1.0 + std::exp(-value)) * up);
+                        observed.push_back(qw::detail::f16_to_f32(result[token * Intermediate + row]));
+                    }
+                }
+                failures += verify_reduction("published TP4 SwiGLU FP64", observed, predicted,
+                                             ReductionCriterion{3.3e-3, 5.0e-3, 6.3e-3});
+                failures += swiglu_storage[rank]->verify_guards("published TP4 SwiGLU");
+            }
             failures += r.normalized.verify_guards(label);
             failures += verify_exact((label + " norm weight immutable").c_str(),
                 from_device_bf16(r.norm_weight_device, N),
@@ -218,7 +316,7 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
             if (fp16_input) {
                 auto bits = from_device<std::uint16_t>(r.input_image, r.activation.size());
                 for (std::size_t i = 0; i < bits.size(); ++i) {
-                    if (qw::detail::f16_to_f32(bits[i]) != r.activation[i]) {
+                    if (qw::detail::f16_to_f32(bits[image_index(i)]) != r.activation[i]) {
                         std::cerr << label << ": FP16 input image was modified\n";
                         ++failures;
                         break;
@@ -258,8 +356,9 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
                 if (fp16_input) {
                     std::vector<std::uint16_t> image(r.activation.size());
                     for (std::size_t i = 0; i < image.size(); ++i) {
-                        image[i] = qw::detail::f32_to_f16(r.activation[i]);
-                        if (qw::detail::f16_to_f32(image[i]) != r.activation[i]) {
+                        const auto bits = qw::detail::f32_to_f16(r.activation[i]);
+                        image[image_index(i)] = bits;
+                        if (qw::detail::f16_to_f32(bits) != r.activation[i]) {
                             throw std::logic_error("replay image must preserve its oracle input");
                         }
                     }
@@ -273,8 +372,45 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
             graph.launch(ec.dev[0]->stream); sync(); verify(expected);
         }
     }
+    if (post_sum && k == 1536 && packed_input) {
+        std::array<Tensor, Width> owned{};
+        for (int rank = 0; rank < Width; ++rank) {
+            cuda_check(cudaSetDevice(ec.dev[rank]->device), "select accumulator rank");
+            ranks[rank]->owned_residual = DeviceBuffer(1280UL * tokens * sizeof(float));
+            ranks[rank]->owned_residual.fill(0xff);
+            owned[rank] = Tensor(ranks[rank]->owned_residual.p, DType::FP32, {1280, tokens});
+        }
+        reset();
+        auto carried = norm;
+        carried.owned_residual = owned;
+        carried.initialize_owned_residual = true;
+        for (int step = 0; step < 2; ++step) {
+            ops::linear_add_row_parallel(input, weight, residual, contribution,
+                                         ops::LinearPolicy::A16Only, ws, ec, events, &carried);
+            carried.initialize_owned_residual = false;
+        }
+        sync();
+        for (int rank = 0; rank < Width; ++rank) {
+            cuda_check(cudaSetDevice(ec.dev[rank]->device), "select accumulator output rank");
+            const auto observed = from_device<float>(ranks[rank]->owned_residual, 1280 * tokens);
+            std::vector<float> oracle(observed.size());
+            for (int token = 0; token < tokens; ++token) {
+                for (int column = 0; column < 1280; ++column) {
+                    const auto i = token * N + rank * 1280 + column;
+                    const float sum = projection_sum[i];
+                    oracle[token * 1280 + column] = sum + (sum + initial[i]);
+                }
+            }
+            if (observed != oracle) {
+                std::cerr << label << ": FP32 residual accumulator mismatch\n";
+                ++failures;
+            }
+        }
+    }
     for (int rank = 0; rank < Width; ++rank) {
         cuda_check(cudaSetDevice(ec.dev[rank]->device), "select release rank");
+        swiglu_storage[rank].reset();
+        gate_storage[rank].reset();
         ranks[rank].reset();
     }
     std::cout << label << (failures ? " FAIL\n" : " PASS\n");
@@ -285,11 +421,23 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
 int main(int argc, char** argv) {
     const bool image_only = argc == 2 && std::string_view(argv[1]) == "--fp16-image-only";
     const bool tp4_batch_only = argc == 2 && std::string_view(argv[1]) == "--tp4-batch-only";
-    if (argc != 1 && !image_only && !tp4_batch_only) return 2;
+    const bool tp4_swiglu_only = argc == 2 && std::string_view(argv[1]) == "--tp4-swiglu-only";
+    if (argc != 1 && !image_only && !tp4_batch_only && !tp4_swiglu_only) return 2;
     if (cuda_unavailable()) { return 77; }
     int count = 0;
     cuda_check(cudaGetDeviceCount(&count), "device count");
     if (count < 2) { return 77; }
+    if (tp4_swiglu_only) {
+        if (count < 4) return 77;
+        const ExecutionContext four({0, 1, 2, 3});
+        if (four.dev[0]->sm() != 70) return 77;
+        const ops::PeerEvents peer(four, ops::enable_peer_access(four));
+        if (!peer.packet_storage(0)) return 77;
+        fp32_scale = true;
+        int failures = run<4>(four, peer, 1536, 5, true, true, false, true);
+        failures += run<4>(four, peer, 1536, 8, true, true, false, true);
+        return failures ? 1 : 0;
+    }
     const ExecutionContext ec({0, 1});
     if (ec.dev[0]->sm() != 70) { return 77; }
     const ops::PeerEvents events(ec, ops::enable_peer_access(ec));
@@ -306,6 +454,11 @@ int main(int argc, char** argv) {
     if (count >= 4) {
         const ExecutionContext four({0, 1, 2, 3});
         const ops::PeerEvents peer(four, ops::enable_peer_access(four));
+        if (!image_only && !tp4_batch_only && peer.packet_storage(0)) {
+            fp32_scale = true;
+            failures += run<4>(four, peer, 1536, 5, true, true, false, true);
+            failures += run<4>(four, peer, 1536, 8, true, true, false, true);
+        }
         for (bool selected : {false, true}) {
             fp32_scale = selected;
             for (int k : {1536, 4352}) {
@@ -313,6 +466,10 @@ int main(int argc, char** argv) {
                     if (tp4_batch_only && tokens <= 8) continue;
                     if (!image_only) failures += run<4>(four, peer, k, tokens);
                     if (tokens <= 8) failures += run<4>(four, peer, k, tokens, true);
+                    if (tokens == 40) {
+                        failures += run<4>(four, peer, k, tokens, false, false, true);
+                        if (k == 1536) failures += run<4>(four, peer, k, tokens, false, true, true);
+                    }
                     if (tokens <= 8) {
                         failures += run<4>(four, peer, k, tokens, true, true);
                     }

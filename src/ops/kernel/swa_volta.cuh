@@ -8,7 +8,7 @@ namespace ninfer::ops {
 // warps share a CTA without per-key CTA barriers.
 // QK, online softmax, the numerator and the private split accumulator stay
 // FP32. The following reducer rounds only the final public output to BF16.
-template <int Tokens>
+template <int Tokens, bool StageWindow = false>
 __launch_bounds__(128, 2) __global__ void swa_volta_partial_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
     const __nv_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ positions,
@@ -19,6 +19,8 @@ __launch_bounds__(128, 2) __global__ void swa_volta_partial_kernel(
     float* __restrict__ partial_l) {
     static_assert(Tokens >= 1 && Tokens <= 16);
     constexpr int Warps = 4;
+    static_assert(!StageWindow || (kBidirectionalGqaGroup == Warps &&
+                                  kBidirectionalGqaQHeads % Warps == 0));
     constexpr int D = kBidirectionalGqaHeadDim;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * Warps + threadIdx.x / 32;
@@ -73,8 +75,12 @@ __launch_bounds__(128, 2) __global__ void swa_volta_partial_kernel(
         }
         const float score = warp_sum<32>(dot) * scale;
         const float next_m = fmaxf(m, score);
-        const float alpha = m == -CUDART_INF_F ? 0.0f : expf(m - next_m);
-        const float probability = expf(score - next_m);
+        // One exponent is zero after subtracting the larger score.
+        const bool raises_max = score > m;
+        const float smaller_mass = expf((raises_max ? m : score) - next_m);
+        const float unit_mass = isfinite(next_m) ? 1.0f : expf(next_m - next_m);
+        const float alpha = m == -CUDART_INF_F ? 0.0f : raises_max ? smaller_mass : unit_mass;
+        const float probability = raises_max ? unit_mass : smaller_mass;
         m = next_m;
         l = l * alpha + probability;
 #pragma unroll
@@ -83,9 +89,35 @@ __launch_bounds__(128, 2) __global__ void swa_volta_partial_kernel(
                               probability * __bfloat162float(value[lane + 32 * item]);
         }
     };
-    for (int key = begin; key < end; ++key) {
-        const auto index = bidirectional_gqa_cyclic_context_index(kv_head, 0, key & (window - 1), window);
-        consume(context_k + index, context_v + index);
+    if constexpr (StageWindow) {
+        // These four warps visit the same KV head, query position and key
+        // range. Share represented K/V while retaining each warp's full
+        // FP32 dot products and ascending online-softmax update order.
+        constexpr int StageKeys = 16, VectorsPerKey = D / 8;
+        __shared__ __align__(16) __nv_bfloat16 staged_keys[StageKeys * D];
+        __shared__ __align__(16) __nv_bfloat16 staged_values[StageKeys * D];
+        for (int first = begin; first < end; first += StageKeys) {
+            const int stage_count = min(StageKeys, end - first);
+            for (int i = threadIdx.x; i < stage_count * VectorsPerKey; i += blockDim.x) {
+                const int position = (first + i / VectorsPerKey) & (window - 1);
+                const int channel = (i % VectorsPerKey) * 8;
+                const auto source = bidirectional_gqa_cyclic_context_index(kv_head, channel, position, window);
+                reinterpret_cast<uint4*>(staged_keys)[i] =
+                    *reinterpret_cast<const uint4*>(context_k + source);
+                reinterpret_cast<uint4*>(staged_values)[i] =
+                    *reinterpret_cast<const uint4*>(context_v + source);
+            }
+            __syncthreads();
+            for (int i = 0; i < stage_count; ++i) {
+                consume(staged_keys + i * D, staged_values + i * D);
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int key = begin; key < end; ++key) {
+            const auto index = bidirectional_gqa_cyclic_context_index(kv_head, 0, key & (window - 1), window);
+            consume(context_k + index, context_v + index);
+        }
     }
     if (split == active_splits - 1) {
         for (int key = 0; key < valid; ++key) {

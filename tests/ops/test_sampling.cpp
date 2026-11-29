@@ -398,9 +398,8 @@ int deterministic_stochastic_contract() {
     return failures;
 }
 
-int heterogeneous_batch_contract() {
-    constexpr int physical_rows = 260;
-    constexpr int token_domain  = 257;
+int heterogeneous_batch_contract(int token_domain = 257, bool force = false) {
+    const int physical_rows = token_domain + 3;
     constexpr int batch         = 4;
     std::vector<float> logits(static_cast<std::size_t>(physical_rows) * batch, -8.0f);
     const auto set = [&](int row, int token, float value) {
@@ -427,6 +426,7 @@ int heterogeneous_batch_contract() {
     configs[2].presence_penalty = 1.0f;
     configs[2].seed             = 202;
     configs[3].temperature      = 0.0f;
+    if (force) { configs[3].forced_token_plus_one = token_domain; }
 
     std::vector<std::vector<int>> counts(batch, std::vector<int>(token_domain, 0));
     counts[0][5]           = 9;
@@ -435,10 +435,12 @@ int heterogeneous_batch_contract() {
                                        {7, 103, 999, 41}, ops::kSamplePurposeDecode, counts);
 
     int failures = result.integrity_failures;
-    failures += verify_exact("sample heterogeneous batch tokens", result.tokens, {5, 11, 17, 19});
+    failures += verify_exact("sample heterogeneous batch tokens", result.tokens,
+                             {5, 11, 17, force ? token_domain - 1 : 19});
     std::vector<std::vector<int>> expected = counts;
     ++expected[1][11];
     ++expected[2][17];
+    if (force) { ++expected[3][token_domain - 1]; }
     for (int row = 0; row < batch; ++row) {
         failures += verify_exact("sample heterogeneous batch isolated token counts",
                                  result.counts[static_cast<std::size_t>(row)],
@@ -603,6 +605,8 @@ int main() {
     failures += greedy_contract();
     failures += deterministic_stochastic_contract();
     failures += heterogeneous_batch_contract();
+    failures += heterogeneous_batch_contract(64, true);
+    failures += heterogeneous_batch_contract(248077, true);
     failures += filtered_distribution_contract();
     failures += capped_distribution_contract();
     failures += real_shape_distribution_contract();

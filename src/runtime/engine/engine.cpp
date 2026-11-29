@@ -25,46 +25,13 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
         runtime::resolve_sampling(defaults, mode, options.execution.sampling);
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
+    if (options.execution.thinking_budget == 0) {
+        throw std::invalid_argument("thinking budget must be positive");
+    }
+    resolved.execution.thinking_budget = options.execution.thinking_budget;
     resolved.stop                              = std::move(options.stop);
     resolved.output                            = options.output;
     return resolved;
-}
-
-// The tp2 feature guard is intentionally small: both text/MTP and DFlash have split-aware
-// execution paths; Vision remains primary-device-only.
-//
-// Every weight both speculative backends need is already SHARDED by the ShardPlan and
-// materialized per device, and the op-level split forms exist and are parity-tested. What decides
-// whether a backend is usable is therefore the RUNTIME wiring, not the load plan:
-//
-//   * MTP is wired. `TextContext::mtp_forward_{stem,tail}_tp2` compose the stem's row-parallel
-//     fc (over the two unpacked norm halves -- the pack is skipped entirely), the
-//     column-parallel packed attention projection at the shard geometry, the row-parallel output
-//     projection and the MTP post-mixer's column/row-parallel pair; the draft head is
-//     vocabulary-split with an allgather before the proposal argmax; the verify round records and
-//     folds the GDN state per device. `Variant::mtp_*` have array-of-2 split leaves.
-//   * DFlash uses its own TP2 proposal/verification path. Proposal features are kept rank-local,
-//     the vocabulary head is column-parallel, and only rank 0 consumes the gathered selector
-//     image. This avoids treating the drafter as a whole-width single-device graph.
-//
-// The blanket `--tp 2` throw that once hid both backends is gone; this check is deliberately
-// written as its own independent statement so that a future Vision restriction cannot silently
-// disable the split speculative routes.
-void require_supported_tp_features(const EngineOptions& options) {
-    if (options.tp <= 1) { return; }
-    // MTP is split-aware: the stem's fc is row-parallel over the two unpacked norm halves, the
-    // MTP layer's attention/post-mixer are the same column/row-parallel pair the text layers use,
-    // the draft head is vocabulary-split with an allgather before the proposal argmax, and the GDN
-    // verify round records and folds per device. DFlash has a separate split-aware proposal path;
-    // its rank-0-only selector gather is deliberately not a full bidirectional all-gather.
-    // Vision encodes on the primary rank and replicates the composed residual to the peer
-    // (see TextContext::prefill_impl_tp2); the TP4 route does not carry Vision.
-    if (options.tp == 4 && options.enable_vision) {
-        throw std::invalid_argument("--tp 4 does not support Vision");
-    }
-    if (options.tp == 4 && options.speculative.backend == SpeculativeBackend::DFlash) {
-        throw std::invalid_argument("--tp 4 supports Text/MTP, not DFlash");
-    }
 }
 
 // Resolves EngineOptions.tp/.device/.devices into the device id list ExecutionContext should
@@ -86,7 +53,6 @@ std::vector<int> resolve_execution_device_ids(const EngineOptions& options) {
     if (options.pipeline_chunks == 0 || options.pipeline_chunks > 8) {
         throw std::invalid_argument("pipeline_chunks must be between 1 and 8");
     }
-    require_supported_tp_features(options);
     if (options.storage_device >= 0 && options.tp != 1) {
         throw std::invalid_argument("--storage-device requires --tp 1");
     }
@@ -374,6 +340,15 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw RequestError(
             RequestErrorKind::ContextLengthExceeded,
             context_capacity_error(prompt_summary.prompt_tokens, impl_->options.max_context));
+    }
+    if (prompt_summary.has_media && impl_->options.ram_kv.gpu_tokens != 0) {
+        const auto limit = RamKvOptions::dense_vision_limit(impl_->options.prefill_chunk,
+                                                             impl_->options.speculative.draft_tokens);
+        if (prompt_summary.prompt_tokens > limit) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               "multimodal prompt exceeds the RAM-KV dense window of " +
+                                   std::to_string(limit) + " tokens");
+        }
     }
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {

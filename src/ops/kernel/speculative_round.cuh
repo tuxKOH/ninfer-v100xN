@@ -56,6 +56,63 @@ speculative_workspace_row(SamplingWorkspace workspace, std::size_t row_stride, s
     return workspace;
 }
 
+__device__ inline void commit_forced_token(SamplingConfig cfg, int row, int width,
+                                           int* lengths, int* anchors, int* licensed_tokens,
+                                           int* licensed_counts, int* accepted) {
+    auto* tokens = licensed_tokens + row * width;
+    tokens[0] = cfg.forced_token_plus_one - 1;
+    for (int i = 1; i < width; ++i) { tokens[i] = 0; }
+    licensed_counts[row] = 1;
+    accepted[row] = 0;
+    anchors[row] = cfg.forced_token_plus_one - 1;
+    ++lengths[row];
+    if (cfg.token_counts != nullptr) { atomicAdd(cfg.token_counts + (cfg.forced_token_plus_one - 1), 1); }
+}
+
+struct SparseDraftView {
+    const int* ids;
+    const float* prob;
+    int support;
+
+    __device__ inline SparseDraftView column(int index) const {
+        return {ids + index * support, prob + index * support, support};
+    }
+};
+
+__device__ inline float token_probability(const int* ids, const float* probability, int size,
+                                           int token) {
+    for (int i = 0; i < size; ++i) {
+        if (ids[i] == token && probability[i] > 0.0f) { return probability[i]; }
+    }
+    return 0.0f;
+}
+
+template <bool SparseDraft>
+__device__ inline bool speculative_sample_draft(const int* ids, float* probability, int support,
+                                                 SparseDraftView proposal, int proposal_column,
+                                                 int token, int position, SamplingConfig cfg,
+                                                 int& correction) {
+    const auto u = sampling_uniform(cfg.seed, position, kSamplePurposeSpeculativeAccept, 0u);
+    const float target = token_probability(ids, probability, support, token);
+    float draft = 1.0f;
+    if constexpr (SparseDraft) {
+        proposal = proposal.column(proposal_column);
+        draft = token_probability(proposal.ids, proposal.prob, proposal.support, token);
+    }
+    if (u * draft < target) { return true; }
+    const auto draw = sampling_uniform(cfg.seed, position, kSamplePurposeSpeculativeCorrection, 0u);
+    if constexpr (SparseDraft) {
+        for (int i = 0; i < support; ++i) {
+            probability[i] = fmaxf(0.0f, probability[i] -
+                token_probability(proposal.ids, proposal.prob, proposal.support, ids[i]));
+        }
+        correction = sampling_pick_from_support(ids, probability, support, -1, draw);
+    } else {
+        correction = sampling_pick_from_support(ids, probability, support, token, draw);
+    }
+    return false;
+}
+
 // Commits the round's accepted tokens plus one correction/bonus token, then
 // advances the target length. The greedy branch
 // (config temperature <= 0) is bit-identical to the original argmax accept: keep
@@ -69,18 +126,25 @@ speculative_workspace_row(SamplingWorkspace workspace, std::size_t row_stride, s
 // collapses to `u < p_i(drafts[i])`. Launch with a single block of kSamplerBlock
 // threads; only thread 0 performs the sequential accept/commit while the whole
 // block cooperates on the per-column truncated-distribution build.
-__launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_drafts_kernel(
+template <bool SparseDraft>
+__launch_bounds__(kSamplerBlock) __global__ void speculative_accept_drafts_kernel(
     const std::int32_t* target_tokens, const __nv_bfloat16* logits, const std::int32_t* drafts,
     const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
     std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
-    std::int32_t k) {
+    std::int32_t k, SparseDraftView proposal) {
     const int tid                   = threadIdx.x;
     const int row                   = static_cast<int>(blockIdx.x);
     const int cols                  = k + 1;
     int extent                      = current_extents[row];
     extent                          = extent < 0 ? 0 : (extent > k ? k : extent);
     const SamplingConfig cfg        = configs[row];
+    if (cfg.forced_token_plus_one != 0) {
+        if (tid == 0) {
+            commit_forced_token(cfg, row, cols, lengths, anchors, licensed_tokens, licensed_counts, accepted);
+        }
+        return;
+    }
     const std::int32_t* row_targets = target_tokens + row * cols;
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
@@ -147,23 +211,11 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_draft
         if (tid == 0 && done_sh == 0) {
             const int L = L_sh;
             if (i < extent) {
-                const int d = row_drafts[i];
-                float pd    = 0.0f;
-                for (int j = 0; j < n_support; ++j) {
-                    if (cand_idx[j] == d) {
-                        pd = prob[j];
-                        break;
-                    }
-                }
-                const float u =
-                    sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
-                if (u < pd) {
+                if (speculative_sample_draft<SparseDraft>(cand_idx, prob, n_support, proposal,
+                        row * k + i, row_drafts[i], L + i + 1, cfg, tstar_sh)) {
                     a_sh = i + 1; // accept drafts[i], keep verifying
                 } else {
-                    const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                      kSamplePurposeSpeculativeCorrection, 0u);
-                    tstar_sh       = sampling_pick_from_support(cand_idx, prob, n_support, d, ur);
-                    done_sh        = 1;
+                    done_sh = 1;
                 }
             } else {
                 // Every draft accepted: bonus token from the last verify column.
@@ -204,10 +256,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_greedy_token
     const std::int32_t* target_tokens, const std::int32_t* drafts,
     const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
     std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
-    std::int32_t k) {
+    const SamplingConfig* configs, std::int32_t k) {
     if (threadIdx.x != 0) { return; }
     const int row   = static_cast<int>(blockIdx.x);
     const int cols  = k + 1;
+    if (configs != nullptr && configs[row].forced_token_plus_one != 0) {
+        commit_forced_token(configs[row], row, cols, lengths, anchors, licensed_tokens, licensed_counts, accepted);
+        return;
+    }
     int extent      = current_extents[row];
     extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     const auto* row_targets = target_tokens + row * cols;
@@ -239,7 +295,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     extent            = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
     const SamplingConfig cfg = configs[row];
-    if (!(cfg.temperature > 0.0f) || token_domain <= kSamplerTileItems) { return; }
+    if (cfg.forced_token_plus_one != 0 || !(cfg.temperature > 0.0f) || token_domain <= kSamplerTileItems) { return; }
     workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
     if (partial == 0 && threadIdx.x == 0) {
         workspace.group_done[col] = 0;
@@ -279,13 +335,14 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     }
 }
 
+template <bool SparseDraft>
 __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group_finalize_kernel(
     const std::int32_t* target_tokens, const std::int32_t* drafts,
     const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
     std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t cols,
     std::int32_t partial_blocks, std::int32_t group_count, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride) {
+    std::size_t workspace_row_stride, SparseDraftView proposal) {
     const int row   = static_cast<int>(blockIdx.z);
     const int group = static_cast<int>(blockIdx.x);
     const int col   = static_cast<int>(blockIdx.y);
@@ -295,6 +352,12 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
     const SamplingConfig cfg        = configs[row];
+    if (cfg.forced_token_plus_one != 0) {
+        if (tid == 0 && col == 0 && group == 0) {
+            commit_forced_token(cfg, row, cols, lengths, anchors, licensed_tokens, licensed_counts, accepted);
+        }
+        return;
+    }
     const std::int32_t* row_targets = target_tokens + row * cols;
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
@@ -413,25 +476,13 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             for (int i = 0; i <= extent; ++i) {
                 const int n            = workspace.dist_support[i];
                 const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
-                const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
+                float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
                 if (i < extent) {
-                    const int d = row_drafts[i];
-                    float pd    = 0.0f;
-                    for (int j = 0; j < n; ++j) {
-                        if (dist_idx[j] == d) {
-                            pd = dist_prob[j];
-                            break;
-                        }
-                    }
-                    const float u =
-                        sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeSpeculativeAccept, 0u);
-                    if (u < pd) {
+                    if (speculative_sample_draft<SparseDraft>(dist_idx, dist_prob, n, proposal,
+                            row * k + i, row_drafts[i], L + i + 1, cfg, tstar)) {
                         a = i + 1;
                         continue;
                     }
-                    const float ur = sampling_uniform(cfg.seed, L + i + 1,
-                                                      kSamplePurposeSpeculativeCorrection, 0u);
-                    tstar          = sampling_pick_from_support(dist_idx, dist_prob, n, d, ur);
                     break;
                 }
                 const float u =
@@ -456,16 +507,18 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     }
 }
 
-__global__ void speculative_select_accepted_hidden_kernel(const __nv_bfloat16* hidden,
-                                                          const std::int32_t* selectors,
-                                                          __nv_bfloat16* out, std::int32_t rows,
-                                                          std::int32_t cols) {
+template <class Cell>
+__global__ void speculative_select_accepted_hidden_kernel(const Cell* hidden,
+    const std::int32_t* selectors, const std::int32_t* lanes, Cell* out,
+    std::int32_t rows, std::int32_t cols, std::int32_t output_lanes) {
     const int batch = static_cast<int>(blockIdx.y);
-    const int row   = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows) { return; }
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
     const int col = selectors[batch];
-    if (col < 0 || col >= cols) { return; }
-    out[static_cast<std::int64_t>(batch) * rows + row] =
+    const int dst = lanes == nullptr ? batch : lanes[batch];
+    if (row >= rows || col < 0 || col >= cols || dst < 0 || dst >= output_lanes) {
+        return;
+    }
+    out[static_cast<std::int64_t>(dst) * rows + row] =
         hidden[(static_cast<std::int64_t>(batch) * cols + col) * rows + row];
 }
 

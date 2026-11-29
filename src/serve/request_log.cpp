@@ -488,6 +488,7 @@ std::string format_server_start_json(
           {"kv_capacity_mode", kv_capacity_mode_name(memory.kv_capacity_mode)},
           {"kv_capacity", memory.kv_capacity},
           {"ram_kv_gpu_tokens", memory.ram_kv_gpu_tokens},
+          {"ram_kv_context_per_gpu_token", options.ram_kv.context_per_gpu_token},
           {"ram_kv_archive_bytes", memory.ram_kv_archive_bytes},
           {"ram_kv_budget_bytes", options.ram_kv.budget_bytes},
           {"prefix_cache_tokens", options.prefix_cache_tokens},
@@ -502,13 +503,15 @@ std::string format_server_start_json(
           {"prefill_decode_rounds", options.prefill_decode_rounds},
           {"log_stats_interval_ms", options.log_stats_interval_ms},
           {"kv_cache", kv_cache_name(options.kv_cache)},
-          {"vision", options.enable_vision},
-          {"vision_device", options.vision_device == VisionDevice::Cpu ? "cpu" : "gpu"},
+          {"vision", options.enable_vision || !options.vision_api_base_url.empty()},
+          {"vision_device", !options.vision_api_base_url.empty() ? "external" :
+                            (options.vision_device == VisionDevice::Cpu ? "cpu" : "gpu")},
           {"vision_max_tokens", std::min(options.max_context, options.vision_max_tokens)},
           {"cuda_graph", options.use_cuda_graph},
           {"prefix_reuse", options.allow_prefix_reuse},
           {"speculative_backend", product::speculative_backend_name(options.speculative.backend)},
           {"speculative_draft_window", options.speculative.draft_tokens},
+          {"mtp_adaptive", options.speculative.adaptive_mtp},
           {"proposal_head", proposal_head_name(options.speculative.proposal_head)}};
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},

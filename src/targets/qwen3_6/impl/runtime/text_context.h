@@ -28,6 +28,16 @@
 
 namespace ninfer::targets::qwen3_6::detail::NINFER_QWEN36_RUNTIME_NS::schedule {
 
+struct ResidualProjectionView {
+    std::array<Tensor, kMaximumExecutionDevices> directions;
+    int first_layer = 0;
+    float strength = 0;
+
+    [[nodiscard]] bool applies_to(int layer) const noexcept {
+        return strength != 0 && layer >= first_layer && layer - first_layer < directions[0].ne[1];
+    }
+};
+
 // Target-private compatibility vocabulary for the mechanically preserved fixed schedule. It is
 // data-only: TextContext is constructed on the stack for one schedule recording/execution and owns
 // neither weights nor device state.
@@ -223,9 +233,14 @@ public:
     }
 
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
+    void set_tp4_fast_greedy_mtp_verifier(bool enabled) noexcept { tp4_fast_greedy_mtp_verifier_ = enabled; }
     void set_volta_long_attention(bool enabled) noexcept { volta_long_attention_ = enabled; }
+    void set_residual_projection(const ResidualProjectionView& projection) noexcept {
+        residual_projection_ = projection;
+    }
     void set_rope_delta(std::int32_t delta) noexcept { rope_delta_ = delta; }
     void set_retrieval_query_capture(bool enabled) noexcept { capture_retrieval_query_ = enabled; }
+    void set_retrieval_lane(std::int32_t lane) noexcept { retrieval_lane_ = lane; }
     void set_pipeline(std::optional<PeerExecution> stage, TokenId* upload = nullptr) {
         pipeline_ = std::move(stage);
         pipeline_upload_ = upload;
@@ -334,15 +349,18 @@ public:
     // full-logit overload above remains the route for temperature/penalty sampling.
     void target_argmax_tp2(const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                            const std::array<Tensor, kMaximumExecutionDevices>& target_tokens);
-    void mtp_forward_decode_batch(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
+    void mtp_forward_decode_batch(const std::array<Tensor, kMaximumExecutionDevices>& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                                   const std::array<Tensor, kMaximumExecutionDevices>& cache_positions,
                                   const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
                                   const std::array<Tensor, kMaximumExecutionDevices>& valid_columns,
                                   const std::array<Tensor, kMaximumExecutionDevices>& kv_table_rows,
                                   ops::GqaExecutionEnvelope envelope,
-                                  const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden);
+                                  const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden,
+                                  std::span<const Tensor> accepted = {},
+                                  std::span<const Tensor> attention_column = {});
     void mtp_propose_batch(const std::array<Tensor, kMaximumExecutionDevices>& hidden,
-                           const std::array<Tensor, kMaximumExecutionDevices>& logits, Tensor& draft_tokens);
+                           const std::array<Tensor, kMaximumExecutionDevices>& draft_tokens,
+                           bool packet_proposal = false);
     void mtp_forward_batch(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                            const std::array<Tensor, kMaximumExecutionDevices>& positions,
                            const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
@@ -427,24 +445,28 @@ private:
     void synchronize_all() const;
     void attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecutionDevices>& w, std::array<Tensor, kMaximumExecutionDevices>& x,
                       int index, Phase phase, const std::array<Tensor, kMaximumExecutionDevices>& staging,
-                      const ops::ReplicatedRmsNorm* norm = nullptr,
-                       const std::array<Tensor, kMaximumExecutionDevices>* normalized_input = nullptr);
+                      const ops::ReplicatedRmsNorm* norm,
+                      const std::array<Tensor, kMaximumExecutionDevices>* normalized_input,
+                      const std::array<Tensor, kMaximumExecutionDevices>& rope_images);
     void gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecutionDevices>& w, std::array<Tensor, kMaximumExecutionDevices>& x, int index,
                      Phase phase, const std::array<Tensor, kMaximumExecutionDevices>& staging,
                       const ops::ReplicatedRmsNorm* norm = nullptr,
-                       const std::array<Tensor, kMaximumExecutionDevices>* normalized_input = nullptr);
+                       const std::array<Tensor, kMaximumExecutionDevices>* normalized_input = nullptr,
+                       const std::array<Tensor, kMaximumExecutionDevices>* fp16_input = nullptr,
+                       bool published_input = false);
     void mlp_tail_tp2(const std::array<const Tensor*, kMaximumExecutionDevices>& norm,
                       const std::array<const MlpW*, kMaximumExecutionDevices>& mlp, std::array<Tensor, kMaximumExecutionDevices>& x, Phase phase,
                       const std::array<Tensor, kMaximumExecutionDevices>& staging,
                       const std::array<Tensor, kMaximumExecutionDevices>* normalized = nullptr,
-                       const ops::ReplicatedRmsNorm* next_input_norm = nullptr);
+                       const ops::ReplicatedRmsNorm* next_input_norm = nullptr,
+                      const ops::ReplicatedRmsNorm* published_mixer_norm = nullptr);
     void run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x, Phase phase,
                         const std::array<Tensor, kMaximumExecutionDevices>& staging,
                         DFlashFeatureSink* dflash_sink = nullptr);
     // Vocabulary-split head: each rank computes its own half of the logits, then one allgather
     // per column leaves the FULL logits on both ranks. Sampling then runs on rank 0 alone.
     void logits_tp2(const std::array<Tensor, kMaximumExecutionDevices>& hidden,
-                    const std::array<Tensor, kMaximumExecutionDevices>& logits);
+                    const std::array<Tensor, kMaximumExecutionDevices>& logits, bool origin_only = false);
     void head_argmax_tp(const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                         const std::array<Weight, kMaximumExecutionDevices>& heads,
                         std::int32_t valid_rows,
@@ -464,7 +486,7 @@ private:
     // call's reduces exactly as the text layer loop reuses its own.
     // `ids` is rank 0's alone: rank 0's fc shard contracts the NORMALIZED EMBEDDING half and
     // rank 1's the NORMALIZED HIDDEN half, so device 1 never embeds a token in the MTP stem.
-    void mtp_forward_stem_tp2(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
+    void mtp_forward_stem_tp2(std::span<const Tensor> ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                               std::array<Tensor, kMaximumExecutionDevices>& x, std::array<Tensor, kMaximumExecutionDevices>& ah,
                               const std::array<Tensor, kMaximumExecutionDevices>& staging,
                               const Tensor* input_embeddings = nullptr);
@@ -473,13 +495,17 @@ private:
                               const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
                               ops::GqaExecutionEnvelope envelope,
                               const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden,
-                              const std::array<Tensor, kMaximumExecutionDevices>& staging);
-    void mtp_forward_core_tp2(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
+                              const std::array<Tensor, kMaximumExecutionDevices>& staging,
+                              std::span<const Tensor> accepted,
+                              std::span<const Tensor> attention_column);
+    void mtp_forward_core_tp2(std::span<const Tensor> ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                               const std::array<Tensor, kMaximumExecutionDevices>& positions,
                               const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
                               ops::GqaExecutionEnvelope envelope,
                               const std::array<Tensor, kMaximumExecutionDevices>& mtp_hidden,
-                              const Tensor* input_embeddings = nullptr);
+                              const Tensor* input_embeddings = nullptr,
+                              std::span<const Tensor> accepted = {},
+                              std::span<const Tensor> attention_column = {});
     void mtp_prefill_chunk_tp2(const Tensor& ids, const std::array<Tensor, kMaximumExecutionDevices>& hidden,
                                const std::array<Tensor, kMaximumExecutionDevices>& positions,
                                const std::array<Tensor, kMaximumExecutionDevices>& rope_positions,
@@ -487,18 +513,11 @@ private:
                                const std::array<Tensor, kMaximumExecutionDevices>* final_hidden,
                                const std::array<Tensor, kMaximumExecutionDevices>* logits, Tensor* draft_token,
                                const Tensor* input_embeddings = nullptr);
-    // Vocabulary-split proposal head: each rank computes its own half of the proposal logits and
-    // one allgather leaves the FULL vector on both, because the winning row is a GLOBAL argmax
-    // that can land in either half and `draft_head_token_ids` is replicated for exactly that
-    // reason. Both ranks then run the identical argmax + remap over bit-identical gathered
-    // logits, which is what puts the next round's draft ids on device 1 without a control-tensor
-    // transfer.
-    // The winning token id is needed on rank 0 only -- it leaves through the egress and, for the
-    // AR proposal steps, feeds only rank 0's MTP stem (rank 1's stem contracts the hidden half
-    // and never embeds a token). The gather still lands on both ranks because `allgather_rows`
-    // writes both destinations; rank 1's copy is simply not read.
+    // The direct/staged argmax publishes the exact global token into every bound destination.
     void proposal_argmax_tp2(const std::array<Tensor, kMaximumExecutionDevices>& hidden,
-                             const std::array<Tensor, kMaximumExecutionDevices>& logits, Tensor& proposal_tokens);
+                             const std::array<Tensor, kMaximumExecutionDevices>& proposal_tokens,
+                             bool packet_proposal = false);
+    void proposal_argmax_tp2(const std::array<Tensor, kMaximumExecutionDevices>& hidden, Tensor& origin_token);
     [[nodiscard]] const MtpW& mtp_weights_for(int rank) const;
     [[nodiscard]] const GdnReplayRecords* replay_records_for(int rank) const;
     template <class Tap>
@@ -570,6 +589,7 @@ private:
     const Tensor* active_backend_kv_table_rows_           = nullptr;
     const ops::GqaExecutionEnvelope* active_gqa_envelope_ = nullptr;
     bool volta_long_attention_ = false;
+    bool tp4_fast_greedy_mtp_verifier_ = false;
     [[nodiscard]] ops::GqaExecutionEnvelope attention_envelope(ops::GqaExecutionEnvelope value) const {
         value.volta_long_attention = volta_long_attention_;
         return value;
@@ -587,6 +607,7 @@ private:
     std::optional<PeerExecution> pipeline_;
     TokenId* pipeline_upload_ = nullptr;
     bool capture_retrieval_query_ = true;
+    std::int32_t retrieval_lane_ = 0;
 
     // YaRN rotary frequency override, indexed by rank: each device ropes its own head-local q/k
     // (12Q:2KV at tp == 2), so each device needs its own resident copy of the corrected table.
@@ -604,6 +625,7 @@ private:
     // there is no attention-side factor, so `kAttnScale` never depends on `rope_frequency_`. See
     // `src/targets/qwen3_6/impl/runtime/yarn_rope.h` for the full account.
     std::array<ops::RopeFrequencyOverride, kMaximumExecutionDevices> rope_frequency_{};
+    ResidualProjectionView residual_projection_{};
 
     std::span<const PeerExecution> tp_;
     std::array<const Tensor*, kMaximumExecutionDevices - 1> peer_cache_positions_{};
