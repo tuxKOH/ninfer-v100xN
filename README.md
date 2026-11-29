@@ -2,6 +2,20 @@
 
 [中文](README.zh-CN.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Detailed measurements](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## v0.3.0 · QUASAR TP4 decode and launchers
+
+On four NVLink V100-SXM2 16 GB GPUs, QUASAR MTP4 reaches **409.78 / 326.23 tok/s**
+on the 2K / 85K no-thinking code fixture. At 8K input and eight requests decoding together,
+the steady rate is **1,596.96 / 1,598.35 tok/s** versus **1,470.78 / 1,483.20**
+for 1Cat 1.5.4. The same-host comparison uses different activation and KV arithmetic.
+
+![TP4 single-request decode comparison](docs/assets/ninfer-tp4-decode.svg)
+
+This release includes dynamic TP2 RAM-KV windows, adaptive MTP, external Vision,
+and WebUI, PyQt and terminal hardware profiles with optional TP2/TP4 ESP.
+Linux SM70 binaries and a Docker archive are available.
+[Release](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.3.0) · [Single-request matrix](docs/performance.md#v030-tp4-single-request-decode-matrix) · [8K/C8 results](docs/tp4.md#v030-8k-c8-release-check)
+
 **Compared with the decode implementation before v0.1.0, committed throughput on the same 85K-token
 code task increased from 143.46 to 198.10 tok/s — about 38.1% faster.** Both measurements
 use two V100 16 GB cards, 180K capacity, TP2/MTP4, INT8 KV, CUDA Graphs and greedy sampling.
@@ -31,7 +45,7 @@ The authors report GPQA-D 90.91% versus BF16 91.41%, and AIME'26 100% for both.
 These are external source-checkpoint results, not our V100 conversion scores or proof of
 losslessness. [Sources, independent comparison and limitations](docs/model-quality.md).
 
-## xhigh coding decode
+## Earlier xhigh coding decode measurements
 
 Single-request QUASAR NVFP4 results on a host with four NVLink-connected 16 GB V100-SXM2
 GPUs at a 300 W limit per card. Both engines use the same input IDs and sampling settings.

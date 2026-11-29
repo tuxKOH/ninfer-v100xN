@@ -57,7 +57,7 @@ recorded in [`tp4.md`](tp4.md); native FP8 TP4 qualification and the measured oc
 and capacity controls are complete.
 The native `qwen3.8-27b/fp8` identity requires TP4. Experimental TP4 Vision is available for
 QUASAR NVFP4 with None/MTP and supports fast decode. QUASAR also admits experimental
-TP4 text-only DFlash2. TP4 long attention requires text input.
+TP4 text-only DFlash2. TP4 Vision with None/MTP supports long attention with complete INT8 KV.
 [Vision validation](tp4.md#quasar-vision).
 
 GPU residency is frozen when the Engine starts:

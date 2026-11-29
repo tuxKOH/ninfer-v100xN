@@ -2,6 +2,19 @@
 
 [English](README.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [详细测评](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## v0.3.0 · QUASAR 四卡解码和启动器
+
+四张 NVLink V100-SXM2 16 GB 运行 QUASAR MTP4，无思考代码的 2K / 85K 单流实测
+**409.78 / 326.23 tok/s**。8K 输入八路同时解码的稳态总吞吐为
+**1,596.96 / 1,598.35 tok/s**，同机 1Cat 1.5.4 为 **1,470.78 / 1,483.20 tok/s**。
+两套引擎使用不同的激活和 KV 精度。
+
+![四卡单流 Decode 对照](docs/assets/ninfer-tp4-decode.svg)
+
+本版包含双卡动态 RAM-KV、动态 MTP、外置视觉、WebUI / PyQt / TUI 硬件配置和可选的
+TP2 / TP4 ESP，提供 Linux SM70 预编译包与 Docker 镜像归档。
+[下载](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.3.0) · [四张单流对照表](docs/performance.md#v030-tp4-single-request-decode-matrix) · [8K/C8 口径](docs/tp4.md#v030-8k-c8-release-check)
+
 **相比 v0.1.0 前的上代解码实现，同一 85K-token 代码任务的已提交 decode 吞吐从 143.46 提升至 198.10 tok/s，约提升 38.1%。**
 两次测评均使用双 V100 16 GB、180K 容量、TP2/MTP4、INT8 KV、CUDA Graphs 和 greedy 采样。
 本代成绩同时开启实验长注意力与快速数值路径，输出可能变化，当前组合未跑 GPQA。
@@ -26,7 +39,7 @@ Graph/eager 状态检查已通过。Split-D 和实验数值路径可能改变输
 91.41%；AIME'26 两者均为 100%。这些是外部源模型成绩，不是本机转换后的质量分数，
 也不代表数学无损。[公开来源、独立对比和限制](docs/model-quality.md)。
 
-## xhigh 思考代码解码
+## 此前的 xhigh 思考代码解码实测
 
 同一台四卡 NVLink 主机，V100-SXM2 16 GB 每卡限额 300 W，QUASAR NVFP4 单请求。
 两个引擎使用相同的输入 token IDs 和采样参数。

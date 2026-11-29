@@ -6,7 +6,7 @@ and draft windows; keep their results separate.
 
 ## QUASAR Vision
 
-In source builds, `--vision --volta-fast-decode` enables the experimental language-model
+In v0.3.0, `--vision --volta-fast-decode` enables the experimental language-model
 arithmetic for QUASAR Vision on TP2 and TP4 with None/MTP. The vision tower runs on the
 primary GPU or CPU. With complete INT8 KV, either encoder can be combined with
 `--volta-long-attention`. In the MTP stem, both TP4 embedding
@@ -32,6 +32,23 @@ On the native 4 × 16 GB NVLink host, TP4 with fast decode, long attention and G
 Vision starts at 262,144 context. The four-lane profile resolves 721,408 shared KV
 tokens with automatic sizing and completes four image requests. These are functional
 checks. [Hardware profiles](gui.md#按硬件生成配置).
+
+## v0.3.0 8K C8 release check
+
+The release build ran the same eight 8,192-token prompts as the 1Cat 1.5.4 control,
+with greedy MTP4, 1,536 outputs per request, CUDA Graphs and no prefix reuse.
+Four V100-SXM2 16 GB cards with pairwise NV2 ran at the existing 300 W limits.
+
+| Engine | Steady decode tok/s | Full-batch decode tok/s | Whole-wave draft acceptance |
+|---|---:|---:|---:|
+| NInfer v0.3.0 | **1,596.96 / 1,598.35** | **1,603.08 / 1,604.98** | 85.27% / 85.27% |
+| 1Cat 1.5.4 | 1,470.78 / 1,483.20 | 1,483.10 / 1,493.50 | 81.18% / 81.18% |
+
+Two-run means differ by +8.2% for steady decode and +7.8%
+for the full-batch interval. NInfer measures executor rounds at actual batch size eight.
+1Cat measures engine-core steps. NInfer uses BF16 activations with INT8 group-64 KV,
+while 1Cat uses FP16 activations with E4M3 KV. See the [timing method](#quasar-mtp4-against-1cat-154)
+and [single-request matrix](performance.md#v030-tp4-single-request-decode-matrix).
 
 ## QUASAR MTP4 against 1Cat 1.5.4
 

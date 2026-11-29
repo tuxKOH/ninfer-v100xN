@@ -192,46 +192,46 @@ The throughput includes reasoning and content. Script validation covers JavaScri
 | medium | DFlash2 | 142.04 | 36.20% | 1134 | 2170 |
 | medium | DSpine15, W8 and KV ring | 104.88 | 22.84% | 1536 | 2384 |
 
-## TP4 single-request decode matrix (2026-11-29)
+## v0.3.0 TP4 single-request decode matrix
 
-Same four NVLink-connected V100-SXM2 16 GB GPUs at 300 W, with QUASAR NVFP4 v3,
-CUDA Graphs and prefix reuse disabled. Each engine receives the same saved prompt
-IDs for each case. Input lengths are 2,048 and 85,000 tokens. Context capacity is
-98,304 and the prefill chunk or batch limit is 1,024. NInfer uses both Volta
-profiles and INT8 group-64 KV. 1Cat-vLLM 1.5.4 uses FP16 activations with INT8
-per-token-head KV for MTP4 and E4M3 KV for seven-draft DFlash2.
+Four NVLink-connected V100-SXM2 16 GB GPUs at 300 W, QUASAR NVFP4 v3, CUDA Graphs
+enabled and prefix reuse disabled. Each engine receives identical saved prompt IDs for
+each case. Context capacity is 98,304 and the prefill chunk or batch limit is 1,024.
+NInfer uses both Volta profiles and INT8 group-64 KV. The retained 1Cat-vLLM 1.5.4
+control uses FP16 activations, INT8 per-token-head KV for MTP4 and E4M3 KV for
+seven-draft DFlash2.
 
 The no-thinking code task implements a C++20 task queue. The xhigh code task is
 the frontend exercise above. Non-code uses the Chinese science-fiction story
 at both effort levels. No-thinking runs use greedy decoding for 512 output
 tokens. Xhigh uses temperature 1, top-k 20, top-p 0.95, seed 42 and a limit of
 4,096 output tokens. All xhigh runs reach that limit. NInfer MTP4 at 85K on the
-story task closes its thinking segment after 3,557 reasoning tokens. The other
-xhigh runs reach the limit during reasoning.
+story task closes thinking after 3,557 reasoning tokens.
 [No-thinking code fixture](assets/tp4-concurrency/prompts/README.md) ·
 [Xhigh frontend task](../tools/v100/dspine/frontend-task.txt) ·
 [Chinese story workload](#chinese-story).
-
-Each cell is one measurement in committed decode tok/s after the first output
-token. The engines use the timing boundaries described in the xhigh coding
-section above.
+Rates are committed decode tok/s after the first token. NInfer counts decode and state
+commit. 1Cat uses engine-core timestamps. NInfer code/off is the mean of two cold runs at
+each input length. Every other cell holds one measurement. Results compare throughput on
+these workloads with different activation/KV arithmetic and sampled continuations.
 
 ![TP4 committed decode throughput across input lengths, thinking modes and tasks](assets/ninfer-tp4-decode.svg)
 
 | Task | Thinking | Input | NInfer MTP4 | 1Cat MTP4 | NInfer DFlash2 | 1Cat DFlash2 |
 |---|---|---:|---:|---:|---:|---:|
-| Code | Off | 2,048 | 397.30 | 324.95 | 376.57 | 406.13 |
-| Code | Off | 85,000 | 322.00 | 275.74 | 288.49 | 306.51 |
-| Code | xhigh | 2,048 | 220.24 | 167.34 | 252.66 | 233.87 |
-| Code | xhigh | 85,000 | 193.89 | 158.23 | 219.34 | 167.35 |
-| Non-code | Off | 2,048 | 225.02 | 199.46 | 132.65 | 140.98 |
-| Non-code | Off | 85,000 | 186.65 | 161.51 | 115.51 | 122.24 |
-| Non-code | xhigh | 2,048 | 303.98 | 227.16 | 222.83 | 224.68 |
-| Non-code | xhigh | 85,000 | 261.30 | 193.68 | 221.46 | 194.37 |
+| Code | off | 2,048 | 409.78 | 324.95 | 375.76 | 406.13 |
+| Code | off | 85,000 | 326.23 | 275.74 | 287.63 | 306.51 |
+| Code | xhigh | 2,048 | 241.72 | 167.34 | 252.37 | 233.87 |
+| Code | xhigh | 85,000 | 181.34 | 158.23 | 219.14 | 167.35 |
+| Non-code | off | 2,048 | 231.40 | 199.46 | 132.63 | 140.98 |
+| Non-code | off | 85,000 | 189.48 | 161.51 | 115.03 | 122.24 |
+| Non-code | xhigh | 2,048 | 287.44 | 227.16 | 223.23 | 224.68 |
+| Non-code | xhigh | 85,000 | 260.35 | 193.68 | 221.93 | 194.37 |
 
-NInfer MTP4 leads in all eight cases. NInfer DFlash2 leads in the two xhigh code
-cases and the 85K xhigh story case. 1Cat DFlash2 leads in the four no-thinking
-cases and the 2K xhigh story case.
+In the 85K no-thinking code case, v0.3.0 MTP4 measured 326.23 / 326.24 tok/s with
+CUDA Graph and 296.19 tok/s with eager execution. The 512 output IDs and MTP
+round, accepted and drafted counts match across these runs. The comparison contains
+no new GPQA measurement. [8K/C8 release verification](tp4.md#v030-8k-c8-release-check)
 
 ## TP4 concurrent packed-batch decode (2026-11-05)
 
