@@ -125,6 +125,14 @@ directly; a package does not infer them from filenames, object counts, formats, 
 descriptors. A generic inspector may display a structurally valid artifact for an unknown identity
 but cannot declare it executable.
 
+The engine accepts one operator-side override,
+`NINFER_ARTIFACT_PROFILE_OVERRIDE=<model_id>/<weights_id>=<profile>[,...]`, resolved before that
+registry. It serves deployments whose containers declare one supported identity while the operator
+qualifies them against another closed profile's storage contract (for example a QUASAR-recipe
+NVFP4 package converted with plain `nvfp4` identity). The override never relaxes binding: the
+target still validates the complete object inventory of the requested profile, and an unknown
+target profile is rejected.
+
 ### 3.2 Tensor object
 
 A tensor object has all and only these seven members:
