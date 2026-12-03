@@ -39,40 +39,51 @@ bool try_proposal_argmax_tp4_packet(std::span<const Tensor> input,
     std::span<const Tensor> tokens, std::span<WorkspaceArena* const> workspace,
     const ExecutionContext& ec, const PeerEvents& events) {
 #ifdef NINFER_VOLTA_BUILD
-    constexpr int Ranks = 4, Rows = 32768, Width = 5120;
-    if (ec.device_count != Ranks || events.ranks() != Ranks ||
+    constexpr int Width = 5120;
+    const int ranks = ec.device_count;
+    if ((ranks != 4 && ranks != 2) || events.ranks() != ranks ||
         events.tp4_winner_mailboxes(0) == nullptr) return false;
-    if (input.size() != Ranks || heads.size() != Ranks || id_maps.size() != Ranks ||
-        tokens.size() != Ranks || workspace.size() != Ranks) {
-        throw std::invalid_argument("TP4 proposal packet requires one view per rank");
+    const auto width = static_cast<std::size_t>(ranks);
+    if (input.size() != width || heads.size() != width || id_maps.size() != width ||
+        tokens.size() != width || workspace.size() != width) {
+        throw std::invalid_argument("TP2/TP4 proposal packet requires one view per rank");
     }
-    std::array<void*, Ranks> votes{};
-    for (int rank = 0; rank < Ranks; ++rank) {
+    const int rows = heads[0].n;
+    if (ranks == 4 && rows != 32768) return false;
+    if (ranks == 2 && (rows <= 0 || (rows % 32) != 0)) return false;
+    std::array<void*, 4> votes{};
+    for (int rank = 0; rank < ranks; ++rank) {
         const auto& weight = heads[rank];
-        if (ec.dev[rank]->sm() != 70 || weight.n != Rows || weight.k != Width ||
+        if (ec.dev[rank]->sm() != 70 || weight.n != rows || weight.k != Width ||
             weight.padded_shape[1] != Width || weight.qtype != QType::Q4G64_F16S ||
             weight.layout != QuantLayout::VoltaQpnPrepacked || input[rank].ne[1] != 1) return false;
         votes[rank] = events.tp4_winner_mailboxes(rank);
         const auto& result = tokens[rank];
         if (!votes[rank] || !id_maps[rank] || !workspace[rank] || !result.data ||
             result.dtype != DType::I32 || !result.is_contiguous() || result.numel() != 1) {
-            throw std::invalid_argument("TP4 proposal packet has incomplete result storage");
+            throw std::invalid_argument("TP2/TP4 proposal packet has incomplete result storage");
         }
     }
-    std::array<std::optional<WorkspaceArena::Scope>, Ranks> scopes;
-    std::array<Tensor, Ranks> scratch;
-    for (int rank = 0; rank < Ranks; ++rank) {
+    std::array<std::optional<WorkspaceArena::Scope>, 4> scopes;
+    std::array<Tensor, 4> scratch;
+    for (int rank = 0; rank < ranks; ++rank) {
         scopes[rank].emplace(workspace[rank]->scope());
-        scratch[rank] = workspace[rank]->alloc(DType::BF16, {Rows, 1});
+        scratch[rank] = workspace[rank]->alloc(DType::BF16, {rows, 1});
         validate_linear_semantics(input[rank], heads[rank], scratch[rank], LinearPolicy::A16Only);
     }
     int previous = 0;
     CUDA_CHECK(cudaGetDevice(&previous));
     try {
-        for (int rank = 0; rank < Ranks; ++rank) {
+        for (int rank = 0; rank < ranks; ++rank) {
             CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
-            detail::proposal_q4_tp4_packet_sm70_launch(input[rank], heads[rank], scratch[rank],
-                tokens[rank], id_maps[rank], votes, rank, ec.dev[rank]->stream);
+            if (ranks == 4) {
+                detail::proposal_q4_tp4_packet_sm70_launch(input[rank], heads[rank], scratch[rank],
+                    tokens[rank], id_maps[rank], votes, rank, ec.dev[rank]->stream);
+            } else {
+                const std::array<void*, 2> votes2{votes[0], votes[1]};
+                detail::proposal_q4_tp2_packet_sm70_launch(input[rank], heads[rank], scratch[rank],
+                    tokens[rank], id_maps[rank], votes2, rank, ec.dev[rank]->stream);
+            }
         }
     } catch (...) {
         (void)cudaSetDevice(previous);

@@ -550,9 +550,6 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
         }
         return;
     }
-    if (norm && norm->defer_to_projection) {
-        throw std::logic_error("Deferred normalization requires a TP4 published residual");
-    }
     bool out_of_place_qpn = ec.device_count == 2 && policy == LinearPolicy::A16Only &&
                             x[0].ne[1] <= 64;
     for (int rank = 0; rank < ec.device_count; ++rank) {
@@ -564,6 +561,12 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
         for (int rank = 0; rank < 2; ++rank) {
             require_tensor(residual[rank], DType::BF16, 5120, x[rank].ne[1], "residual");
             require_tensor(staging[rank], DType::BF16, 5120, x[rank].ne[1], "contribution");
+            if (x[rank].dtype == DType::FP16) {
+                require_tensor(x[rank], DType::FP16, w[rank].k, x[rank].ne[1], "x");
+                if (!aligned_to(x[rank].data, 16)) {
+                    throw std::invalid_argument("NVFP4 TP2 FP16-image projection: unaligned input");
+                }
+            }
             detail::validate_nvfp4_weight(w[rank], "NVFP4 row-parallel add");
             if (overlaps(staging[rank], residual[rank]) || overlaps(staging[rank], x[rank]) ||
                 workspace[rank] == nullptr) {
@@ -581,8 +584,19 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
                            aligned_to(norm->output[rank].data, 16);
             }
         }
+        const bool defer_norm = publish && norm != nullptr && norm->defer_to_projection;
+        if (norm && norm->defer_to_projection && !defer_norm) {
+            throw std::logic_error("Deferred normalization requires a published residual");
+        }
         detail::for_each_rank(ec, [&](int rank) {
-            if (publish) {
+            if (defer_norm) {
+                // Cooperative TP2 consumer reads local partial from residual[rank] and
+                // peer partial from packet_storage(rank), matching TP4's deferred handoff.
+                detail::nvfp4_linear_add_qpn_publish(x[rank], w[rank],
+                    rank == 0 ? residual[rank] : Tensor{}, residual[rank], *workspace[rank],
+                    events.packet_storage(rank), events.packet_storage(1 - rank),
+                    events.packet_capacity_bytes(), ec.dev[rank]->stream);
+            } else if (publish) {
                 detail::nvfp4_linear_add_qpn_publish(x[rank], w[rank],
                     rank == 0 ? residual[rank] : Tensor{}, staging[rank], *workspace[rank],
                     events.packet_storage(rank), events.packet_storage(1 - rank),
@@ -596,11 +610,15 @@ void linear_add_row_parallel(std::span<const Tensor> x, std::span<const Weight> 
                                   ec.dev[rank]->stream);
             }
         });
+        if (defer_norm) return;
         if (publish) {
             detail::allreduce_published_sum_rmsnorm_to(staging, residual, *norm, ec, events);
         } else if (norm != nullptr) allreduce_sum_rmsnorm_to(staging, residual, *norm, ec, events);
         else allreduce_sum_to(staging, residual, ec, events);
         return;
+    }
+    if (norm && norm->defer_to_projection) {
+        throw std::logic_error("Deferred normalization requires a TP2/TP4 published residual");
     }
 #endif
 

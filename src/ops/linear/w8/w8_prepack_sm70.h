@@ -19,6 +19,9 @@ void launch_w8_prepacked_vocab_argmax_sm70(
 void launch_w8_prepacked_vocab_argmax_tp4(const Tensor& input, const Weight& weight,
     const Tensor& scratch, const Tensor& tokens, int valid_rows, WorkspaceArena& workspace,
     const std::array<void*, 4>& vote_storage, int rank, cudaStream_t stream);
+void launch_w8_prepacked_vocab_argmax_tp2(const Tensor& input, const Weight& weight,
+    const Tensor& scratch, const Tensor& tokens, int valid_rows, WorkspaceArena& workspace,
+    const std::array<void*, 2>& vote_storage, int rank, cudaStream_t stream);
 
 void launch_w8_prepacked_swiglu_sm70(const Tensor& x, const Weight& weight,
                                     Tensor& out, cudaStream_t stream);

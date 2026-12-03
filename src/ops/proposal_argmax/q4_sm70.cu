@@ -53,7 +53,7 @@ __global__ __launch_bounds__(256, 4) void q4_proposal_fp32_partial(
 // One CTA owns one prepacked 32-row tile. The four warps each
 // cover one 64-channel group in a phase, reading aligned 16-byte vectors
 // across rows. Preserve the original 32 logical lane accumulators per dot.
-__global__ __launch_bounds__(128, 2) void q4_proposal_prepacked_fp32_partial(
+__global__ __launch_bounds__(128, 8) void q4_proposal_prepacked_fp32_partial(
     const std::uint8_t* __restrict__ codes, const std::uint16_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, float* __restrict__ y, int* __restrict__ indices) {
     constexpr int K = 5120, Rows = 32;
@@ -62,14 +62,15 @@ __global__ __launch_bounds__(128, 2) void q4_proposal_prepacked_fp32_partial(
     const int row = blockIdx.x * Rows + (code_lane / 16) * 4 +
                     ((code_lane % 16) / 4) * 8 + code_lane % 4;
     float accumulated[8] = {};
+#pragma unroll 2
     for (int phase = 0; phase < K / 256; ++phase) {
         const int group = blockIdx.x * (K / 64) + phase * 4 + group_lane;
-        const auto scale = __ldg(scales + group * Rows + code_lane);
+        const auto scale = __ldcs(scales + group * Rows + code_lane);
         const auto* packed = reinterpret_cast<const uint4*>(codes) + group * (2 * Rows) + code_lane;
         const auto* activation = x + phase * 256 + group_lane * 64;
 #pragma unroll
         for (int half_group = 0; half_group < 2; ++half_group) {
-            const auto word = __ldg(packed + half_group * Rows);
+            const auto word = __ldcs(packed + half_group * Rows);
             const auto* fragments = reinterpret_cast<const unsigned*>(&word);
 #pragma unroll
             for (int block = 0; block < 4; ++block) {
@@ -211,6 +212,28 @@ void proposal_q4_tp4_packet_sm70_launch(const Tensor& x, const Weight& w,
     case 1: publish.template operator()<1>(); break;
     case 2: publish.template operator()<2>(); break;
     case 3: publish.template operator()<3>(); break;
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void proposal_q4_tp2_packet_sm70_launch(const Tensor& x, const Weight& w,
+    const Tensor& scratch, const Tensor& token, const std::int32_t* id_map,
+    const std::array<void*, 2>& votes, int rank, cudaStream_t stream) {
+    const int tiles = w.n / 32;
+    auto* scores = static_cast<float*>(scratch.data);
+    auto* indices = reinterpret_cast<int*>(scores + tiles);
+    q4_proposal_prepacked_fp32_partial<<<tiles, 128, 0, stream>>>(
+        static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint16_t*>(w.scales),
+        static_cast<const __nv_bfloat16*>(x.data), scores, indices);
+    const auto publish = [&]<int Rank>() {
+        q4_proposal_fp32_reduce<<<1, 256, 0, stream>>>(scores, indices, tiles,
+            Tp2ExchangeWinner<Rank, true>{{static_cast<Tp4WinnerMailboxes*>(votes[0]),
+                                          static_cast<Tp4WinnerMailboxes*>(votes[1])},
+                                         id_map, static_cast<int*>(token.data), w.n});
+    };
+    switch (rank) {
+    case 0: publish.template operator()<0>(); break;
+    case 1: publish.template operator()<1>(); break;
     }
     CUDA_CHECK(cudaGetLastError());
 }

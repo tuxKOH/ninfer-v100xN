@@ -197,13 +197,20 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
  * @param[in,out] workspace Per-rank caller-owned transient arena; A16Only routes need none.
  * @param[in] ec Execution context holding exactly two distinct devices.
  */
+struct AttnInputNormHandoff {
+    std::span<const Tensor> residual;
+    ReplicatedRmsNorm norm;
+    const PeerEvents* events = nullptr;
+};
+
 void attn_input_proj_column_parallel(std::span<const Tensor> x,
                                      std::span<const Weight> query_key_gate_value_weight,
                                      std::span<const Tensor> q, std::span<const Tensor> gate,
                                      std::span<const Tensor> k, std::span<const Tensor> v,
                                      LinearPolicy policy,
                                      std::span<WorkspaceArena* const> workspace,
-                                     const ExecutionContext& ec);
+                                     const ExecutionContext& ec,
+                                     const AttnInputNormHandoff* norm_handoff = nullptr);
 
 /**
  * A16-only column-parallel convenience form. Passes a null workspace per rank for routes that do

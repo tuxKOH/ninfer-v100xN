@@ -35,9 +35,9 @@ __global__ void pack_proposal_head(const uint4* codes, const std::uint16_t* scal
 
 void q4_prepack_proposal_sm70(Weight& weight, cudaStream_t stream) {
     if (weight.layout != QuantLayout::RowSplit || weight.qtype != QType::Q4G64_F16S ||
-        weight.n != 32768 || weight.k != 5120 || weight.padded_shape[1] != weight.k ||
+        (weight.n != 32768 && weight.n != 65536) || weight.k != 5120 || weight.padded_shape[1] != weight.k ||
         !weight.qdata || !weight.scales) {
-        throw std::invalid_argument("Q4 proposal prepack requires the TP4 quarter head");
+        throw std::invalid_argument("Q4 proposal prepack requires the TP2/TP4 sharded head");
     }
     const int groups = weight.k / 64;
     const int entries = weight.n * groups;

@@ -37,7 +37,7 @@ W8Launch select_w8_shard_launch(std::int32_t n, std::int32_t k, std::int32_t t) 
 W8Launch select_w8_a16_registered(std::int32_t n, std::int32_t k, std::int32_t t) {
     switch (k) {
     case 25600:
-        if (n == 5120) {
+        if (n == 5120 || n == 2560) {
             if (t <= 16) { return launch_w8_simt_r8_c8; }
             return launch_w8_mma_r64_c128;
         }
@@ -85,7 +85,7 @@ W8Launch select_w8_a16_registered(std::int32_t n, std::int32_t k, std::int32_t t
         }
         break;
     case 17408:
-        if (n == 1280) { return launch_w8_mma_r64_c128; }
+        if (n == 1280 || n == 2560) { return launch_w8_mma_r64_c128; }
         if (n == 5120) {
             if (t <= 48) { return launch_w8_small_t; }
             return launch_w8_mma_r64_c128;
@@ -315,8 +315,10 @@ std::size_t w8_prepacked_workspace_bytes(std::int32_t n, std::int32_t k,
     if (tp4_verify && first <= 40 && last >= 40) {
         return static_cast<std::size_t>(k) * 40 * 2;
     }
-    const bool dflash = (k == 5120 && (n == 4096 || n == 8704 || n == 34816)) ||
-        (n == 1280 && k == 17408) || (n == 5120 && (k == 4096 || k == 17408 || k == 25600));
+    const bool dflash = (k == 5120 && (n == 1024 || n == 4096 || n == 8704 || n == 17408 || n == 34816)) ||
+        ((n == 1280 || n == 2560) && k == 17408) ||
+        (n == 2560 && k == 25600) ||
+        (n == 5120 && (k == 4096 || k == 8704 || k == 17408 || k == 25600));
     if ((dflash || (n == 62080 && k == 5120)) && first <= 8 && last >= 3) {
         return static_cast<std::size_t>(k) * std::min(last, 8) * 2;
     }

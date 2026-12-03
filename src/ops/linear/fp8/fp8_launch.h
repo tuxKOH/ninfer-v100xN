@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
+#include <array>
 #include <cuda_runtime.h>
 
 namespace ninfer::ops::detail {
@@ -21,6 +23,14 @@ inline constexpr std::int32_t kFp8VoltaQpnMaxTokens   = 32;
 void launch_fp8_volta_qpn(const Tensor&, const Weight&, Tensor&, cudaStream_t);
 [[nodiscard]] bool fp8_volta_qpn_supported(std::int32_t n, std::int32_t k,
                                            std::int32_t t) noexcept;
+void launch_fp8_prepacked_vocab_argmax_tp2(const Tensor& input, const Weight& weight,
+    const Tensor& scratch, const Tensor& tokens, int valid_rows, WorkspaceArena& workspace,
+    const std::array<void*, 2>& vote_storage, int rank, cudaStream_t stream);
+void launch_fp8_prepacked_vocab_argmax_tp4(const Tensor& input, const Weight& weight,
+    const Tensor& scratch, const Tensor& tokens, int valid_rows, WorkspaceArena& workspace,
+    const std::array<void*, 4>& vote_storage, int rank, cudaStream_t stream);
+void launch_fp8_prepacked_vocab_top16_sm70(const Tensor& input, const Weight& weight,
+    Tensor& keys, int global_id_offset, WorkspaceArena& workspace, cudaStream_t stream);
 #endif // NINFER_VOLTA_BUILD
 
 } // namespace ninfer::ops::detail

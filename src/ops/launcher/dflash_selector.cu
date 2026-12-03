@@ -328,6 +328,15 @@ void dflash2_local_topk_launch(const Tensor& logits, Tensor& partial, Tensor& ke
     CUDA_CHECK(cudaGetLastError());
 }
 
+void dflash2_finish_topk_keys_launch(const Tensor& partial, Tensor& keys, int parts,
+                                     cudaStream_t stream) {
+    const int columns = keys.ne[1];
+    dflash2_finish_topk_keys<<<columns, kThreads, 0, stream>>>(
+        static_cast<const std::uint64_t*>(partial.data), static_cast<std::uint64_t*>(keys.data),
+        parts);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void dflash2_select_sharded_launch(const Tensor& keys, const Tensor& gate,
                                    const Tensor& predecessor, const Tensor& successor,
                                    const Tensor& anchors, Tensor& global_keys, Tensor& out,

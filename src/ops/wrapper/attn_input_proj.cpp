@@ -17,6 +17,7 @@
 #endif
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -307,7 +308,8 @@ void validate_fused_column_rank_semantics(const Tensor& x, const Weight& w, cons
     validate_policy(policy);
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj column-parallel: T must be positive"); }
-    const bool fp16_image = tp == 4 && (cols == 5 || cols == 6 || cols == 8) && policy == LinearPolicy::A16Only &&
+    const bool fp16_image = (tp == 4 || tp == 2) && (cols == 5 || cols == 6 || cols == 8) &&
+        policy == LinearPolicy::A16Only &&
         w.volta_fp32_scale && w.qtype == QType::NVFP4 && w.layout == QuantLayout::VoltaQpnPrepacked &&
         x.dtype == DType::FP16;
     require_matrix(x, kShardHidden, cols, "x", fp16_image ? DType::FP16 : DType::BF16);
@@ -467,7 +469,8 @@ void attn_input_proj_column_parallel(std::span<const Tensor> x,
                                      std::span<const Tensor> k, std::span<const Tensor> v,
                                      LinearPolicy policy,
                                      std::span<WorkspaceArena* const> workspace,
-                                     const ExecutionContext& ec) {
+                                     const ExecutionContext& ec,
+                                     const AttnInputNormHandoff* norm_handoff) {
     validate_fused_split_pair(x, query_key_gate_value_weight, ec);
     require_destination_width(q, gate, k, v, workspace, ec.device_count);
     // Validate both ranks before issuing either, so a rejected pair enqueues nothing.
@@ -486,6 +489,61 @@ void attn_input_proj_column_parallel(std::span<const Tensor> x,
             ec, rank, x[slot].data, query_key_gate_value_weight[slot].payload, q[slot].data,
             "attn_input_proj column-parallel: every per-rank argument must be resident on "
             "ec.dev[rank]");
+    }
+    if (norm_handoff != nullptr) {
+#ifdef NINFER_VOLTA_BUILD
+        const int cols = x[0].ne[1];
+        if (ec.device_count != 2 || policy != LinearPolicy::A16Only ||
+            norm_handoff->events == nullptr || !norm_handoff->events->packet_storage(0) ||
+            norm_handoff->residual.size() != 2 || norm_handoff->norm.weight.size() != 2 ||
+            !norm_handoff->norm.unit_offset || !std::isfinite(norm_handoff->norm.eps) ||
+            norm_handoff->norm.eps <= 0.0F || (cols != 5 && cols != 6 && cols != 8)) {
+            throw std::invalid_argument("attn_input_proj: invalid TP2 published norm handoff");
+        }
+        const auto valid_bf16 = [](const Tensor& tensor, int width) {
+            return tensor.data && aligned_to(tensor.data, 16) && tensor.is_contiguous() &&
+                tensor.dtype == DType::BF16 && tensor.ne[0] == kShardHidden &&
+                tensor.ne[1] == width && tensor.ne[2] == 1 && tensor.ne[3] == 1;
+        };
+        const auto overlaps = [](const Tensor& left, const Tensor& right) {
+            const auto a = reinterpret_cast<std::uintptr_t>(left.data);
+            const auto b = reinterpret_cast<std::uintptr_t>(right.data);
+            return a <= b ? b - a < left.bytes() : a - b < right.bytes();
+        };
+        for (int rank = 0; rank < 2; ++rank) {
+            const auto slot = static_cast<std::size_t>(rank);
+            const auto& props = ec.dev[slot]->props;
+            const auto& weight = query_key_gate_value_weight[slot];
+            if (ec.dev[slot]->sm() != 70 || !props.cooperativeLaunch ||
+                props.multiProcessorCount < 80 || x[slot].dtype != DType::FP16 ||
+                !aligned_to(x[slot].data, 16) ||
+                !valid_bf16(norm_handoff->residual[slot], cols) ||
+                !valid_bf16(norm_handoff->norm.weight[slot], 1) ||
+                overlaps(norm_handoff->residual[slot], x[slot]) ||
+                weight.qtype != QType::NVFP4 ||
+                weight.layout != QuantLayout::VoltaQpnPrepacked || !weight.volta_fp32_scale ||
+                weight.n != 7168 || weight.k != kShardHidden) {
+                throw std::invalid_argument("attn_input_proj: unsupported TP2 published norm layout");
+            }
+            detail::require_rank_residency(
+                ec, rank, norm_handoff->residual[slot].data,
+                norm_handoff->norm.weight[slot].data, x[slot].data,
+                "attn_input_proj: TP2 published norm operands must be rank-local");
+        }
+        detail::for_each_rank(ec, [&](int rank) {
+            const auto slot = static_cast<std::size_t>(rank);
+            Tensor q_dst = q[slot], gate_dst = gate[slot], k_dst = k[slot], v_dst = v[slot];
+            detail::nvfp4_attn_input_sm70_published_tp2_launch(
+                x[slot], query_key_gate_value_weight[slot], q_dst, gate_dst, k_dst, v_dst,
+                norm_handoff->residual[slot], norm_handoff->norm.weight[slot],
+                norm_handoff->events->packet_storage(slot),
+                norm_handoff->events->packet_capacity_bytes(),
+                norm_handoff->norm.eps, ec.dev[slot]->stream);
+        });
+        return;
+#else
+        throw std::invalid_argument("attn_input_proj: published norm handoff requires Volta build");
+#endif
     }
     detail::for_each_rank(ec, [&](int rank) {
         const auto slot = static_cast<std::size_t>(rank);

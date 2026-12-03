@@ -447,7 +447,8 @@ private:
                       int index, Phase phase, const std::array<Tensor, kMaximumExecutionDevices>& staging,
                       const ops::ReplicatedRmsNorm* norm,
                       const std::array<Tensor, kMaximumExecutionDevices>* normalized_input,
-                      const std::array<Tensor, kMaximumExecutionDevices>& rope_images);
+                      const std::array<Tensor, kMaximumExecutionDevices>& rope_images,
+                      bool published_input = false);
     void gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecutionDevices>& w, std::array<Tensor, kMaximumExecutionDevices>& x, int index,
                      Phase phase, const std::array<Tensor, kMaximumExecutionDevices>& staging,
                       const ops::ReplicatedRmsNorm* norm = nullptr,

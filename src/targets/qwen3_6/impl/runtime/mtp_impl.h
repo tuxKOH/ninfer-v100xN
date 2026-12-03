@@ -335,7 +335,8 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                     value.anchors, value.current_drafts, value.frontiers, value.current_extents,
                     value.verify_ids, value.target_positions, ec.dev[rank]->stream);
             });
-            const bool packet_argmax = state.single_request_engine && ec.device_count == 4 &&
+            const bool packet_argmax = state.single_request_engine &&
+                (ec.device_count == 4 || ec.device_count == 2) &&
                 (k == 4 || k == 5) && state.execution.volta_long_attention &&
                 state.execution.model.features.volta_fast_decode;
             card.set_tp4_fast_greedy_mtp_verifier(packet_argmax && state.greedy_target);
@@ -383,22 +384,37 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size, std:
                     std::span(selectors).first(ec.device_count));
             } else {
                 const auto visible = envelopes.batch.max_visible_keys;
-                const bool selected_attention = ec.device_count == 4 && batch_size == 1 && k == 4 &&
+                const bool selected_attention = (ec.device_count == 4 || ec.device_count == 2) &&
+                    batch_size == 1 && k == 4 &&
                     state.execution.volta_long_attention && (visible <= 4096 || visible > 65536) &&
                     state.mtp_cache.batch_layer_view(0).dtype == DType::I8;
-                card.mtp_forward_decode_batch(
-                    field(&MtpRoundView::alignment_ids), field(&MtpRoundView::target_hidden),
-                    field(&MtpRoundView::target_positions), field(&MtpRoundView::target_rope),
-                    field(&MtpRoundView::licensed_counts), field(&MtpRoundView::mtp_rows),
-                    envelopes.batch, field(&MtpRoundView::alignment_hidden), {},
-                    selected_attention ? std::span<const Tensor>(selectors).first(ec.device_count)
-                                       : std::span<const Tensor>{});
-                for_each_rank(ec, [&](int rank) {
-                    auto& value = views[rank];
-                    ops::speculative_select_accepted_hidden(
-                        value.alignment_hidden, value.accepted, value.ar_hidden,
-                        ec.dev[rank]->stream);
-                });
+                const bool prune_tail = (ec.device_count == 4 || ec.device_count == 2) &&
+                    batch_size == 1 && state.execution.volta_long_attention &&
+                    state.execution.model.features.volta_fast_decode;
+                if (prune_tail) {
+                    card.mtp_forward_decode_batch(
+                        field(&MtpRoundView::alignment_ids), field(&MtpRoundView::target_hidden),
+                        field(&MtpRoundView::target_positions), field(&MtpRoundView::target_rope),
+                        field(&MtpRoundView::licensed_counts), field(&MtpRoundView::mtp_rows),
+                        envelopes.batch, field(&MtpRoundView::ar_hidden),
+                        std::span(selectors).first(ec.device_count),
+                        selected_attention ? std::span<const Tensor>(selectors).first(ec.device_count)
+                                           : std::span<const Tensor>{});
+                } else {
+                    card.mtp_forward_decode_batch(
+                        field(&MtpRoundView::alignment_ids), field(&MtpRoundView::target_hidden),
+                        field(&MtpRoundView::target_positions), field(&MtpRoundView::target_rope),
+                        field(&MtpRoundView::licensed_counts), field(&MtpRoundView::mtp_rows),
+                        envelopes.batch, field(&MtpRoundView::alignment_hidden), {},
+                        selected_attention ? std::span<const Tensor>(selectors).first(ec.device_count)
+                                           : std::span<const Tensor>{});
+                    for_each_rank(ec, [&](int rank) {
+                        auto& value = views[rank];
+                        ops::speculative_select_accepted_hidden(
+                            value.alignment_hidden, value.accepted, value.ar_hidden,
+                            ec.dev[rank]->stream);
+                    });
+                }
             }
             const auto drafts_at = [&](int step) {
                 return rank_views(state.execution, [&](int rank) {
