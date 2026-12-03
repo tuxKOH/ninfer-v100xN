@@ -99,6 +99,7 @@ void verify_plans(const Reader& reader, int tp) {
             require(!name.starts_with("mtp/"), "DFlash/ordinary startup made MTP resident");
         }
         const std::array<int, 4> expected_resident = !enabled ? std::array{0, 0, 0, 0}
+            : tp == 4 ? std::array{66, 10, 10, 10}
             : plan.bindings.dflash.tp2_sharded ? std::array{66, 11, 0, 0}
             : std::array{66, 0, 0, 0};
         require(resident == expected_resident,

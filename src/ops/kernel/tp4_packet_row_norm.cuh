@@ -189,24 +189,12 @@ __device__ __forceinline__ void tp2_packet_row_norm_part(
     __shared__ unsigned generation;
     if (tid == 0) generation = ready.load(cuda::memory_order_relaxed) + 1;
     Bf16x8Pack w, value;
-    auto* warp_squares = scratch->warp_squares[row];
     if (live) {
         w = load_vec<Bf16x8Pack>(weight + pack);
         value = tp2_packet_row_parallel_receive(
             buffer, inbox, index, epochs[index / 64] & 1U, channel_packs);
         store_vec(buffer + index, value);
 
-        float sum = 0.0F;
-#pragma unroll
-        for (int pair = 0; pair < 4; ++pair) {
-            const auto fp32 = __bfloat1622float2(value.pair[pair]);
-            sum += fp32.x * fp32.x + fp32.y * fp32.y;
-        }
-#pragma unroll
-        for (int delta = 16; delta > 0; delta >>= 1) {
-            sum += __shfl_xor_sync(0xffffffffU, sum, delta);
-        }
-        if ((tid & 31) == 0) warp_squares[pack / 32] = sum;
     }
     __shared__ bool last;
     __syncthreads();
@@ -218,12 +206,29 @@ __device__ __forceinline__ void tp2_packet_row_norm_part(
 
     __shared__ float inverse;
     if (last) {
-        if (tid < 32) {
-            float total = tid < Tp4PacketRowNormScratch::kWarpsPerRow ? warp_squares[tid] : 0.0F;
+        // All represented BF16 sums are visible after the acq_rel arrival chain.
+        // Reproduce RMSNorm's 512 logical lanes even in a 128/256-thread CTA;
+        // the published BF16->FP16 image then retains the same rounding result.
+        __shared__ float norm_warps[16];
+        if (tid < 128) {
 #pragma unroll
-            for (int delta = 16; delta > 0; delta >>= 1) {
-                total += __shfl_down_sync(0xffffffffU, total, delta);
+            for (int group = 0; group < 4; ++group) {
+                const int logical = tid + group * 128;
+                float sum = 0.0F;
+#pragma unroll
+                for (int k = 0; k < 5; ++k) {
+                    const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(buffer);
+                    const auto v = __bfloat1622float2(pairs[row * 2560 + logical + k * 512]);
+                    sum += v.x * v.x + v.y * v.y;
+                }
+                sum = ops::warp_reduce_sum(sum);
+                if ((tid & 31) == 0) norm_warps[logical / 32] = sum;
             }
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const float partial = tid < 16 ? norm_warps[tid] : 0.0F;
+            const float total = ops::warp_reduce_sum<16>(partial);
             if (tid == 0) {
                 inverse = rsqrtf(total / 5120.0F + eps);
                 scratch->inverse[row] = inverse;

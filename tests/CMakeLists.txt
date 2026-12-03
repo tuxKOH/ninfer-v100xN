@@ -623,3 +623,10 @@ if(NOT NINFER_TEST_CUDA_VISIBLE_DEVICES STREQUAL "")
   set_property(TEST ${ninfer_registered_tests} APPEND PROPERTY ENVIRONMENT_MODIFICATION
     "CUDA_VISIBLE_DEVICES=set:${NINFER_TEST_CUDA_VISIBLE_DEVICES}")
 endif()
+
+# Direct qualification of the TP2 cooperative/packet routes, including Graph replay.
+add_test(NAME ninfer_tp2_published_projection_test COMMAND ninfer_gdn_tp4_test --tp2-published)
+add_test(NAME ninfer_tp2_published_swiglu_test COMMAND ninfer_nvfp4_row_add_sm70_test --tp2-swiglu-only)
+add_test(NAME ninfer_tp2_packet_winner_test COMMAND ninfer_allreduce_tp4_test --tp2-packet)
+set_tests_properties(ninfer_tp2_published_projection_test ninfer_tp2_published_swiglu_test
+  ninfer_tp2_packet_winner_test PROPERTIES SKIP_RETURN_CODE 77)

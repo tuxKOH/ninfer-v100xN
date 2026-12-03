@@ -146,11 +146,11 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
 //     convenience overload of THIS Op therefore still requires a non-null workspace, unlike
 //     NVFP4's).
 //
-// SM70 TP4 T1 also admits the prepacked W8G32_F16S MTP gate/up shard. One
+// SM70 TP2/TP4 T1 also admits the prepacked W8G32_F16S MTP gate/up shard. One
 // block evaluates each pair while retaining the BF16 gate and up projections
 // before SiLU. This specialization needs no transient workspace.
 //
-// SM70 TP4 NVFP4 VoltaQpnPrepacked A16 at T1..8 additionally accepts a replicated
+// SM70 TP2/TP4 NVFP4 VoltaQpnPrepacked A16 at T1..8 additionally accepts a replicated
 // FP16 input, including the BF16-rounded FP16 image produced by the published collective
 // RMSNorm. It uses the same FP16 activation operands as the BF16-input path, skipping
 // the standalone cast. This profile also accepts an FP16 output image: the epilogue first

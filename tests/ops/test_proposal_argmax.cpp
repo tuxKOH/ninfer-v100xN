@@ -1,4 +1,5 @@
 #include "ninfer/ops/proposal_argmax.h"
+#include "ninfer/ops/linear.h"
 #include "ops/input_projection_test_common.h"
 #include "ops/linear/q4/q4_launch.h"
 
@@ -13,6 +14,47 @@ namespace ip = ninfer::test::input_projection;
 namespace qw = ninfer::test::quantized_weight;
 
 namespace {
+int check_packed_projection_tail(const ip::DevicePackedWeight& weight, const Weight& w,
+                                 cudaStream_t stream) {
+    constexpr int Tokens = 9;
+    GuardedDeviceBuffer input(2ULL * w.k * Tokens), output(2ULL * w.n * Tokens);
+    Tensor x(input.data(), DType::BF16, {w.k, Tokens});
+    Tensor y(output.data(), DType::BF16, {w.n, Tokens});
+    WorkspaceArena workspace(2ULL * w.k * 8 + 256);
+    cuda_synchronize();
+    const auto invoke = [&] { ops::linear(x, w, y, ops::LinearPolicy::A16Only, workspace, stream); };
+    cudaGraph_t graph;
+    cudaGraphExec_t executable;
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "projection tail capture");
+    invoke();
+    cuda_check(cudaStreamEndCapture(stream, &graph), "projection tail capture end");
+    cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "projection tail instantiate");
+    int failures = 0;
+    for (unsigned seed : {811U, 821U}) {
+        const auto host = ip::make_bf16_activation(w.k, Tokens, seed);
+        const auto bits = ip::bf16_bits(host);
+        cuda_check(cudaMemcpyAsync(input.data(), bits.data(), bits.size() * 2,
+                                   cudaMemcpyHostToDevice, stream), "projection tail upload");
+        cuda_check(cudaGraphLaunch(executable, stream), "projection tail replay");
+        cuda_synchronize(stream);
+        const auto actual = from_device_bf16(output.data(), w.n * Tokens);
+        std::vector<double> sampled, oracle;
+        for (int token = 0; token < Tokens; ++token) {
+            for (int row : ip::sampled_rows(w.n, 29)) {
+                sampled.push_back(actual[token * w.n + row]);
+                oracle.push_back(qw::dot_fp64(weight.host, row, host.data() + token * w.k, w.k));
+            }
+        }
+        failures += verify_reduction("packed Q4 T9 chunk tail FP64", sampled, oracle,
+                                      ReductionCriterion{2e-3, 1e-5, 1.0 / 256});
+        failures += input.verify_guards("packed Q4 tail input");
+        failures += output.verify_guards("packed Q4 tail output");
+    }
+    cuda_check(cudaGraphExecDestroy(executable), "projection tail executable destroy");
+    cuda_check(cudaGraphDestroy(graph), "projection tail graph destroy");
+    return failures;
+}
+
 int run_case(int rows, int width, int tokens, int valid, bool fp32_scores, bool prepacked = false) {
     qw::PatternedWeightOptions options;
     options.decorrelate_coordinates = true;
@@ -34,6 +76,7 @@ int run_case(int rows, int width, int tokens, int valid, bool fp32_scores, bool 
     WorkspaceArena workspace(4ULL * width * tokens + 4096);
     cudaStream_t stream;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "proposal stream");
+    cuda_synchronize();
     auto invoke = [&] {
         ops::proposal_argmax(x, w, st, vt, it, workspace, valid, 70, stream);
     };
@@ -50,7 +93,8 @@ int run_case(int rows, int width, int tokens, int valid, bool fp32_scores, bool 
         if (seed == 0) { std::fill(host.begin(), host.end(), 0.0F); }
         std::vector<std::uint16_t> bits(host.size());
         for (std::size_t i = 0; i < host.size(); ++i) { bits[i] = f32_to_bf16(host[i]); }
-        input.copy_from_host(bits.data(), bits.size() * 2);
+        cuda_check(cudaMemcpyAsync(input.data(), bits.data(), bits.size() * 2,
+                                   cudaMemcpyHostToDevice, stream), "proposal input upload");
         for (int route = 0; route < 2; ++route) {
             if (route == 0) { invoke(); }
             else { cuda_check(cudaGraphLaunch(executable, stream), "replay"); }
@@ -72,6 +116,12 @@ int run_case(int rows, int width, int tokens, int valid, bool fp32_scores, bool 
                 const double allowed = (fp32_scores ? 1e-5 : 0.008) * std::max(1.0, std::abs(best));
                 if (std::abs(scores[token] - selected) > allowed || best - selected > allowed ||
                     (seed == 0 && (ids[token] != 0 || scores[token] != 0.0F))) {
+                    std::fprintf(stderr, "proposal N=%d T=%d seed=%u column=%d winner=%d oracle=%d "
+                        "score=%.9g selected=%.9g best=%.9g allowed=%.9g\n",
+                        rows, tokens, seed, token, ids[token], winner, scores[token], selected, best, allowed);
+                    const auto logits = from_device<std::uint16_t>(scratch.data(), rows * tokens);
+                    std::fprintf(stderr, "represented selected logit=%.9g\n",
+                        bf16_to_f32(logits[token * rows + ids[token]]));
                     throw std::runtime_error("proposal FP64 score/deficit or exact zero tie");
                 }
                 std::printf("N=%d K=%d T=%d valid=%d seed=%u route=%s column=%d "
@@ -88,6 +138,7 @@ int run_case(int rows, int width, int tokens, int valid, bool fp32_scores, bool 
         failures += index.verify_guards("proposal indices");
     }
     if (prepacked) {
+        if (tokens == 8) failures += check_packed_projection_tail(weight, w, stream);
         failures += verify_exact("proposal prepacked weight unchanged",
             from_device<std::uint8_t>(weight.device.p, weight.host.payload.size()), packed_before);
     } else {
@@ -99,21 +150,24 @@ int run_case(int rows, int width, int tokens, int valid, bool fp32_scores, bool 
     return failures;
 }
 #ifdef NINFER_VOLTA_BUILD
-int run_tp4_packet() {
-    constexpr int Ranks = 4, Rows = 32768, Width = 5120, Calls = 3;
+template <int Ranks>
+int run_packet() {
+    constexpr int Rows = 131072 / Ranks, Width = 5120, Calls = 3;
     constexpr std::size_t CodeBytes = std::size_t(Rows) * Width / 2;
     constexpr std::size_t ScaleWords = std::size_t(Rows) * Width / 64;
     int count = 0;
     cuda_check(cudaGetDeviceCount(&count), "proposal packet device count");
     if (count < Ranks) return 0;
-    const ExecutionContext ec({0, 1, 2, 3});
+    std::vector<int> devices;
+    for (int rank = 0; rank < Ranks; ++rank) devices.push_back(rank);
+    const ExecutionContext ec(devices);
     for (int rank = 0; rank < Ranks; ++rank) {
         if (ec.dev[rank]->sm() != 70) return 0;
     }
     if (!ops::enable_peer_access(ec)) return 0;
     const ops::PeerEvents events(ec, true);
     const auto mapped = [](int row) { return (row * 31 + 7) % 248320; };
-    const std::array<int, Ranks> plus{1, 2, 4, 4}, minus{-7, -2, -3, -3};
+    const std::array<int, 4> plus{4, 4, 1, 2}, minus{-7, -7, -2, -3};
     const auto positive_row = [](int rank) { return 123 + rank * 71; };
     const auto negative_row = [](int rank) { return 1401 - rank * 69; };
     std::array<DeviceBuffer, Ranks> weights, activations, id_maps;
@@ -217,26 +271,36 @@ int run_tp4_packet() {
         }
     }
     cuda_check(cudaSetDevice(ec.dev[0]->device), "proposal packet origin restore");
-    std::printf("TP4 Q4 proposal packet exact winner and changed-input replay failures=%d\n", failures);
+    std::printf("TP%d Q4 proposal packet exact winner and changed-input replay failures=%d\n", Ranks, failures);
     return failures;
 }
 #endif
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) { return 77; }
     try {
         cudaDeviceProp device{};
         cuda_check(cudaGetDeviceProperties(&device, 0), "device properties");
         int failures = 0;
+        if (argc == 2 && std::string_view(argv[1]) == "--tp12-prepacked") {
+            failures += run_case(65536, 5120, 1, 65536, true, true);
+            failures += run_case(65536, 5120, 8, 65519, false, true);
+            return failures ? 1 : 0;
+        }
         if (device.major == 7 && device.minor == 0) {
             failures += run_case(32768, 5120, 1, 32768, true);
 #ifdef NINFER_VOLTA_BUILD
             failures += run_case(32768, 5120, 1, 32768, true, true);
-            failures += run_tp4_packet();
+            failures += run_packet<4>();
+            failures += run_packet<2>();
 #endif
             failures += run_case(65536, 5120, 1, 65536, true);
+#ifdef NINFER_VOLTA_BUILD
+            failures += run_case(65536, 5120, 1, 65536, true, true);
+            failures += run_case(65536, 5120, 8, 65519, false, true);
+#endif
         }
         failures += run_case(512, 5120, 5, 497, false);
         std::puts(failures ? "FAIL proposal_argmax" : "OK proposal_argmax");

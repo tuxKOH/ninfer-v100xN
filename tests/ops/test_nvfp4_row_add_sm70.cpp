@@ -96,7 +96,7 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
         cuda_synchronize();
     }
     const ops::ReplicatedRmsNorm norm{norm_weight, normalized, 1e-6F, true};
-    constexpr int Intermediate = 4352;
+    constexpr int Intermediate = 17408 / Width;
     std::array<std::unique_ptr<fixture::DevicePackedWeight>, Width> gate_storage{};
     std::array<std::unique_ptr<GuardedDeviceBuffer>, Width> swiglu_storage{};
     std::array<Weight, Width> gate{};
@@ -281,8 +281,10 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
             failures += verify_reduction((label + " norm FP64").c_str(), norm_values,
                                            norm_oracle, ReductionCriterion{1.85e-3, 1e-5, 1.0 / 256});
             if constexpr (Width == 2) {
-                failures += verify_exact((label + " norm composition").c_str(),
-                    from_device<std::uint16_t>(normalized[rank].data, N * tokens), reference_norm[rank]);
+                if (!has_fp16_norm) {
+                    failures += verify_exact((label + " norm composition").c_str(),
+                        norm_bits, reference_norm[rank]);
+                }
             }
             if (project_swiglu) {
                 const auto result = from_device<std::uint16_t>(
@@ -421,8 +423,9 @@ int run(const ExecutionContext& ec, const ops::PeerEvents& events, int k, int to
 int main(int argc, char** argv) {
     const bool image_only = argc == 2 && std::string_view(argv[1]) == "--fp16-image-only";
     const bool tp4_batch_only = argc == 2 && std::string_view(argv[1]) == "--tp4-batch-only";
+    const bool tp2_swiglu_only = argc == 2 && std::string_view(argv[1]) == "--tp2-swiglu-only";
     const bool tp4_swiglu_only = argc == 2 && std::string_view(argv[1]) == "--tp4-swiglu-only";
-    if (argc != 1 && !image_only && !tp4_batch_only && !tp4_swiglu_only) return 2;
+    if (argc != 1 && !image_only && !tp4_batch_only && !tp4_swiglu_only && !tp2_swiglu_only) return 2;
     if (cuda_unavailable()) { return 77; }
     int count = 0;
     cuda_check(cudaGetDeviceCount(&count), "device count");
@@ -442,6 +445,14 @@ int main(int argc, char** argv) {
     if (ec.dev[0]->sm() != 70) { return 77; }
     const ops::PeerEvents events(ec, ops::enable_peer_access(ec));
     int failures = 0;
+    if (tp2_swiglu_only) {
+        if (!events.packet_storage(0)) return 77;
+        fp32_scale = true;
+        for (int tokens : {5, 6, 8}) {
+            failures += run<2>(ec, events, 3072, tokens, true, true, false, true);
+        }
+        return failures ? 1 : 0;
+    }
     if (!image_only && !tp4_batch_only) for (bool selected : {false, true}) {
         fp32_scale = selected;
         for (int k : {3072, 8704}) {

@@ -188,6 +188,14 @@ DFlash2 objects retain W8 projections and BF16 auxiliaries. DFlash startup loads
 according to the placement above. TP2 and experimental TP4 shard the target and vocabulary
 projection across all participating devices. MTP and DFlash
 are mutually exclusive; the DFlash window is at most seven.
+QUASAR TP2 additionally row-shards the DFlash feature projection across both ranks.
+Its gate/up projection uses matching intermediate bands on each rank; SiLU/product
+stays local and the down projection uses the matching input-column shard, followed
+by one BF16 sum. This changes the reduction association relative to the earlier
+rank-zero draft MLP. TP4 retains its output-row sharding. Original W8 codes and scales
+are unchanged; K/V projections join the in-place W8 QPN packing used by the other
+DFlash projections. Greedy and sampled Graph/eager state gates qualify the TP2 schedule;
+these checks do not establish model quality or equality with the earlier draft trajectory.
 The host-only `ninfer_quasar_load_plan_test` checks every NVFP4 parent's original file range,
 all 256 exact FP32 scale pairs, TP2/TP4 None/MTP placement and DFlash residency,
 per-rank vocabulary/proposal-head placement and zero Vision objects uploaded in Text mode.

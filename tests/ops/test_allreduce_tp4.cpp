@@ -9,6 +9,8 @@
 #include "core/decode_graph.h"
 #ifdef NINFER_VOLTA_BUILD
 #include "ops/linear/w8/w8_prepack_sm70.h"
+#include "ops/linear/fp8/fp8_prepack_sm70.h"
+#include "ninfer/ops/dflash_selector.h"
 #endif
 
 #include <cuda_fp16.h>
@@ -54,14 +56,14 @@ template<class Body>
 DecodeGraphDefinition capture(const ExecutionContext& ec, Body body) {
     std::array<std::unique_ptr<DecodeGraphPeerBridge>, 3> bridges;
     std::array<DecodeGraphPeerCapture, 3> peers;
-    for (int r = 1; r < 4; ++r) {
+    for (int r = 1; r < ec.device_count; ++r) {
         bridges[r - 1] = std::make_unique<DecodeGraphPeerBridge>(ec.dev[0]->device,
                                                                  ec.dev[r]->device);
         peers[r - 1] = {bridges[r - 1].get(), ec.dev[r]->stream};
     }
     CUDA_CHECK(cudaSetDevice(ec.dev[0]->device));
     DecodeGraphDefinition definition;
-    definition.capture(ec.dev[0]->stream, body, peers);
+    definition.capture(ec.dev[0]->stream, body, std::span(peers).first(ec.device_count - 1));
     // Exercise the production enrollment and exception-cleanup implementation.
     return definition;
 }
@@ -797,25 +799,26 @@ int dflash_w8_peer_read_case(const ExecutionContext& ec, const ops::PeerEvents& 
     return failures;
 }
 
+template <int Ranks = 4, bool Fp8 = false>
 int w8_vocab_packet_case(const ExecutionContext& ec, const ops::PeerEvents& events) {
-    constexpr int Hidden = 5120, Rows = 62080, Columns = 5, Domain = 248077;
-    constexpr int LastRow = Domain - 3 * Rows - 1;
+    constexpr int Hidden = 5120, Rows = 248320 / Ranks, Columns = 5, Domain = 248077;
+    constexpr int LastRow = Domain - (Ranks - 1) * Rows - 1;
     constexpr int Sentinel = 0x5a5aa5a5;
     constexpr std::array channels{0, 31, 32, 4097, Hidden - 1};
-    constexpr std::array winners{8, 3 * Rows + 12, 2 * Rows + 13, Domain - 1, 0};
-    struct Entry { int rank, row, column; std::int8_t code; };
+    constexpr std::array winners{8, 3 * 62080 + 12, 2 * 62080 + 13, Domain - 1, 0};
+    struct Entry { int row, column; std::int8_t code; };
     constexpr std::array entries{
-        Entry{0, 8, 0, 16}, Entry{1, 0, 0, 16}, Entry{2, 32, 1, 20},
-        Entry{3, 12, 1, 21}, Entry{2, 13, 2, 25}, Entry{3, LastRow + 1, 2, 127},
-        Entry{3, LastRow, 3, 4}, Entry{1, 38, 4, -16}};
-    std::array<std::unique_ptr<Allocation>, 4> codes, scales, input, output;
-    std::array<std::unique_ptr<WorkspaceArena>, 4> arena;
-    std::array<WorkspaceArena*, 4> workspace{};
-    std::array<Tensor, 4> activation, tokens;
-    std::array<Weight, 4> weights{};
-    for (int rank = 0; rank < 4; ++rank) {
+        Entry{8, 0, 16}, Entry{Rows, 0, 16}, Entry{2 * 62080 + 32, 1, 20},
+        Entry{3 * 62080 + 12, 1, 24}, Entry{2 * 62080 + 13, 2, 28}, Entry{Domain, 2, 127},
+        Entry{Domain - 1, 3, 4}, Entry{Rows + 38, 4, -16}};
+    std::array<std::unique_ptr<Allocation>, Ranks> codes, scales, input, output;
+    std::array<std::unique_ptr<WorkspaceArena>, Ranks> arena;
+    std::array<WorkspaceArena*, Ranks> workspace{};
+    std::array<Tensor, Ranks> activation, tokens;
+    std::array<Weight, Ranks> weights{};
+    for (int rank = 0; rank < Ranks; ++rank) {
         const int device = ec.dev[rank]->device;
-        codes[rank] = std::make_unique<Allocation>(device, Rows * Hidden);
+        codes[rank] = std::make_unique<Allocation>(device, Rows * Hidden + (Fp8 ? Rows * 2 : 0));
         scales[rank] = std::make_unique<Allocation>(device, Rows * Hidden / 16);
         input[rank] = std::make_unique<Allocation>(device, Hidden * Columns * 2);
         output[rank] = std::make_unique<Allocation>(device, (Columns + 2) * sizeof(int));
@@ -824,27 +827,57 @@ int w8_vocab_packet_case(const ExecutionContext& ec, const ops::PeerEvents& even
         activation[rank] = Tensor(input[rank]->pointer, DType::BF16, {Hidden, Columns});
         tokens[rank] = Tensor(static_cast<int*>(output[rank]->pointer) + 1, DType::I32, {Columns});
         auto& weight = weights[rank];
-        weight.qtype = QType::W8G32_F16S;
+        weight.qtype = Fp8 ? QType::FP8_E4M3FN_ROW_BF16S : QType::W8G32_F16S;
         weight.n = Rows;
         weight.k = Hidden;
         weight.group = 32;
         weight.layout = QuantLayout::VoltaQpnPrepacked;
         weight.qdata = codes[rank]->pointer;
-        weight.scales = scales[rank]->pointer;
-        weight.scale_dtype = DType::FP16;
+        weight.scales = Fp8 ? static_cast<std::uint8_t*>(codes[rank]->pointer) + Rows * Hidden : scales[rank]->pointer;
+        weight.scale_dtype = Fp8 ? DType::BF16 : DType::FP16;
+        if constexpr (Fp8) {
+            weight.group = weight.group_size = Hidden;
+            weight.ndim = 2; weight.shape[0] = weight.padded_shape[0] = Rows;
+            weight.shape[1] = weight.padded_shape[1] = Hidden;
+            weight.scale_ne[0] = Rows; weight.scale_nb[0] = 2;
+        for (int axis = 1; axis < 4; ++axis) weight.scale_nb[axis] = Rows * 2;
+            weight.payload = weight.qdata; weight.payload_bytes = Rows * Hidden + Rows * 2;
+        }
         const auto stream = ec.dev[rank]->stream;
         CUDA_CHECK(cudaMemsetAsync(codes[rank]->pointer, 0, Rows * Hidden, stream));
         // All groups have the same positive FP16 scale, so one-hot inputs
         // preserve the signed-code winner and its global tie order.
-        CUDA_CHECK(cudaMemsetAsync(scales[rank]->pointer, 0x30, Rows * Hidden / 16, stream));
+        if constexpr (Fp8) {
+            std::vector<std::uint16_t> scale_bits(Rows, bf16(1.0));
+            CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(weight.scales), scale_bits.data(), Rows * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        } else {
+            CUDA_CHECK(cudaMemsetAsync(scales[rank]->pointer, 0x30, Rows * Hidden / 16, stream));
+        }
         for (const auto& entry : entries) {
-            if (entry.rank != rank) continue;
-            const int row = entry.row % 32, channel = channels[entry.column];
+            if (entry.row / Rows != rank) continue;
+            const int local_row = entry.row % Rows;
+            const int row = local_row % 32, channel = channels[entry.column];
             const int lane = ((row & 7) / 4) * 16 + (row / 8) * 4 + (row & 3);
-            const int byte = ((entry.row / 32) * (Hidden / 8) + channel / 8) * 256
-                             + lane * 8 + channel % 8;
+            const int byte = Fp8
+                ? (((local_row / 32 * (Hidden / 128) + channel / 128) * 8 + channel / 16 % 8) * 32 + lane) * 16 + channel % 16
+                : ((local_row / 32) * (Hidden / 8) + channel / 8) * 256 + lane * 8 + channel % 8;
+            std::uint8_t encoded = static_cast<std::uint8_t>(entry.code);
+            if constexpr (Fp8) {
+                // Independent E4M3FN codes for the deliberately exact fixture values.
+                switch (entry.code) {
+                case 16: encoded = 0x58; break;
+                case 20: encoded = 0x5a; break;
+                case 24: encoded = 0x5c; break;
+                case 28: encoded = 0x5e; break;
+                case 127: encoded = 0x70; break; // padded invalid row: 128
+                case 4: encoded = 0x48; break;
+                case -16: encoded = 0xd8; break;
+                }
+            }
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(codes[rank]->pointer) + byte,
-                                       &entry.code, 1, cudaMemcpyHostToDevice, stream));
+                                       &encoded, 1, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
         }
         std::array<int, Columns + 2> guarded;
         guarded.fill(Sentinel);
@@ -871,7 +904,7 @@ int w8_vocab_packet_case(const ExecutionContext& ec, const ops::PeerEvents& even
             if (step < 3) input_bits[column * Hidden + channels[source]] = bf16(1.0);
             expected[column + 1] = step < 3 ? winners[source] : 0;
         }
-        for (int rank = 0; rank < 4; ++rank) {
+        for (int rank = 0; rank < Ranks; ++rank) {
             CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
             CUDA_CHECK(cudaMemcpy(input[rank]->pointer, input_bits.data(), sizeof(input_bits),
                                    cudaMemcpyHostToDevice));
@@ -882,7 +915,7 @@ int w8_vocab_packet_case(const ExecutionContext& ec, const ops::PeerEvents& even
             graph.launch(ec.dev[0]->stream);
         }
         synchronize(ec);
-        for (int rank = 0; rank < 4; ++rank) {
+        for (int rank = 0; rank < Ranks; ++rank) {
             CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
             std::array<int, Columns + 2> actual{};
             CUDA_CHECK(cudaMemcpy(actual.data(), output[rank]->pointer, sizeof(actual),
@@ -891,17 +924,127 @@ int w8_vocab_packet_case(const ExecutionContext& ec, const ops::PeerEvents& even
             failures += workspace[rank]->used() != 0;
         }
     }
-    std::cout << "TP4 W8 vocabulary packet winner failures=" << failures << '\n';
+    std::cout << "TP" << Ranks << (Fp8 ? " FP8" : " W8") << " vocabulary packet winner failures=" << failures << '\n';
     return failures;
 }
+// Sparse dyadic FP8 rows make the complete dot product and BF16 output exact.
+// CPU sorting independently establishes the global-ID tie order, including zero
+// and negative logits. 21 tiles exercise both per-CTA top16 merging and the tail.
+int fp8_top16_case(const ExecutionContext& ec, const ops::PeerEvents& events, int columns) {
+    constexpr int Rows = 672, Hidden = 5120, Guard = 0x5a5aa5a5;
+    std::array<std::unique_ptr<Allocation>, 2> codes, scales, keys;
+    std::array<std::unique_ptr<WorkspaceArena>, 2> arenas;
+    std::array<WorkspaceArena*, 2> work;
+    std::array<Tensor, 2> output;
+    std::array<Weight, 2> heads{};
+    const auto decode = [](unsigned code) {
+        const int exponent = (code >> 3) & 15, mantissa = code & 7;
+        const double magnitude = exponent == 0 ? std::ldexp(double(mantissa), -9)
+            : std::ldexp(1.0 + double(mantissa) / 8.0, exponent - 7);
+        return (code & 128) ? -magnitude : magnitude;
+    };
+    std::array<std::vector<std::uint8_t>, 2> host_codes;
+    std::array<std::vector<std::uint16_t>, 2> host_scales;
+    for (int rank = 0; rank < 2; ++rank) {
+        const auto device = ec.dev[rank]->device;
+        const auto stream = ec.dev[rank]->stream;
+        codes[rank] = std::make_unique<Allocation>(device, Rows * Hidden + Rows * 2);
+        scales[rank] = std::make_unique<Allocation>(device, Rows * 2);
+        keys[rank] = std::make_unique<Allocation>(device, (16 * columns + 2) * 8);
+        arenas[rank] = std::make_unique<WorkspaceArena>(1024 * 1024); work[rank] = arenas[rank].get();
+        output[rank] = Tensor(static_cast<std::uint64_t*>(keys[rank]->pointer) + 1,
+            DType::I64, {16, columns});
+        host_codes[rank].resize(Rows);
+        host_scales[rank].resize(Rows);
+        std::vector<std::uint8_t> matrix(Rows * Hidden);
+        for (int row = 0; row < Rows; ++row) {
+            const unsigned code = 0x28 + (row * 13 + rank * 7) % 32;
+            host_codes[rank][row] = code | (row % 3 == 0 ? 128 : 0);
+            matrix[row * Hidden + row * 7 % Hidden] = host_codes[rank][row];
+            host_scales[rank][row] = bf16(row % 2 ? .5 : 1.0);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(codes[rank]->pointer, matrix.data(), matrix.size(), cudaMemcpyHostToDevice, stream));
+        auto* scale_plane = static_cast<std::uint8_t*>(codes[rank]->pointer) + Rows * Hidden;
+        CUDA_CHECK(cudaMemcpyAsync(scale_plane, host_scales[rank].data(), Rows * 2, cudaMemcpyHostToDevice, stream));
+        auto& weight = heads[rank];
+        weight.qtype = QType::FP8_E4M3FN_ROW_BF16S; weight.n = Rows; weight.k = Hidden;
+        weight.layout = QuantLayout::RowScale; weight.qdata = codes[rank]->pointer;
+        weight.scales = scale_plane; weight.scale_dtype = DType::BF16;
+        weight.ndim = 2; weight.shape[0] = weight.padded_shape[0] = Rows;
+        weight.shape[1] = weight.padded_shape[1] = Hidden;
+        weight.payload = weight.qdata; weight.payload_bytes = Rows * Hidden + Rows * 2;
+        weight.group = weight.group_size = Hidden;
+        weight.shape[2] = weight.shape[3] = weight.padded_shape[2] = weight.padded_shape[3] = 1;
+        weight.scale_ne[0] = Rows; weight.scale_nb[0] = 2;
+        for (int axis = 1; axis < 4; ++axis) weight.scale_nb[axis] = Rows * 2;
+        ops::detail::fp8_prepack_qpn_sm70(weight, stream);
+        CUDA_CHECK(cudaMemsetAsync(keys[rank]->pointer, 0x5a, (16 * columns + 2) * 8, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    Allocation activation(ec.dev[0]->device, Hidden * columns * 2);
+    Tensor hidden(activation.pointer, DType::BF16, {Hidden, columns});
+    const auto call = [&] {
+        if (!ops::try_dflash2_fp8_local_topk_column_parallel(hidden, heads, output, work, ec, events))
+            throw std::runtime_error("FP8 fused top16 not selected");
+    };
+    auto definition = capture(ec, call); DecodeGraphExecutable graph; graph.instantiate(definition);
+    int failures = 0;
+    for (int step = 0; step < 3; ++step) {
+        std::vector<std::uint16_t> input(Hidden * columns);
+        for (int i = 0; i < Hidden * columns; ++i)
+            input[i] = bf16(step == 2 ? 0.0 : double((i * 11 + step * 7) % 31 - 15) / 8);
+        CUDA_CHECK(cudaSetDevice(ec.dev[0]->device));
+        CUDA_CHECK(cudaMemcpyAsync(activation.pointer, input.data(), input.size() * 2, cudaMemcpyHostToDevice, ec.dev[0]->stream));
+        if (step == 0) call(); else graph.launch(ec.dev[0]->stream);
+        synchronize(ec);
+        for (int rank = 0; rank < 2; ++rank) {
+            CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
+            std::vector<std::uint64_t> actual(16 * columns + 2);
+            CUDA_CHECK(cudaMemcpy(actual.data(), keys[rank]->pointer, actual.size() * 8, cudaMemcpyDeviceToHost));
+            failures += actual.front() != 0x5a5a5a5a5a5a5a5aULL || actual.back() != 0x5a5a5a5a5a5a5a5aULL;
+            for (int column = 0; column < columns; ++column) {
+                std::vector<std::uint64_t> oracle;
+                for (int row = 0; row < Rows; ++row) {
+                    const double dot = decode(host_codes[rank][row]) * represented(host_scales[rank][row]) *
+                        represented(input[column * Hidden + row * 7 % Hidden]);
+                    const float value = static_cast<float>(represented(bf16(dot + 0.0)));
+                    const auto bits = std::bit_cast<std::uint32_t>(value);
+                    const auto ordered = (bits & 0x80000000U) ? ~bits : bits ^ 0x80000000U;
+                    oracle.push_back((std::uint64_t(ordered) << 32) | std::uint32_t(~(rank * Rows + row)));
+                }
+                std::sort(oracle.begin(), oracle.end(), std::greater<>());
+                for (int i = 0; i < 16; ++i) if (actual[1 + column * 16 + i] != oracle[i]) {
+                    std::cerr << "FP8 top16 mismatch rank=" << rank << " T=" << columns << " step=" << step << '\n';
+                    ++failures; break;
+                }
+            }
+        }
+    }
+    std::cout << "FP8 top16 exact dyadic oracle T=" << columns << " failures=" << failures << '\n';
+    return failures;
+}
+
 #endif
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool tp2_packet = argc == 2 && std::string_view(argv[1]) == "--tp2-packet";
+    if (argc != 1 && !tp2_packet) return 2;
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
-    if (count < 4) { std::cout << "SKIP: requires four CUDA devices\n"; return 77; }
+    if (count < (tp2_packet ? 2 : 4)) { std::cout << "SKIP: requires four CUDA devices\n"; return 77; }
+#ifdef NINFER_VOLTA_BUILD
+    if (tp2_packet) {
+        ExecutionContext pair({0, 1});
+        if (!ops::enable_peer_access(pair)) return 77;
+        const ops::PeerEvents events(pair, true);
+        int failures = w8_vocab_packet_case<2>(pair, events);
+        failures += w8_vocab_packet_case<2, true>(pair, events);
+        for (int columns : {1, 5, 8}) failures += fp8_top16_case(pair, events, columns);
+        return failures ? 1 : 0;
+    }
+#endif
     ExecutionContext ec({0, 1, 2, 3});
     const bool direct = ops::enable_peer_access(ec);
     int failures = 0;

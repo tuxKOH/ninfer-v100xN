@@ -121,7 +121,6 @@ public:
     // Optional companion packages (such as DFlash2) are allowed to live in the same artifact;
     // targets use this read-only probe to bind them only when the startup feature selects them.
     [[nodiscard]] bool has_tensor(std::string_view name) const noexcept;
-    [[nodiscard]] std::optional<NumericFormat> tensor_format(std::string_view name) const noexcept;
 
     void set_shard_resolver(ShardResolver resolver);
     void set_device_mask_resolver(DeviceMaskResolver resolver);

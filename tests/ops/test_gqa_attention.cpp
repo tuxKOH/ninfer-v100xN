@@ -430,7 +430,7 @@ int run_batch_case(const Geometry& geometry, DType dtype, const BatchAttentionCa
         failures += verify_invalid_columns_zero(label, fused, geometry, test_case.width,
                                                 test_case.valid_columns);
 #ifdef NINFER_VOLTA_BUILD
-        if (dtype == DType::I8 && geometry.q_heads == 6 && batch == 1 &&
+        if (dtype == DType::I8 && (geometry.q_heads == 6 || geometry.q_heads == 12) && batch == 1 &&
             test_case.width == 5 && masked && volta_long_attention &&
             (maximum_visible <= 4096 || maximum_visible > 65536)) {
             GuardedDeviceBuffer selector(sizeof(std::int32_t));
@@ -548,6 +548,14 @@ int run_batch_cases() {
     failures += run_batch_case(kGeometries[1], DType::BF16,
                                {16, {49, 2041}, {16, 7}, {1, 0}, MappingPattern::Identity, 504u});
 #ifdef NINFER_VOLTA_BUILD
+    for (const int width : {1, 5, 6}) {
+        for (const int context : {2048, 85000}) {
+            constexpr Geometry tp2{"qwen3_6_27b_tp2", 12, 2};
+            failures += run_batch_case(tp2, DType::I8,
+                {width, {context}, {width == 1 ? 1 : 3}, {0}, MappingPattern::Fragmented,
+                 static_cast<std::uint32_t>(700 + width)}, true, true, true);
+        }
+    }
     failures += run_batch_case(kGeometries[2], DType::I8,
                                {1, {2048}, {1}, {0}, MappingPattern::Fragmented, 511u}, true, true);
     failures += run_batch_case(kGeometries[2], DType::I8,

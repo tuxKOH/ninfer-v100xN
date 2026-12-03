@@ -381,20 +381,20 @@ void gdn_input_proj_conv_snapshot_column_parallel(
     std::span<const Tensor> z, std::span<WorkspaceArena* const> workspace,
     const ExecutionContext& ec);
 
-// The fused SM70 TP4 NVFP4 fast profile at B1/T5 also accepts the FP16
+// The fused SM70 TP2/TP4 NVFP4 fast profile at B1/T5,T6,T8 also accepts the FP16
 // conversion of the BF16 activation, as consumed by its projection.
 struct ReplicatedRmsNorm;
 class PeerEvents;
 
 struct GdnRecordControl {
-    Weight projection; // Contiguous BF16 [24,5120], with 12 A rows followed by 12 B rows.
+    Weight projection; // BF16 [2*Hv,5120], A then B rows; Hv=24 at TP2, 12 at TP4.
     Tensor a_log;
     Tensor dt_bias;
     Tensor g;
     Tensor beta;
 };
 
-// Consumes the preceding TP4 down projection's published residual and writes
+// Consumes the preceding TP2/TP4 down projection's published residual and writes
 // the collective sum, normalized images, convolution records and optional controls.
 struct GdnInputNormHandoff {
     std::span<const Tensor> residual;

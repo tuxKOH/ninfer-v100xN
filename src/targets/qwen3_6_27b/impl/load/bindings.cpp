@@ -1052,22 +1052,14 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
         out.mtp_stem_format = NumericFormat::BF16;
     }
 
-    const NumericFormat default_vocab_format = endpoint_format(weights_profile);
-    const NumericFormat token_embedding_format =
-        (quasar && binder.tensor_format("text/token_embedding") == NumericFormat::FP8_E4M3FN_ROW_BF16S)
-            ? NumericFormat::FP8_E4M3FN_ROW_BF16S
-            : default_vocab_format;
-    const NumericFormat output_head_format =
-        (quasar && binder.tensor_format("text/output_head") == NumericFormat::FP8_E4M3FN_ROW_BF16S)
-            ? NumericFormat::FP8_E4M3FN_ROW_BF16S
-            : default_vocab_format;
+    const NumericFormat vocabulary_format = endpoint_format(weights_profile);
     // Both target and MTP gather only the requested W8 vocabulary rows.
     out.token_embedding = {
-        .object = artifact::bind_tensor(binder, "text/token_embedding", token_embedding_format,
+        .object = artifact::bind_tensor(binder, "text/token_embedding", vocabulary_format,
                                         {248320, 5120}, single_quasar && map_single_embedding
                                             ? artifact::TensorPlacement::MappedHost
                                             : artifact::TensorPlacement::Device),
-        .format = token_embedding_format,
+        .format = vocabulary_format,
     };
     switch (weights_profile) {
     case WeightsProfile::Qwen36GroupwiseInt:
@@ -1094,7 +1086,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     }
     out.final_norm =
         artifact::bind_device_tensor(binder, "text/final_norm", NumericFormat::BF16, {5120});
-    out.output_head = bind_weight(binder, "text/output_head", output_head_format, {248320, 5120});
+    out.output_head = bind_weight(binder, "text/output_head", vocabulary_format, {248320, 5120});
     const artifact::TensorPlacement proposal_placement =
         features.optimized_proposal() ? artifact::TensorPlacement::Device
                                       : artifact::TensorPlacement::ValidateOnly;

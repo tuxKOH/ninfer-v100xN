@@ -32,13 +32,6 @@ Binder::Binder(const Reader& reader, int device_count, bool storage_only)
 
 bool Binder::has_tensor(std::string_view name) const noexcept { return reader_.find(name) != nullptr; }
 
-std::optional<NumericFormat> Binder::tensor_format(std::string_view name) const noexcept {
-    const ObjectDescriptor* object = reader_.find(name);
-    if (object == nullptr) { return std::nullopt; }
-    if (const auto* tensor = std::get_if<TensorDescriptor>(object)) { return tensor->format; }
-    return std::nullopt;
-}
-
 void Binder::set_shard_resolver(ShardResolver resolver) {
     if (!materialization_.device_objects.empty() || device_mask_resolver_) {
         throw ArtifactError("the shard resolver must be installed before any tensor is placed");
