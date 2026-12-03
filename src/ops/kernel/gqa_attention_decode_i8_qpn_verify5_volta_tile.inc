@@ -79,9 +79,9 @@
             load_tiles.template operator()<false>();
         }
         __syncthreads();
-        // TP4 streams one KV head per rank. Fetch the next tile while the
-        // current tile's QK/softmax/PV runs, without another register buffer.
-        if constexpr (G::QHeads == 6 && !LongSingleTp4) {
+        // Stream KV heads with next-tile L2 prefetch while the current tile's
+        // QK/softmax/PV runs, without another register buffer (both TP4 and TP2).
+        if constexpr ((G::QHeads == 6 || G::QHeads == 12) && !LongSingleTp4) {
             if (tid < 64) {
                 const int next_key = tile + Bc + tid / 2;
                 if (!only_tile && next_key < end) {
@@ -165,7 +165,7 @@
             maximum_lo = next_lo; maximum_hi = next_hi;
             if (!only_tile && qp == 0) alphas[warp][r] = (lane & 2) ? alpha_hi : alpha_lo;
         } else if constexpr (OverlapValueLoads) {
-            static_assert(G::QHeads == 6 && (RowTiles == 4 || RowTiles == 5));
+            static_assert((G::QHeads == 6 || G::QHeads == 12) && (RowTiles == 4 || RowTiles == 5));
             // Issue the V panel on the other four warps while QK and softmax
             // consume K. Both panels are ready before the shared PV contraction.
             for (int chunk = tid - RowTiles * 32; chunk < Bc * (D / 16); chunk += 256 - RowTiles * 32) {

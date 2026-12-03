@@ -93,7 +93,7 @@ void gqa_attention_verify_qpn_volta_launch(
         };
         auto* partial = static_cast<__nv_bfloat16*>(partial_acc.data);
         if (invocation.width == 5) {
-            if constexpr (Geometry::QHeads == 6 && !MultiBatch) {
+            if constexpr ((Geometry::QHeads == 6 || Geometry::QHeads == 12) && !MultiBatch) {
                 if constexpr (Masked && CacheInput::writes_cache) {
                     if (invocation.selected_column != nullptr) {
                         issue(gqa_attention_verify5_qpn_volta_partial_i8_kernel<
@@ -137,8 +137,8 @@ void gqa_attention_verify_qpn_volta_launch(
             }
             issue(gqa_attention_verify5_qpn_volta_partial_i8_kernel<Geometry, MultiBatch, Masked, CacheInput>, partial, 0, nullptr);
         } else if (invocation.width == 6) {
-            if constexpr (Geometry::QHeads == 6 && !MultiBatch) {
-                if (logical_capacity <= 4096) {
+            if constexpr ((Geometry::QHeads == 6 || Geometry::QHeads == 12) && !MultiBatch) {
+                if (logical_capacity <= 16390) {
                     issue(gqa_attention_verify5_qpn_volta_partial_i8_kernel<
                               Geometry, false, Masked, CacheInput, false, true, false, false, true, 6>,
                           partial, 0, nullptr);

@@ -27,15 +27,15 @@ void gqa_attention_verify5_qpn_volta_partial_i8_kernel(
     float scale, GqaPartial<Fp32Partial>* partial, float* partial_m, float* partial_l, const std::int32_t* selected_column = nullptr) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
     static_assert(G::QHeads == 12 || G::QHeads == 6);
-    static_assert(!LongSingleTp4 || (G::QHeads == 6 && !MultiBatch && !Fp32Partial &&
-                                     !OverlapValueLoads));
+    static_assert(!LongSingleTp4 || ((G::QHeads == 6 || G::QHeads == 12) && !MultiBatch &&
+                                     !Fp32Partial && !OverlapValueLoads));
     constexpr int T = Width, D = kGqaHeadDim, Bc = kGqaVoltaVerifyKeysPerTile;
     constexpr int Stride = D + 8, PStride = Bc + 8;
     static_assert(T == 5 || (T == 6 && ShortSingleTile));
     static_assert(!NarrowSingleTp4 || (T == 5 && ShortSingleTile));
     static_assert(!Selected || (LongSingleTp4 && Masked && CacheInput::writes_cache));
-    static_assert(!ShortSingleTile || (G::QHeads == 6 && !MultiBatch && !Fp32Partial &&
-                                     OverlapValueLoads && !LongSingleTp4 && !Selected));
+    static_assert(!ShortSingleTile || ((G::QHeads == 6 || G::QHeads == 12) && !MultiBatch &&
+                                     !Fp32Partial && OverlapValueLoads && !LongSingleTp4 && !Selected));
     constexpr int QueryColumns = Selected ? 1 : T;
     constexpr int Rows = QueryColumns * G::GroupSize, RowTiles = (Rows + 7) / 8;
     constexpr float Log2E = 1.4426950408889634074f;
@@ -122,7 +122,7 @@ void gqa_attention_verify5_qpn_volta_partial_i8_kernel(
     const int begin = split * tiles_per_split * Bc;
     const int end = min(window, begin + tiles_per_split * Bc);
     if (begin >= end) {
-        if constexpr (!NarrowSingleTp4) neutral();
+        if constexpr (!NarrowSingleTp4 || G::QHeads != 6) neutral();
         return;
     }
     const int table_row = table_rows == nullptr ? 0 : table_rows[batch];

@@ -209,17 +209,21 @@ void qk_rmsnorm_rope(const Tensor& q, const Tensor& k, const Tensor& q_weight,
                reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 &&
                t.ne[0] == 256 && t.ne[1] == heads && t.ne[2] == columns && t.ne[3] == 1;
     };
+    const bool tp_heads =
+        (matches(q, 6, tokens) && matches(k, 1, tokens) &&
+         matches(q_out, 6, tokens) && matches(k_out, 1, tokens)) ||
+        (matches(q, 12, tokens) && matches(k, 2, tokens) &&
+         matches(q_out, 12, tokens) && matches(k_out, 2, tokens));
     if (rotary_dim == 64 && frequency.inv_frequency == nullptr &&
         tokens >= 1 && (tokens <= 6 || tokens == 8) &&
         eps > 0.0F && std::isfinite(eps) && theta > 0.0F && std::isfinite(theta) &&
         positions.dtype == DType::I32 && positions.data && positions.is_contiguous() &&
         positions.ne[0] == tokens && positions.ne[1] == 1 &&
         positions.ne[2] == 1 && positions.ne[3] == 1 &&
-        matches(q, 6, tokens) && matches(k, 1, tokens) &&
-        matches(q_out, 6, tokens) && matches(k_out, 1, tokens) &&
+        tp_heads &&
         matches(q_weight, 1, 1) && matches(k_weight, 1, 1)) {
         if (image.data && !is_rope_r64_image(image, tokens)) {
-            throw std::invalid_argument("rope: invalid TP4 R64 image geometry");
+            throw std::invalid_argument("rope: invalid TP2/TP4 R64 image geometry");
         }
         detail::qk_rmsnorm_rope_tp4_launch(q, k, q_weight, k_weight, eps, positions, theta, image,
                                          q_out, k_out, stream);

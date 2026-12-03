@@ -348,12 +348,12 @@ static __global__ void prepare_rope_r64_image_kernel(const std::int32_t* positio
 
 // One warp owns a complete D256 head. The rotary halves occupy opposite half-warps,
 // so the rounded BF16 norm can pass directly between the lanes that rotate it.
-template <bool ReuseImage>
+template <bool ReuseImage, int QHeads = 6, int KHeads = 1>
 static __global__ void qk_rmsnorm_rope_tp4_kernel(
     const __nv_bfloat162* q, const __nv_bfloat162* k, const __nv_bfloat162* q_weight,
     const __nv_bfloat162* k_weight, const std::int32_t* positions, float theta, float eps,
     const float2* image, __nv_bfloat162* q_out, __nv_bfloat162* k_out) {
-    constexpr int q_heads = 6, k_heads = 1, pairs = 128, rotary_pairs = 32;
+    constexpr int q_heads = QHeads, k_heads = KHeads, pairs = 128, rotary_pairs = 32;
     const int token = blockIdx.x / (q_heads + k_heads);
     const int head = blockIdx.x % (q_heads + k_heads);
     const int lane = threadIdx.x;
