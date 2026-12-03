@@ -37,6 +37,28 @@ docker run --rm --name ninfer-tp4 --gpus '"device=0,1,2,3"' --ipc=host \
 256K 是输入与输出合计的容量；上下文剩余量仍会限制实际输出。
 两个数值实验均开启，可能改变 logits、草稿接受率和输出，未做当前组合的新 GPQA。
 
+## 无头服务（后台启动）
+
+已有模型时可直接通过 Compose 启动 API，无需 TUI 或终端：
+
+```bash
+mkdir -p models data
+cp .env.example .env
+# 将 .ninfer 模型放入 models，并在 .env 中填写容器内 NINFER_MODEL 路径。
+docker compose -f docker-compose-headless.yml config
+docker compose -f docker-compose-headless.yml up -d
+docker compose -f docker-compose-headless.yml logs -f
+```
+
+使用前先载入上述成品镜像，或运行 `docker build -t ninfer-v100:0.3.0 .`。
+默认 TP2、262144（256K）总上下文、INT8 KV、MTP4、一个活动请求，API 映射到宿主机 8080。
+TP4 时在 `.env` 中设置 `NINFER_TP=4` 和 `NINFER_DEVICES=0,1,2,3`。
+`NINFER_API_KEY` 留空时不启用认证；设置后健康检查也会携带该密钥。
+`--lm-head-draft`、`--volta-long-attention` 和 `--volta-fast-decode` 默认开启，
+可能改变 logits、草稿接受率和输出；关闭时注释 Compose `command` 中对应行。
+其他常用参数见 `.env.example`；视觉开关在 Compose 的 `command` 中启用。
+此配置直接运行 `ninfer-serve`，不会下载模型或读取 TUI 配置。
+
 ## 启动
 
 宿主机需要 Linux、可用的 NVIDIA 驱动、Docker Compose v2 和

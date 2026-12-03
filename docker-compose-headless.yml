@@ -1,0 +1,112 @@
+# NInfer 无头启动配置（绕过 TUI）
+# 默认双卡 v100 16g 
+# 启动前确保已下载模型文件到./models下, 并将NINFER_MODEL指向容器内 .ninfer 文件路径
+# cd ./models
+# git clone https://huggingface.co/MirkoCovizzi/Qwen3.8-27B-QUASAR-NVFP4-NInfer    # 需要git lfs
+#
+# 示例：
+#   mkdir -p ./models
+#   mkdir -p ./data
+#   cp .env.example .env
+#   # 编辑 .env，设置 NINFER_MODEL 和设备参数。
+#   docker compose -f docker-compose-headless.yml up -d
+
+name: ninfer-server
+
+services:
+  ninfer:
+    image: ${NINFER_IMAGE:-ninfer-v100:0.3.0}
+    ipc: host
+    restart: unless-stopped
+    stop_grace_period: 30s
+    ports:
+      - "${NINFER_PORT:-8080}:8080"
+    volumes:
+      # .ninfer 文件放 ./models 下；请求日志放 ./data。
+      - ./models:/Models/ninfer-V100X2
+      - ./data:/data
+    environment:
+      NINFER_API_KEY: ${NINFER_API_KEY:-}
+    entrypoint:
+      - /opt/ninfer/bin/ninfer-serve
+    command:
+      # 模型：容器内路径（必填），例如"/Models/ninfer-V100X2/Qwen3.8-27B-QUASAR-NVFP4-NInfer/qwen3_8_27b_nvfp4.ninfer"
+      - ${NINFER_MODEL:?NINFER_MODEL 必填：容器内 .ninfer 路径}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      # 并行：TP2 双卡默认；TP4 时设 NINFER_DEVICES=0,1,2,3
+      - --tp
+      - ${NINFER_TP:-2}
+      - --devices
+      - ${NINFER_DEVICES:-0,1}
+      # 上下文长度
+      - --max-context
+      - ${NINFER_MAX_CONTEXT:-262144}
+      # kv缓存量化
+      - --kv-dtype
+      - ${NINFER_KV_DTYPE:-int8}
+      # 预填充块大小
+      - --prefill-chunk
+      - ${NINFER_PREFILL_CHUNK:-2560}
+      # 最大并发请求数
+      - --max-concurrency
+      - ${NINFER_MAX_CONCURRENCY:-1}
+      # 历史前缀保留 token；0 禁用
+      - --prefix-cache-tokens
+      - ${NINFER_PREFIX_CACHE_TOKENS:-384000}
+      # 默认最大输出 token 数
+      - --default-max-tokens
+      - ${NINFER_DEFAULT_MAX_TOKENS:-65536}
+      # 投机解码
+      - --spec
+      - ${NINFER_SPEC:-mtp}
+      - --draft-tokens
+      - ${NINFER_DRAFT_TOKENS:-4}
+      # 加速配置默认开启，可能改变 logits 与草稿接受率；关闭时注释对应行。
+      - --lm-head-draft
+      - --volta-long-attention
+      - --volta-fast-decode
+      # 输出 token 硬上限；0 不限制
+      - --max-output-tokens
+      - ${NINFER_MAX_OUTPUT_TOKENS:-0}
+      # 日志
+      - --request-log-jsonl
+      - ${NINFER_REQUEST_LOG:-/data/logs/requests.jsonl}
+      - --log-stats-interval-ms
+      - ${NINFER_LOG_STATS_INTERVAL_MS:-1000}
+      # 可选 API Key；空值 不启用认证。
+      - --api-key
+      - "${NINFER_API_KEY:-}"
+      # 可选项
+      # 启用视觉
+      # - "--vision"
+      # 视觉编码器运行设备，gpu|cpu
+      # - "--vision-device"
+      # - "gpu"
+      # 单次请求允许使用的视觉 token 上限
+      # - "--vision-max-tokens"
+      # - "4096"
+      # 是否默认禁用思考模式，客户端仍可在请求中显式覆盖，Qwne3.8 27b支持：none、low、medium、xhigh
+      # - "--no-thinking"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          if [ -n "$${NINFER_API_KEY}" ]; then
+            curl -fsS -H "Authorization: Bearer $${NINFER_API_KEY}" http://127.0.0.1:8080/v1/models >/dev/null
+          else
+            curl -fsS http://127.0.0.1:8080/v1/models >/dev/null
+          fi
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

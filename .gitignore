@@ -48,6 +48,8 @@ profiles/
 .claude/settings.local.json
 
 /models
+/data/
+.env
 *.ninfer
 
 # Generated release packages and Docker exports
