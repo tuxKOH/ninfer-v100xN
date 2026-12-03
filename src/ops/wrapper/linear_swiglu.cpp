@@ -224,7 +224,7 @@ constexpr std::int32_t kShardIntermediate = kShardGateUpRows / 2; // 8704
 void validate_swiglu_column_rank_semantics(const Tensor& x, const Weight& w, const Tensor& out,
                                            LinearPolicy policy, int tp, int sm) {
     validate_policy(policy);
-    const bool fp16_image = tp == 4 && x.ne[1] >= 1 && x.ne[1] <= 8 &&
+    const bool fp16_image = (tp == 4 || tp == 2) && x.ne[1] >= 1 && x.ne[1] <= 8 &&
         policy == LinearPolicy::A16Only && w.qtype == QType::NVFP4 &&
         w.layout == QuantLayout::VoltaQpnPrepacked;
     if ((x.dtype != DType::BF16 && !(fp16_image && x.dtype == DType::FP16)) ||
@@ -265,7 +265,7 @@ void validate_swiglu_column_rank_semantics(const Tensor& x, const Weight& w, con
     }
 
     if (w.qtype == QType::W8G32_F16S) {
-        if (sm != 70 || tp != 4 || t != 1 || policy != LinearPolicy::A16Only ||
+        if (sm != 70 || (tp != 4 && tp != 2) || t != 1 || policy != LinearPolicy::A16Only ||
             w.layout != QuantLayout::VoltaQpnPrepacked || w.w8_dflash_projection ||
             w.group != 32 || w.group_size != 32 || w.scale_dtype != DType::FP16 ||
             w.ndim != 2 || w.shape[0] != w.n || w.shape[1] != w.k ||
@@ -478,11 +478,13 @@ void linear_swiglu_published_norm_column_parallel(
     std::span<const Tensor> output, const ReplicatedRmsNorm& norm,
     const ExecutionContext& ec, const PeerEvents& events) {
 #ifdef NINFER_VOLTA_BUILD
-    if (ec.device_count != 4 || residual.size() != 4 || gate_up.size() != 4 ||
-        output.size() != 4 || norm.weight.size() != 4 || norm.output.size() != 4 ||
+    const int tp = ec.device_count;
+    const auto width = static_cast<std::size_t>(tp);
+    if ((tp != 4 && tp != 2) || residual.size() != width || gate_up.size() != width ||
+        output.size() != width || norm.weight.size() != width || norm.output.size() != width ||
         !norm.unit_offset || !norm.defer_to_projection || !events.packet_storage(0) ||
         !std::isfinite(norm.eps) || norm.eps <= 0.0F) {
-        throw std::invalid_argument("TP4 published norm SwiGLU requires replicated packet inputs");
+        throw std::invalid_argument("TP2/TP4 published norm SwiGLU requires replicated packet inputs");
     }
     validate_swiglu_split_pair(norm.output, gate_up, ec);
     const auto overlaps = [](const Tensor& left, const Tensor& right) {
@@ -490,13 +492,13 @@ void linear_swiglu_published_norm_column_parallel(
         const auto b = reinterpret_cast<std::uintptr_t>(right.data);
         return a <= b ? b - a < left.bytes() : a - b < right.bytes();
     };
-    for (int rank = 0; rank < 4; ++rank) {
+    for (int rank = 0; rank < tp; ++rank) {
         const auto& image = norm.output[rank];
         const auto& input = residual[rank];
         const auto& gain = norm.weight[rank];
         const auto& weight = gate_up[rank];
         validate_swiglu_column_rank_semantics(image, weight, output[rank],
-                                             LinearPolicy::A16Only, 4, 70);
+                                             LinearPolicy::A16Only, tp, 70);
         if (ec.dev[rank]->sm() != 70 || !ec.dev[rank]->props.cooperativeLaunch ||
             ec.dev[rank]->props.multiProcessorCount < 80 ||
             image.dtype != DType::FP16 || (image.ne[1] != 5 && image.ne[1] != 6 && image.ne[1] != 8) ||
@@ -509,17 +511,23 @@ void linear_swiglu_published_norm_column_parallel(
             !gain.is_contiguous() || !aligned_to(gain.data, 16) ||
             overlaps(input, image) || overlaps(input, output[rank]) ||
             overlaps(image, output[rank])) {
-            throw std::invalid_argument("TP4 published norm SwiGLU: invalid verifier operands");
+            throw std::invalid_argument("TP2/TP4 published norm SwiGLU: invalid verifier operands");
         }
         detail::require_rank_residency(ec, rank, image.data, weight.payload, output[rank].data,
-            "TP4 published norm SwiGLU: invalid projection operand residency");
+            "TP2/TP4 published norm SwiGLU: invalid projection operand residency");
         detail::require_rank_residency(ec, rank, input.data, gain.data, image.data,
-            "TP4 published norm SwiGLU: invalid normalization operand residency");
+            "TP2/TP4 published norm SwiGLU: invalid normalization operand residency");
     }
     detail::for_each_rank(ec, [&](int rank) {
-        detail::nvfp4_swiglu_tp4_published_norm_launch(residual[rank], norm.weight[rank],
-            norm.output[rank], gate_up[rank], output[rank], events.packet_storage(rank),
-            events.packet_capacity_bytes(), norm.eps, rank, ec.dev[rank]->stream);
+        if (tp == 4) {
+            detail::nvfp4_swiglu_tp4_published_norm_launch(residual[rank], norm.weight[rank],
+                norm.output[rank], gate_up[rank], output[rank], events.packet_storage(rank),
+                events.packet_capacity_bytes(), norm.eps, rank, ec.dev[rank]->stream);
+        } else {
+            detail::nvfp4_swiglu_tp2_published_norm_launch(residual[rank], norm.weight[rank],
+                norm.output[rank], gate_up[rank], output[rank], events.packet_storage(rank),
+                events.packet_capacity_bytes(), norm.eps, ec.dev[rank]->stream);
+        }
     });
 #else
     (void)residual; (void)gate_up; (void)output; (void)norm; (void)ec; (void)events;

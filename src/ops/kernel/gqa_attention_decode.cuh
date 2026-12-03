@@ -188,12 +188,15 @@ template <typename Geometry>
 __host__ __device__ inline constexpr int gqa_volta_grouped_i8_splits(
     int splits, int window, int tokens, int batch_size, bool long_attention) {
 #ifdef NINFER_VOLTA_BUILD
-    if constexpr (Geometry::QHeads == 6) {
+    if constexpr (Geometry::QHeads == 6 || Geometry::QHeads == 12) {
         if (long_attention && batch_size == 1 &&
             (tokens == 5 || tokens == 6 || tokens == 7 || tokens == 8) && window <= 4096) {
-            // Fill one V100 wave and traverse whole 32-key verifier tiles.
-            return splits < 80 ? splits : 80;
+            // Fill one V100 wave (80 CTAs total across KVHeads) and traverse whole 32-key tiles.
+            constexpr int kWaveSplits = Geometry::QHeads == 6 ? 80 : 40;
+            return splits < kWaveSplits ? splits : kWaveSplits;
         }
+    }
+    if constexpr (Geometry::QHeads == 6) {
         if (long_attention && batch_size == 8 && tokens == 1 &&
             window > 128 && window <= 16390) {
             // Eight independent queries provide 160 CTAs. Reuse each CTA

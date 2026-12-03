@@ -781,8 +781,12 @@ void Variant::attention_projection(std::span<const Tensor> hidden,
                                    std::span<const Tensor> key,
                                    std::span<const Tensor> value, qwen3_6::TextPhase,
                                    std::span<WorkspaceArena* const> workspace,
-                                   const ExecutionContext& ec) {
+                                   const ExecutionContext& ec,
+                                   const ops::AttnInputNormHandoff* norm_handoff) {
     if (std::holds_alternative<SplitAttentionProjectionPayload>(*w[0])) {
+        if (norm_handoff != nullptr) {
+            throw std::logic_error("Attention norm handoff requires fused input weights");
+        }
         const auto split = require_same_alternative<SplitAttentionProjectionPayload>(
             w, "attention projection");
         ops::attn_input_proj_column_parallel(
@@ -795,7 +799,7 @@ void Variant::attention_projection(std::span<const Tensor> hidden,
         require_same_alternative<FusedAttentionProjectionPayload>(w, "attention projection");
     ops::attn_input_proj_column_parallel(
         hidden, active(weight_shards(fused, &FusedAttentionProjectionPayload::query_key_gate_value, ec), ec), query,
-        gate, key, value, text_policy(fused[0]->query_key_gate_value), workspace, ec);
+        gate, key, value, text_policy(fused[0]->query_key_gate_value), workspace, ec, norm_handoff);
 }
 
 void Variant::attention_output_projection(std::span<const Tensor> attention,
@@ -918,7 +922,7 @@ void Variant::gdn_control_projection(std::span<const Tensor> hidden,
 bool Variant::gdn_record_accepts_fp16_image(const GdnProjectionWeights& weights,
                                             int tp, int tokens) {
     const auto* fused = std::get_if<FusedGdnInputProjectionPayload>(&weights.input_projection);
-    if (!fused || tp != 4 || (tokens != 5 && tokens != 6 && tokens != 8)) return false;
+    if (!fused || (tp != 4 && tp != 2) || (tokens != 5 && tokens != 6 && tokens != 8)) return false;
     const auto& weight = fused->query_key_value_z;
     return weight.volta_fp32_scale && weight.qtype == QType::NVFP4 &&
            weight.layout == QuantLayout::VoltaQpnPrepacked;
@@ -927,24 +931,26 @@ bool Variant::gdn_record_accepts_fp16_image(const GdnProjectionWeights& weights,
 DType Variant::attention_input_dtype(const FullAttentionProjectionWeights& projection,
                                       int tp, int tokens) {
     const auto* fused = std::get_if<FusedAttentionProjectionPayload>(&projection);
-    return fused && tp == 4 && (tokens == 5 || tokens == 6 || tokens == 8) && fused->query_key_gate_value.volta_fp32_scale &&
+    return fused && (tp == 4 || tp == 2) && (tokens == 5 || tokens == 6 || tokens == 8) && fused->query_key_gate_value.volta_fp32_scale &&
            fused->query_key_gate_value.qtype == QType::NVFP4 &&
            fused->query_key_gate_value.layout == QuantLayout::VoltaQpnPrepacked
         ? DType::FP16 : DType::BF16;
 }
 
 DType Variant::gdn_output_input_dtype(const Weight& w, int tp, int tokens) {
-    return tp == 4 && ((tokens >= 1 && tokens <= 8) || tokens == 40) &&
+    return ((tp == 4 && ((tokens >= 1 && tokens <= 8) || tokens == 40) && w.k == 1536) ||
+            (tp == 2 && tokens >= 1 && tokens <= 8 && w.k == 3072)) &&
            w.qtype == QType::NVFP4 &&
-           w.layout == QuantLayout::VoltaQpnPrepacked && w.n == 5120 && w.k == 1536
+           w.layout == QuantLayout::VoltaQpnPrepacked && w.n == 5120
                ? DType::FP16 : DType::BF16;
 }
 
 DType Variant::post_mixer_input_dtype(const PostMixerWeights& w, int tp, int tokens) {
-    return tp == 4 && tokens >= 1 && tokens <= 8 &&
+    return ((tp == 4 && w.gate_up.n == 8704) || (tp == 2 && w.gate_up.n == 17408)) &&
+           tokens >= 1 && tokens <= 8 &&
            w.gate_up.qtype == QType::NVFP4 &&
            w.gate_up.layout == QuantLayout::VoltaQpnPrepacked &&
-           w.gate_up.n == 8704 && w.gate_up.k == 5120 ? DType::FP16 : DType::BF16;
+           w.gate_up.k == 5120 ? DType::FP16 : DType::BF16;
 }
 
 bool Variant::post_mixer_uses_owned_residual(const PostMixerWeights& w, int tp, int tokens) {
@@ -985,12 +991,16 @@ void Variant::post_mixer(std::span<const Tensor> hidden,
     std::array<Tensor, kMaximumExecutionDevices> activation{};
     auto scopes = workspace_scopes(workspace);
     for (std::size_t rank = 0; rank < ec.device_count; ++rank) {
-        const bool fp16_activation = norm && norm->weight.size() == 4 &&
-            norm->output.size() == 4 && ev.packet_storage(0) &&
+        const bool fp16_activation = norm &&
+            norm->weight.size() == static_cast<std::size_t>(ec.device_count) &&
+            norm->output.size() == static_cast<std::size_t>(ec.device_count) &&
+            ev.packet_storage(0) &&
             post_mixer_input_dtype(*w[rank], ec.device_count, hidden[rank].ne[1]) == DType::FP16 &&
             w[rank]->down.qtype == QType::NVFP4 &&
             w[rank]->down.layout == QuantLayout::VoltaQpnPrepacked &&
-            w[rank]->down.n == 5120 && w[rank]->down.k == 4352;
+            w[rank]->down.n == 5120 &&
+            ((ec.device_count == 4 && w[rank]->down.k == 4352) ||
+             (ec.device_count == 2 && w[rank]->down.k == 8704));
         const auto activation_dtype = fp16_activation ? DType::FP16 : DType::BF16;
         activation[rank] =
             workspace[rank]->alloc(activation_dtype, {shard_intermediate, hidden[0].ne[1]});
@@ -1143,7 +1153,7 @@ void Variant::mtp_post_mixer(std::span<const Tensor> hidden,
     const std::int32_t shard_intermediate = w[0]->gate_up.n / 2;
     const std::int32_t columns            = hidden[0].ne[1];
     const auto gate_up_weight = weight_shards(w, &PostMixerWeights::gate_up, ec);
-    const bool fused_w8 = ec.device_count == 4 && columns == 1 &&
+    const bool fused_w8 = (ec.device_count == 4 || ec.device_count == 2) && columns == 1 &&
         ec.dev[0]->sm() == 70 &&
         gate_up_weight[0].qtype == QType::W8G32_F16S &&
         gate_up_weight[0].layout == QuantLayout::VoltaQpnPrepacked &&

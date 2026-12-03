@@ -449,7 +449,7 @@ PeerEvents::PeerEvents(const ExecutionContext& ec, bool direct_peer_access, Host
         const std::size_t blocks = channel_bytes / (16 * 64);
         const std::size_t payload_bytes = 2 * channel_bytes * (ec.device_count == 4 ? 4 : 1);
         const std::size_t local_bytes = blocks * sizeof(unsigned) +
-            (ec.device_count == 4 ? sizeof(detail::Tp4PacketRowNormScratch) : 0);
+            sizeof(detail::Tp4PacketRowNormScratch);
         for (int rank = 0; rank < ec.device_count; ++rank) {
             CurrentDeviceGuard::set(ec.dev[rank]->device);
             packets_[rank] = DeviceBuffer(payload_bytes + local_bytes);
@@ -457,7 +457,7 @@ PeerEvents::PeerEvents(const ExecutionContext& ec, bool direct_peer_access, Host
                                        ec.dev[rank]->stream));
             CUDA_CHECK(cudaMemsetAsync(byte_offset(packets_[rank].p, payload_bytes),
                                        0, local_bytes, ec.dev[rank]->stream));
-            if (ec.device_count == 4) {
+            if (ec.device_count == 4 || ec.device_count == 2) {
                 using Votes = detail::Tp4WinnerMailboxes;
                 tp4_winner_mailboxes_[rank] = DeviceBuffer(sizeof(Votes));
                 auto* votes = static_cast<Votes*>(tp4_winner_mailboxes_[rank].p);
@@ -1043,11 +1043,17 @@ static void sum_rmsnorm_to(std::span<const Tensor> input, std::span<const Tensor
     require(norm.weight.size() == 2 && norm.output.size() == 2 &&
             std::isfinite(norm.eps) && norm.eps > 0.0F,
             "allreduce_sum_rmsnorm_to: invalid RMSNorm profile");
+    const bool dual_output = !norm.fp16_image.empty();
+    require(!dual_output || (events.packet_storage(0) && input[0].ne[0] == 5120 &&
+                norm.output[0].dtype == DType::BF16 && norm.fp16_image.size() == 2),
+            "allreduce_sum_rmsnorm_to: dual output requires SM70 TP2 packet profile at D5120");
     std::uintptr_t addresses = 0;
     for (int rank = 0; rank < 2; ++rank) {
         const auto& w = norm.weight[rank];
         const auto& n = norm.output[rank];
-        require(w.dtype == DType::BF16 && n.dtype == DType::BF16 && w.data && n.data &&
+        require(w.dtype == DType::BF16 &&
+                (n.dtype == DType::BF16 || n.dtype == DType::FP16) &&
+                n.dtype == norm.output[0].dtype && w.data && n.data &&
                 w.is_contiguous() && n.is_contiguous() && w.numel() == input[0].ne[0],
                 "allreduce_sum_rmsnorm_to: invalid weight/output");
         for (int d = 0; d < 4; ++d) require(n.ne[d] == input[0].ne[d],
@@ -1056,6 +1062,14 @@ static void sum_rmsnorm_to(std::span<const Tensor> input, std::span<const Tensor
                      reinterpret_cast<std::uintptr_t>(output[rank].data) |
                      reinterpret_cast<std::uintptr_t>(w.data) |
                      reinterpret_cast<std::uintptr_t>(n.data);
+        if (dual_output) {
+            const auto& img = norm.fp16_image[rank];
+            require(img.dtype == DType::FP16 && img.data && img.is_contiguous() &&
+                    img.ne[0] == n.ne[0] && img.ne[1] == n.ne[1] &&
+                    img.ne[2] == 1 && img.ne[3] == 1,
+                    "allreduce_sum_rmsnorm_to: invalid additional FP16 output");
+            addresses |= reinterpret_cast<std::uintptr_t>(img.data);
+        }
 #ifndef NDEBUG
         require_resident_on(w.data, ec.dev[rank]->device, "collective norm weight residency");
         require_resident_on(n.data, ec.dev[rank]->device, "collective norm output residency");
@@ -1071,10 +1085,14 @@ static void sum_rmsnorm_to(std::span<const Tensor> input, std::span<const Tensor
             CurrentDeviceGuard::set(ec.dev[rank]->device);
             detail::allreduce_packet_rmsnorm_launch(input[rank], output[rank], norm.weight[rank],
                 norm.output[rank], norm.eps, norm.unit_offset, events.packet_storage(rank),
-                events.packet_storage(1-rank), events.packet_capacity_bytes(), ec.dev[rank]->stream, published);
+                events.packet_storage(1-rank), events.packet_capacity_bytes(), ec.dev[rank]->stream,
+                published, dual_output ? norm.fp16_image[rank].data : nullptr);
         }
         return;
     }
+    require(!dual_output, "collective FP16 image requires aligned packet operands");
+    require(norm.output[0].dtype == DType::BF16,
+            "collective FP16 norm image requires SM70 TP2 packet profile at D5120");
     require(!published, "published collective requires qualified packet norm geometry");
     allreduce_sum_to(input, output, ec, events);
     const CurrentDeviceGuard guard;
@@ -1242,7 +1260,7 @@ void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> par
 
     // Small equal shards can be pulled together on the origin. The same event
     // edges protect producer completion and shard reuse in both transports.
-    bool direct = ec.device_count == 4 && events.direct_peer_access() &&
+    bool direct = (ec.device_count == 4 || ec.device_count == 2) && events.direct_peer_access() &&
         columns <= 8 && destination.bytes() <= 576 * 1024 && block[0] % 16 == 0 &&
         (reinterpret_cast<std::uintptr_t>(destination.data) & 15U) == 0;
     for (int rank = 0; rank < ec.device_count; ++rank) {

@@ -124,10 +124,10 @@ struct ReplicatedRmsNorm {
     // TP4 verifier rank. Initialize from the represented BF16 residual at entry.
     std::span<const Tensor> owned_residual{};
     bool initialize_owned_residual = false;
-    // Optional contiguous FP16 copy of the BF16 norm output for the SM70 TP4
+    // Optional contiguous FP16 copy of the BF16 norm output for the SM70 TP2/TP4
     // packet sum/norm at D5120, T1..8. It must be disjoint from the primary output.
     std::span<const Tensor> fp16_image{};
-    // The immediately following TP4 projection consumes the published
+    // The immediately following TP2/TP4 projection consumes the published
     // packets and produces the norm image it reads.
     bool defer_to_projection = false;
 };

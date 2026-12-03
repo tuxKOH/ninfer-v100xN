@@ -656,6 +656,21 @@ ShardMapping shard_mapping(std::string_view object, int tp, const TextConfig& co
             append_vocab_rows(plan, rows, tp, object);
             return by_rows(std::move(plan));
         }
+        if (tp == 2 && profile == WeightsProfile::Qwen38QuasarNvfp4) {
+            if (ends("feature_projection")) {
+                append_vocab_rows(plan, 5120, tp, object);
+                return by_rows(std::move(plan));
+            }
+            if (ends("/mlp/gate_up")) {
+                append_column_block(plan, 0, 17408, tp, 17408, object, false);
+                append_column_block(plan, 17408, 17408, tp, 17408, object, false);
+                return by_rows(std::move(plan));
+            }
+            if (ends("/mlp/down")) {
+                append_row_parallel(plan, 17408, tp, 17408, object);
+                return by_columns(std::move(plan));
+            }
+        }
         return {};
     }
 
@@ -1119,6 +1134,7 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
     if (has_dflash2) {
         out.dflash.projection_format = (weights_profile == WeightsProfile::Qwen38Nvfp4 || quasar)
                                             ? NumericFormat::W8G32_F16S : NumericFormat::BF16;
+        out.dflash.tp2_sharded = (tp == 2 && quasar);
         const artifact::TensorPlacement dflash_placement =
             features.dflash() ? artifact::TensorPlacement::PrimaryDevice
                                : artifact::TensorPlacement::ValidateOnly;
@@ -1131,10 +1147,12 @@ ArtifactLoadPlan bind_artifact(artifact::Binder& binder, WeightsProfile weights_
                                           std::initializer_list<std::uint64_t> shape,
                                           bool split_rows = false) {
             return artifact::bind_tensor(binder, name, out.dflash.projection_format, shape,
-                tp == 4 && features.dflash() && split_rows ? artifact::TensorPlacement::Device
-                                                          : dflash_placement);
+                (tp == 4 || out.dflash.tp2_sharded) && features.dflash() && split_rows
+                    ? artifact::TensorPlacement::Device
+                    : dflash_placement);
         };
-        out.dflash.feature_projection = bind_projection("dflash/feature_projection", {5120, 25600});
+        out.dflash.feature_projection =
+            bind_projection("dflash/feature_projection", {5120, 25600}, out.dflash.tp2_sharded);
         out.dflash.context_norm       = bind_dflash("dflash/context_norm", {5120});
         for (std::size_t layer = 0; layer < out.dflash.layers.size(); ++layer) {
             auto& target = out.dflash.layers[layer];
@@ -1311,7 +1329,7 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
             artifact::materialized_weight(backing, plan.draft_head, plan.draft_format,
                                           draft_rows, 5120, device);
 #ifdef NINFER_VOLTA_BUILD
-        if (tp == 4 && plan.features.volta_fast_decode && proposal.head.qtype == QType::Q4G64_F16S) {
+        if ((tp == 4 || tp == 2) && plan.features.volta_fast_decode && proposal.head.qtype == QType::Q4G64_F16S) {
             ::ninfer::ops::detail::q4_prepack_proposal_sm70(proposal.head);
         }
 #endif
@@ -1384,16 +1402,19 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
                                                        NumericFormat::BF16, {5120}, device);
     }
 
-    if (plan.features.dflash() && (device == 0 || tp == 4)) {
+    if (plan.features.dflash() && (device == 0 || tp == 4 || plan.dflash.tp2_sharded)) {
         auto& draft = runtime.dflash.emplace();
-        const int mlp_shards = tp == 4 ? 4 : 1;
+        const bool sharded_tp2 = plan.dflash.tp2_sharded;
+        const int gate_up_rows = (tp == 4 || sharded_tp2) ? (34816 / tp) : 34816;
+        const int down_rows    = tp == 4 ? (5120 / 4) : 5120;
+        const int down_cols    = sharded_tp2 ? (17408 / 2) : 17408;
         for (std::size_t layer = 0; layer < draft.layers.size(); ++layer) {
             const auto& source = plan.dflash.layers[layer];
             auto& target = draft.layers[layer];
             target.gate_up = artifact::materialized_weight(backing, source.gate_up,
-                plan.dflash.projection_format, 34816 / mlp_shards, 5120, device);
+                plan.dflash.projection_format, gate_up_rows, 5120, device);
             target.down = artifact::materialized_weight(backing, source.down,
-                plan.dflash.projection_format, 5120 / mlp_shards, 17408, device);
+                plan.dflash.projection_format, down_rows, down_cols, device);
 #ifdef NINFER_VOLTA_BUILD
             if (target.gate_up.qtype == QType::W8G32_F16S) {
                 target.gate_up.w8_dflash_projection = true;
@@ -1403,15 +1424,19 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
             }
 #endif
         }
-        if (device != 0) { return; }
-        draft.feature_projection = artifact::materialized_weight(
-            backing, plan.dflash.feature_projection, plan.dflash.projection_format, 5120, 25600, device);
+        if (device == 0 || sharded_tp2) {
+            const int feature_rows = sharded_tp2 ? (5120 / 2) : 5120;
+            draft.feature_projection = artifact::materialized_weight(
+                backing, plan.dflash.feature_projection, plan.dflash.projection_format,
+                feature_rows, 25600, device);
 #ifdef NINFER_VOLTA_BUILD
-        if (draft.feature_projection.qtype == QType::W8G32_F16S) {
-            draft.feature_projection.w8_dflash_projection = true;
-            ::ninfer::ops::detail::w8_prepack_qpn_sm70(draft.feature_projection);
-        }
+            if (draft.feature_projection.qtype == QType::W8G32_F16S) {
+                draft.feature_projection.w8_dflash_projection = true;
+                ::ninfer::ops::detail::w8_prepack_qpn_sm70(draft.feature_projection);
+            }
 #endif
+        }
+        if (device != 0) { return; }
         draft.context_norm = artifact::materialized_tensor(backing, plan.dflash.context_norm,
                                                             NumericFormat::BF16, {5120}, device);
         for (std::size_t layer = 0; layer < draft.layers.size(); ++layer) {
@@ -1434,11 +1459,15 @@ void LoadedModelData::build_device_view(const BindingPlan& plan, int device,
                 backing, source.post_attention_norm, NumericFormat::BF16, {5120}, device);
 #ifdef NINFER_VOLTA_BUILD
             if (target.query.qtype == QType::W8G32_F16S) {
-                // Q is disjoint from the K/V row views in the same artifact parent.
-                // Retain their original layout for context append and permute only
-                // the large projections used by the eight-column proposal block.
+                // Q, K, and V are disjoint 32-row-aligned bands inside the same parent.
+                // w8_volta_mma_gemm_kernel<true> supports VoltaQpnPrepacked for prefill too,
+                // so prepacking K and V speeds up both context append and proposal blocks.
                 target.query.w8_dflash_projection = true;
                 ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.query);
+                target.key.w8_dflash_projection = true;
+                ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.key);
+                target.value.w8_dflash_projection = true;
+                ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.value);
                 target.attention_output.w8_dflash_projection = true;
                 ::ninfer::ops::detail::w8_prepack_qpn_sm70(target.attention_output);
             }

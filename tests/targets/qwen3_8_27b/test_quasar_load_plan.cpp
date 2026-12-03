@@ -184,7 +184,7 @@ void verify(const char* path) {
             require(backend == ninfer::SpeculativeBackend::Mtp ? mtp_objects > 0 : mtp_objects == 0,
                     "MTP startup selection is incorrect");
             require(dflash_objects == (backend == ninfer::SpeculativeBackend::DFlash
-                        ? (tp == 4 ? std::array{66, 10, 10, 10} : std::array{66, 0, 0, 0})
+                        ? (tp == 4 ? std::array{66, 10, 10, 10} : std::array{66, 11, 0, 0})
                         : std::array{0, 0, 0, 0}),
                     "DFlash startup selection is incorrect");
             for (int rank = 0; rank < tp; ++rank) {

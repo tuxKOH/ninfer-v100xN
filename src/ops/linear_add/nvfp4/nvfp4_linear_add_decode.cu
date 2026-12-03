@@ -61,15 +61,19 @@ struct Nvfp4PacketOutput {
         output[index] = represented;
         unsigned bits = *reinterpret_cast<const unsigned short*>(&represented);
         if (bits == 0xffffU) { bits = 0x7fc0U; }
-        const unsigned high = __shfl_down_sync(0xffffffffU, bits, 1);
+        const unsigned mask = __activemask();
+        const unsigned high = __shfl_down_sync(mask, bits, 1);
         bits |= high << 16;
-        // Every QPN output warp owns one contiguous 32-column row, so pairs
-        // share the same live warp, packet domain, and aligned 32-bit address.
-        if ((row & 1) == 0) {
+        const unsigned b1 = __shfl_down_sync(mask, bits, 2);
+        const unsigned b2 = __shfl_down_sync(mask, bits, 4);
+        const unsigned b3 = __shfl_down_sync(mask, bits, 6);
+        // Pack eight contiguous BF16 outputs into one 128-bit PCIe posted write,
+        // matching TP4's Nvfp4Packet4Output (4x fewer PCIe TLPs per row).
+        if ((row & 7) == 0) {
             const int pair = index / 2;
             auto* address = peer + (epochs[pair / 256] & 1U) * epoch_pairs + pair;
-            asm volatile("st.volatile.global.u32 [%0],%1;"
-                         : : "l"(address), "r"(bits) : "memory");
+            asm volatile("st.volatile.global.v4.b32 [%4],{%0,%1,%2,%3};"
+                         : : "r"(bits), "r"(b1), "r"(b2), "r"(b3), "l"(address) : "memory");
         }
     }
 };
@@ -102,11 +106,12 @@ struct Nvfp4Packet4Output {
         output[index] = represented;
         unsigned bits = *reinterpret_cast<const unsigned short*>(&represented);
         if (bits == 0xffffU) bits = 0x7fc0U;
-        const unsigned high = __shfl_down_sync(0xffffffffU, bits, 1);
+        const unsigned mask = __activemask();
+        const unsigned high = __shfl_down_sync(mask, bits, 1);
         bits |= high << 16;
-        const unsigned b1 = __shfl_down_sync(0xffffffffU, bits, 2);
-        const unsigned b2 = __shfl_down_sync(0xffffffffU, bits, 4);
-        const unsigned b3 = __shfl_down_sync(0xffffffffU, bits, 6);
+        const unsigned b1 = __shfl_down_sync(mask, bits, 2);
+        const unsigned b2 = __shfl_down_sync(mask, bits, 4);
+        const unsigned b3 = __shfl_down_sync(mask, bits, 6);
         if ((row & 7) == 0) {
             const int pair = index / 2;
             const int domain = pair / 256;

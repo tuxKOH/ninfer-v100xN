@@ -1815,9 +1815,11 @@ void gdn_input_proj_conv_record_column_parallel(
         bool fp16_image = false;
 #ifdef NINFER_VOLTA_BUILD
         fp16_image = x[slot].dtype == DType::FP16 && ec.dev[slot]->sm() == 70 &&
-            ec.device_count == 4 && (x[slot].ne[1] == 5 || x[slot].ne[1] == 6 || x[slot].ne[1] == 8) &&
+            (ec.device_count == 4 || ec.device_count == 2) &&
+            (x[slot].ne[1] == 5 || x[slot].ne[1] == 6 || x[slot].ne[1] == 8) &&
             x[slot].ne[2] == 1 &&
-            policy == LinearPolicy::A16Only && weight.volta_fp32_scale && weight.n == 4096 &&
+            policy == LinearPolicy::A16Only && weight.volta_fp32_scale &&
+            (weight.n == 4096 || weight.n == 8192) &&
             weight.qtype == QType::NVFP4 && weight.layout == QuantLayout::VoltaQpnPrepacked;
 #endif
         geometry[slot] = validate_record_shard_rank(
@@ -1838,17 +1840,22 @@ void gdn_input_proj_conv_record_column_parallel(
         const auto& norm = norm_handoff->norm;
         const auto residual = norm_handoff->residual;
         const auto& events = norm_handoff->events;
-        if (ec.device_count != 4 || policy != LinearPolicy::A16Only || !norm.unit_offset ||
-            norm.weight.size() != 4 || norm.output.size() != 4 || norm.fp16_image.size() != 4 ||
-            residual.size() != 4 || !events.packet_storage(0)) {
-            throw std::invalid_argument("TP4 GDN norm handoff: invalid residual or norm ownership");
+        const int tp = ec.device_count;
+        const auto tp_width = static_cast<std::size_t>(tp);
+        const int expected_n = tp == 4 ? 4096 : 8192;
+        const int expected_heads = tp == 4 ? 12 : 24;
+        if ((tp != 4 && tp != 2) || policy != LinearPolicy::A16Only || !norm.unit_offset ||
+            norm.weight.size() != tp_width || norm.output.size() != tp_width ||
+            norm.fp16_image.size() != tp_width || residual.size() != tp_width ||
+            !events.packet_storage(0)) {
+            throw std::invalid_argument("TP2/TP4 GDN norm handoff: invalid residual or norm ownership");
         }
         const auto valid_bf16 = [](const Tensor& tensor, int columns) {
             return tensor.data && aligned_to(tensor.data, 16) && tensor.is_contiguous() &&
                 tensor.dtype == DType::BF16 && tensor.ne[0] == 5120 && tensor.ne[1] == columns &&
                 tensor.ne[2] == 1 && tensor.ne[3] == 1;
         };
-        for (int rank = 0; rank < 4; ++rank) {
+        for (int rank = 0; rank < tp; ++rank) {
             const auto& weight = query_key_value_z_weight[rank];
             const auto& props = ec.dev[rank]->props;
             if (ec.dev[rank]->sm() != 70 || !props.cooperativeLaunch || props.multiProcessorCount < 80 ||
@@ -1858,45 +1865,54 @@ void gdn_input_proj_conv_record_column_parallel(
                 !valid_bf16(residual[rank], geometry[rank].width) || !valid_bf16(norm.weight[rank], 1) ||
                 !valid_bf16(norm.output[rank], geometry[rank].width) ||
                 weight.qtype != QType::NVFP4 || weight.layout != QuantLayout::VoltaQpnPrepacked ||
-                weight.n != 4096 || weight.k != 5120 || !weight.volta_fp32_scale) {
-                throw std::invalid_argument("TP4 GDN norm handoff: unsupported rank layout");
+                weight.n != expected_n || weight.k != 5120 || !weight.volta_fp32_scale) {
+                throw std::invalid_argument("TP2/TP4 GDN norm handoff: unsupported rank layout");
             }
             detail::require_rank_residency(ec, rank, residual[rank].data,
                 norm.weight[rank].data, norm.output[rank].data,
-                "TP4 GDN norm handoff: residual and norm tensors must be rank-local");
+                "TP2/TP4 GDN norm handoff: residual and norm tensors must be rank-local");
         }
         const auto control = norm_handoff->control;
         if (!control.empty()) {
             require_conv_width(ec, kOp, control);
-            const auto control_weight = [](const Weight& w) {
-                return w.qtype == QType::BF16_CTRL && w.n == 24 && w.k == 5120 &&
+            const auto control_weight = [&](const Weight& w) {
+                return w.qtype == QType::BF16_CTRL && w.n == expected_heads * 2 && w.k == 5120 &&
                     w.layout == QuantLayout::Contiguous && w.qdata && aligned_to(w.qdata, 16);
             };
-            const auto control_tensor = [](const Tensor& t, int columns) {
+            const auto control_tensor = [&](const Tensor& t, int columns) {
                 return t.data && t.dtype == DType::FP32 && t.is_contiguous() &&
-                    t.ne[0] == 12 && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1;
+                    t.ne[0] == expected_heads && t.ne[1] == columns && t.ne[2] == 1 && t.ne[3] == 1;
             };
-            for (int rank = 0; rank < 4; ++rank) {
+            for (int rank = 0; rank < tp; ++rank) {
                 const auto& c = control[rank];
                 if (geometry[rank].width != 5 || !control_weight(c.projection) ||
                     !control_tensor(c.a_log, 1) || !control_tensor(c.dt_bias, 1) ||
                     !control_tensor(c.g, 5) || !control_tensor(c.beta, 5)) {
-                    throw std::invalid_argument("TP4 GDN norm handoff: invalid BF16 controls");
+                    throw std::invalid_argument("TP2/TP4 GDN norm handoff: invalid BF16 controls");
                 }
                 detail::require_rank_residency(ec, rank, c.a_log.data, c.projection.qdata, c.g.data,
-                    "TP4 GDN norm handoff: controls must be rank-local");
+                    "TP2/TP4 GDN norm handoff: controls must be rank-local");
                 detail::require_rank_residency(ec, rank, c.dt_bias.data, nullptr, c.beta.data,
-                    "TP4 GDN norm handoff: controls must be rank-local");
+                    "TP2/TP4 GDN norm handoff: controls must be rank-local");
             }
         }
         detail::for_each_rank(ec, [&](int rank) {
             const auto record = flatten_columns(conv_record[rank], conv_weight[rank].ne[0], geometry[rank]);
-            detail::nvfp4_gdn_input_sm70_published_record_launch(x[rank],
-                query_key_value_z_weight[rank], conv_weight[rank], conv_states[rank],
-                valid_columns[rank], initial_state_slots[rank], record, query[rank], key[rank],
-                value[rank], z[rank], residual[rank], norm.weight[rank], norm.output[rank],
-                events.packet_storage(rank), events.packet_capacity_bytes(), norm.eps, rank,
-                ec.dev[rank]->stream, control.empty() ? nullptr : &control[rank]);
+            if (tp == 4) {
+                detail::nvfp4_gdn_input_sm70_published_record_launch(x[rank],
+                    query_key_value_z_weight[rank], conv_weight[rank], conv_states[rank],
+                    valid_columns[rank], initial_state_slots[rank], record, query[rank], key[rank],
+                    value[rank], z[rank], residual[rank], norm.weight[rank], norm.output[rank],
+                    events.packet_storage(rank), events.packet_capacity_bytes(), norm.eps, rank,
+                    ec.dev[rank]->stream, control.empty() ? nullptr : &control[rank]);
+            } else {
+                detail::nvfp4_gdn_input_sm70_published_record_tp2_launch(x[rank],
+                    query_key_value_z_weight[rank], conv_weight[rank], conv_states[rank],
+                    valid_columns[rank], initial_state_slots[rank], record, query[rank], key[rank],
+                    value[rank], z[rank], residual[rank], norm.weight[rank], norm.output[rank],
+                    events.packet_storage(rank), events.packet_capacity_bytes(), norm.eps,
+                    ec.dev[rank]->stream, control.empty() ? nullptr : &control[rank]);
+            }
         });
         return;
 #else

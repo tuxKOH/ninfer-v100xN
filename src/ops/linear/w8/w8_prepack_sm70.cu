@@ -112,7 +112,7 @@ __global__ __launch_bounds__(256, 4) void w8_qpn_simt_kernel(
 // This avoids the shared transpose needed by the legacy vocabulary GEMV layout.
 // The MTP-only profile changes reduction association, not the decoded W8 values.
 template <int Split>
-__global__ __launch_bounds__(Split * 32) void w8_qpn_mtp_gemv_kernel(
+__global__ __launch_bounds__(Split * 32, 2) void w8_qpn_mtp_gemv_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint16_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int n, int k) {
     const int lane = threadIdx.x & 31;
@@ -125,12 +125,12 @@ __global__ __launch_bounds__(Split * 32) void w8_qpn_mtp_gemv_kernel(
     float accumulator = 0.0F;
     for (int group = first; group < end; ++group) {
         const auto scale_index = (static_cast<std::int64_t>(blockIdx.x) * groups + group) * 32 + lane;
-        const float scale = __half2float(__ushort_as_half(scales[scale_index]));
+        const float scale = __half2float(__ushort_as_half(__ldcs(scales + scale_index)));
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
-            const uint2 code = __ldg(reinterpret_cast<const uint2*>(codes) +
+            const uint2 code = __ldcs(reinterpret_cast<const uint2*>(codes) +
                 (static_cast<std::int64_t>(blockIdx.x) * (k / 8) + group * 4 + sub) * 32 + lane);
-            const uint4 raw = *reinterpret_cast<const uint4*>(x + group * 32 + sub * 8);
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + group * 32 + sub * 8));
             const auto* activation = reinterpret_cast<const __nv_bfloat16*>(&raw);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -154,11 +154,12 @@ __global__ __launch_bounds__(Split * 32) void w8_qpn_mtp_gemv_kernel(
 
 // Pair gate/up rows in one block. Each lane retains both original FP32 dot
 // chains and the two BF16 projection boundaries before applying SwiGLU.
-__global__ __launch_bounds__(512) void w8_qpn_mtp_swiglu_kernel(
+template <int Intermediate>
+__global__ __launch_bounds__(512, 2) void w8_qpn_mtp_swiglu_kernel(
     const std::uint8_t* __restrict__ codes, const std::uint16_t* __restrict__ scales,
     const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out) {
-    constexpr int Split = 16, n = 4352, k = 5120, groups = k / 32;
-    constexpr int plane = n * k;
+    constexpr int Split = 16, n = Intermediate, k = 5120, groups = k / 32;
+    constexpr std::int64_t plane = static_cast<std::int64_t>(n) * k;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int row = blockIdx.x * 32 + ((lane >> 2) & 3) * 8 + (lane & 3) +
                     ((lane & 16) ? 4 : 0);
@@ -167,15 +168,15 @@ __global__ __launch_bounds__(512) void w8_qpn_mtp_swiglu_kernel(
     float sum[2]{};
     for (int group = first; group < end; ++group) {
         const auto scale_index = (static_cast<std::int64_t>(blockIdx.x) * groups + group) * 32 + lane;
-        const float s0 = __half2float(__ushort_as_half(scales[scale_index]));
-        const float s1 = __half2float(__ushort_as_half(scales[scale_index + plane / 32]));
+        const float s0 = __half2float(__ushort_as_half(__ldcs(scales + scale_index)));
+        const float s1 = __half2float(__ushort_as_half(__ldcs(scales + scale_index + plane / 32)));
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
             const auto address = (static_cast<std::int64_t>(blockIdx.x) * (k / 8) +
                                   group * 4 + sub) * 32 + lane;
             const auto* w = reinterpret_cast<const uint2*>(codes);
-            const uint2 q0 = __ldg(w + address), q1 = __ldg(w + address + plane / 8);
-            const uint4 raw = *reinterpret_cast<const uint4*>(x + group * 32 + sub * 8);
+            const uint2 q0 = __ldcs(w + address), q1 = __ldcs(w + address + plane / 8);
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + group * 32 + sub * 8));
             const auto* activation = reinterpret_cast<const __nv_bfloat16*>(&raw);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -231,10 +232,10 @@ void w8_qpn_prepacked_kernel(
     const half2 bias = __half2half2(__ushort_as_half(0x6480));
 #pragma unroll Unroll
     for (int group = first; group < end; ++group) {
-        const half2 scale = __half2half2(__ushort_as_half(scales[scale_base + group * 32]));
+        const half2 scale = __half2half2(__ushort_as_half(__ldcs(scales + scale_base + group * 32)));
 #pragma unroll
         for (int sub = 0; sub < 4; ++sub) {
-            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(codes) +
+            const uint2 raw = __ldcs(reinterpret_cast<const uint2*>(codes) +
                 (static_cast<std::int64_t>(blockIdx.x) * (k / 8) + group * 4 + sub) * 32 + lane);
             const unsigned words[2] = {raw.x ^ 0x80808080U, raw.y ^ 0x80808080U};
             half2 b[4];
@@ -343,6 +344,34 @@ __global__ void w8_input_image_kernel(const __nv_bfloat16* input, half* output, 
     if (index < elements) { output[index] = __float2half(__bfloat162float(input[index])); }
 }
 
+__global__ void w8_input_image_vec8_kernel(const uint4* __restrict__ input,
+                                           uint4* __restrict__ output, int packs) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= packs) { return; }
+    const uint4 raw = input[index];
+    const auto* src = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    alignas(16) half2 dst[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(src[i]);
+        dst[i] = __floats2half2_rn(f.x, f.y);
+    }
+    output[index] = *reinterpret_cast<const uint4*>(dst);
+}
+
+inline void launch_w8_input_image(const __nv_bfloat16* input, half* output, int elements,
+                                  cudaStream_t stream) {
+    const auto align = reinterpret_cast<std::uintptr_t>(input) |
+                       reinterpret_cast<std::uintptr_t>(output);
+    if ((elements & 7) == 0 && (align & 15U) == 0) {
+        const int packs = elements / 8;
+        w8_input_image_vec8_kernel<<<(packs + 255) / 256, 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(input), reinterpret_cast<uint4*>(output), packs);
+    } else {
+        w8_input_image_kernel<<<(elements + 255) / 256, 256, 0, stream>>>(input, output, elements);
+    }
+}
+
 } // namespace
 
 void w8_prepack_qpn_sm70(Weight& weight, cudaStream_t stream) {
@@ -351,8 +380,9 @@ void w8_prepack_qpn_sm70(Weight& weight, cudaStream_t stream) {
         !((weight.k == 5120 && (weight.n == 248320 || weight.n == 124160 ||
              weight.n == 62080 || weight.n == 5120 || weight.n == 3584 ||
              weight.n == 7168 || weight.n == 8704 || weight.n == 17408 ||
-             weight.n == 4096 || weight.n == 14336 || weight.n == 34816)) ||
-          (weight.n == 1280 && weight.k == 17408 && weight.w8_dflash_projection) ||
+             weight.n == 1024 || weight.n == 4096 || weight.n == 14336 || weight.n == 34816)) ||
+          ((weight.n == 1280 || weight.n == 2560) && weight.k == 17408 && weight.w8_dflash_projection) ||
+          (weight.n == 2560 && weight.k == 25600 && weight.w8_dflash_projection) ||
           (weight.n == 5120 && (weight.k == 1536 || weight.k == 2560 || weight.k == 4352 ||
                                 weight.k == 3072 || weight.k == 8704 || weight.k == 4096 ||
                                 weight.k == 6144 || weight.k == 10240 || weight.k == 17408 || weight.k == 25600))) ||
@@ -427,8 +457,7 @@ void launch_w8_vocab_winner(const Tensor& x, const Weight& weight, const Tensor&
             codes, scales, image, nullptr, weight.n, weight.k, columns, 0,
             tile_values, tile_indices, valid_rows);
     } else {
-        w8_input_image_kernel<<<(count + threads - 1) / threads, threads, 0, stream>>>(
-            input, image, count);
+        launch_w8_input_image(input, image, count, stream);
         w8_qpn_prepacked_kernel<4, half, 1, 1, 0, true><<<tiles, 128, 0, stream>>>(
             codes, scales, image, nullptr, weight.n, weight.k, columns, 0,
             tile_values, tile_indices, valid_rows);
@@ -467,12 +496,35 @@ void launch_w8_prepacked_vocab_argmax_tp4(const Tensor& x, const Weight& weight,
     }
 }
 
+void launch_w8_prepacked_vocab_argmax_tp2(const Tensor& x, const Weight& weight,
+    const Tensor& scratch, const Tensor& tokens, int valid_rows, WorkspaceArena& workspace,
+    const std::array<void*, 2>& vote_storage, int rank, cudaStream_t stream) {
+    const auto launch = [&]<int Rank>() {
+        const Tp2ExchangeWinner<Rank, false> publish{
+            {static_cast<Tp4WinnerMailboxes*>(vote_storage[0]),
+             static_cast<Tp4WinnerMailboxes*>(vote_storage[1])},
+            nullptr, static_cast<std::int32_t*>(tokens.data), weight.n};
+        launch_w8_vocab_winner(x, weight, scratch, valid_rows, workspace, stream, publish);
+    };
+    switch (rank) {
+    case 0: launch.template operator()<0>(); break;
+    case 1: launch.template operator()<1>(); break;
+    }
+}
+
 void launch_w8_prepacked_swiglu_sm70(const Tensor& x, const Weight& weight,
                                     Tensor& out, cudaStream_t stream) {
-    w8_qpn_mtp_swiglu_kernel<<<4352 / 32, 512, 0, stream>>>(
-        static_cast<const std::uint8_t*>(weight.qdata),
-        static_cast<const std::uint16_t*>(weight.scales),
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data));
+    if (weight.n == 17408) {
+        w8_qpn_mtp_swiglu_kernel<8704><<<8704 / 32, 512, 0, stream>>>(
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint16_t*>(weight.scales),
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data));
+    } else {
+        w8_qpn_mtp_swiglu_kernel<4352><<<4352 / 32, 512, 0, stream>>>(
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint16_t*>(weight.scales),
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data));
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -505,9 +557,14 @@ void launch_w8_prepacked_sm70(const Tensor& x, const Weight& weight, Tensor& out
                     codes, scales, fp16, output, weight.n, weight.k, t, out_ld);
             }
         } else {
-            w8_input_image_kernel<<<(elements + 255) / 256, 256, 0, stream>>>(input, fp16, elements);
-            w8_qpn_prepacked_kernel<4, half, 1><<<weight.n / 32, 128, 0, stream>>>(
-                codes, scales, fp16, output, weight.n, weight.k, t, out_ld);
+            launch_w8_input_image(input, fp16, elements, stream);
+            if (weight.w8_dflash_projection && weight.n <= 2560 && (weight.k / 32) % 16 == 0) {
+                w8_qpn_prepacked_kernel<16, half, 1><<<weight.n / 32, 512, 0, stream>>>(
+                    codes, scales, fp16, output, weight.n, weight.k, t, out_ld);
+            } else {
+                w8_qpn_prepacked_kernel<4, half, 1><<<weight.n / 32, 128, 0, stream>>>(
+                    codes, scales, fp16, output, weight.n, weight.k, t, out_ld);
+            }
         }
     } else if (t == 1 && mtp) {
         w8_qpn_mtp_gemv_kernel<16><<<weight.n / 32, 512, 0, stream>>>(

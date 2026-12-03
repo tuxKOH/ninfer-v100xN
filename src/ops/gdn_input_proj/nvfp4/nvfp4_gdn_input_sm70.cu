@@ -176,6 +176,77 @@ __global__ __launch_bounds__(256, 2) void tp4_published_norm_gdn_record(
     }
 }
 
+template <int Width, bool ComputeControl = false>
+__global__ __launch_bounds__(256, 4) void tp2_published_norm_gdn_record(
+    const std::uint8_t* codes, const std::uint8_t* scales, float inverse_divisor,
+    Bf16x8Pack* residual, const Bf16x8Pack* gamma, Bf16x8Pack* normalized,
+    Bf16x8Pack* image, Bf16x8Pack* inbox, unsigned* epochs,
+    Tp4PacketRowNormScratch* scratch, int channel_packs, float eps,
+    Nvfp4GdnParallelRecord<Nvfp4GdnInputTp2ColumnGeometry> record, GdnControlPointers control) {
+    constexpr int Parts = Tp4PacketRowNormScratch::kParts;
+    constexpr int NormBlocks = Parts * Width;
+    constexpr int N = 8192, K = 5120, SplitK = 8, Tile = 32, TotalTiles = N / Tile;
+    constexpr int Heads = 24;
+    const int block = static_cast<int>(blockIdx.x);
+    const int grid = static_cast<int>(gridDim.x);
+    const bool dedicated_control = ComputeControl && grid >= TotalTiles + Heads;
+    if (block < NormBlocks) {
+        tp2_packet_row_norm_part<RmsEpilogue::Offset, false, true, true>(
+            residual, gamma, normalized, image, inbox, epochs, scratch, channel_packs, eps,
+            block % Parts, block / Parts);
+    } else {
+        const int prefetch_tile = dedicated_control ? (block - Heads) : block;
+        if (prefetch_tile >= 0 && prefetch_tile < TotalTiles) {
+            const int lane = static_cast<int>(threadIdx.x) % Tile;
+            if (lane % 16 == 0) {
+                const int group = (static_cast<int>(threadIdx.x) / Tile) * (K / 16 / SplitK);
+                const int index = (prefetch_tile * (K / 16) + group) * Tile + lane;
+                asm volatile("prefetch.global.L2 [%0];" : : "l"(codes + index * 8));
+                asm volatile("prefetch.global.L2 [%0];" : : "l"(scales + index));
+            }
+        }
+    }
+    cooperative_groups::this_grid().sync();
+    if (dedicated_control) {
+        if (block < Heads) {
+            bf16_gdn_control_exact<Heads, Width, 8>(block, 0,
+                reinterpret_cast<const __nv_bfloat16*>(normalized),
+                control.projection, control.projection + Heads * K,
+                control.a_log, control.dt_bias, control.g, control.beta);
+            return;
+        }
+        const int tile = block - Heads;
+        if (tile < TotalTiles) {
+            nvfp4_volta_qpn_prepacked_tile<1, SplitK, 2,
+                Nvfp4GdnParallelRecord<Nvfp4GdnInputTp2ColumnGeometry>, half,
+                false, true, true, true, 4>(
+                    codes, scales, reinterpret_cast<const half*>(image), N, K, Width,
+                    inverse_divisor, record, tile);
+        }
+        return;
+    }
+    if constexpr (ComputeControl) {
+        static_assert(Width == 5);
+        if (block < Heads) {
+            bf16_gdn_control_exact<Heads, Width, 8>(block, 0,
+                reinterpret_cast<const __nv_bfloat16*>(normalized),
+                control.projection, control.projection + Heads * K,
+                control.a_log, control.dt_bias, control.g, control.beta);
+            __syncthreads();
+        }
+    }
+    for (int tile = block; tile < TotalTiles; tile += grid) {
+        nvfp4_volta_qpn_prepacked_tile<1, SplitK, 2,
+            Nvfp4GdnParallelRecord<Nvfp4GdnInputTp2ColumnGeometry>, half,
+            false, true, true, true, 4>(
+                codes, scales, reinterpret_cast<const half*>(image), N, K, Width,
+                inverse_divisor, record, tile);
+        if (tile + grid < TotalTiles) {
+            __syncthreads();
+        }
+    }
+}
+
 // One projection CTA owns all forty represented tokens of its 32 channels.
 struct Nvfp4GdnVerifyTile {
     Nvfp4GdnConvRecordOutput<Nvfp4GdnInputTp4ColumnGeometry> output;
@@ -302,12 +373,12 @@ void launch_record(
         }
     }
     auto launch_profile = [&]<class Activation, bool Fp32Scale>(const Activation* input) {
-        if constexpr (Geometry::kOutputRows == 4096 && Fp32Scale &&
-                      std::is_same_v<Activation, half>) {
+        if constexpr ((Geometry::kOutputRows == 4096 || Geometry::kOutputRows == 8192) &&
+                      Fp32Scale && std::is_same_v<Activation, half>) {
             if (x.ne[1] == 5 || x.ne[1] == 6 || x.ne[1] == 8) {
                 nvfp4_volta_qpn_prepacked_kernel<1, 8, 2, Nvfp4GdnParallelRecord<Geometry>,
                                                 half, false, true, true, true, 4>
-                    <<<128, 256, 0, stream>>>(
+                    <<<Geometry::kOutputRows / 32, 256, 0, stream>>>(
                         static_cast<const std::uint8_t*>(weight.qdata),
                         static_cast<const std::uint8_t*>(weight.scales), input,
                         weight.n, weight.k, x.ne[1], 1.0F / weight.weight_scale_divisor,
@@ -315,7 +386,7 @@ void launch_record(
                 return;
             }
         }
-        constexpr int GroupUnroll = Geometry::kOutputRows == 4096 ? 4 : 2;
+        constexpr int GroupUnroll = (Geometry::kOutputRows == 4096 || Geometry::kOutputRows == 8192) ? 4 : 2;
         nvfp4_volta_qpn_prepacked_kernel<1, 8, 2, Output,
                                         Activation, false, true, true, Fp32Scale, GroupUnroll>
             <<<Geometry::kOutputRows / 32, 256, 0, stream>>>(
@@ -430,6 +501,59 @@ void nvfp4_gdn_input_sm70_published_record_launch(
     case 3: issue.template operator()<3>(); break;
     default: throw std::invalid_argument("TP4 GDN packet projection rank must be in [0, 3]");
     }
+}
+
+void nvfp4_gdn_input_sm70_published_record_tp2_launch(
+    const Tensor& x, const Weight& weight, const Tensor& conv_weight, const Tensor& state,
+    const Tensor& valid_columns, const Tensor& initial_slots, const Tensor& record,
+    const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& z,
+    const Tensor& residual, const Tensor& norm_weight, const Tensor& normalized,
+    void* mailbox, std::size_t channel_bytes, float eps, cudaStream_t stream,
+    const GdnRecordControl* control) {
+    using Output = Nvfp4GdnParallelRecord<Nvfp4GdnInputTp2ColumnGeometry>;
+    const Output output{{
+        static_cast<__nv_bfloat16*>(record.data), static_cast<__nv_bfloat16*>(z.data),
+        static_cast<const __nv_bfloat16*>(conv_weight.data), static_cast<const __nv_bfloat16*>(state.data),
+        static_cast<const int*>(initial_slots.data), static_cast<const int*>(valid_columns.data),
+        static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+        static_cast<__nv_bfloat16*>(value.data), x.ne[1]}};
+    const int channel_packs = static_cast<int>(channel_bytes / sizeof(Bf16x8Pack));
+    auto* epochs = reinterpret_cast<unsigned*>(static_cast<std::uint8_t*>(mailbox) + 2 * channel_bytes);
+    auto* scratch = reinterpret_cast<Tp4PacketRowNormScratch*>(epochs + channel_packs / 64);
+    cudaLaunchAttribute cooperative{};
+    cooperative.id = cudaLaunchAttributeCooperative;
+    cooperative.val.cooperative = 1;
+    cudaLaunchConfig_t config{};
+    config.blockDim = dim3(256);
+    config.stream = stream;
+    config.attrs = &cooperative;
+    config.numAttrs = 1;
+    const GdnControlPointers pointers = control == nullptr ? GdnControlPointers{} : GdnControlPointers{
+        static_cast<const __nv_bfloat16*>(control->projection.qdata),
+        static_cast<const float*>(control->a_log.data), static_cast<const float*>(control->dt_bias.data),
+        static_cast<float*>(control->g.data), static_cast<float*>(control->beta.data)};
+    const auto launch = [&]<int Width, bool ComputeControl = false>() {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        int sm_count = 80;
+        CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+        int blocks_per_sm = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, tp2_published_norm_gdn_record<Width, ComputeControl>, 256, 0));
+        const int target_grid = ComputeControl ? (256 + 24) : 256;
+        const int resident_grid = std::min(target_grid, std::max(1, blocks_per_sm * sm_count));
+        config.gridDim = dim3(static_cast<unsigned>(resident_grid));
+        CUDA_CHECK(cudaLaunchKernelEx(&config, tp2_published_norm_gdn_record<Width, ComputeControl>,
+            static_cast<const std::uint8_t*>(weight.qdata),
+            static_cast<const std::uint8_t*>(weight.scales), 1.0F / weight.weight_scale_divisor,
+            static_cast<Bf16x8Pack*>(residual.data), static_cast<const Bf16x8Pack*>(norm_weight.data),
+            static_cast<Bf16x8Pack*>(normalized.data), static_cast<Bf16x8Pack*>(x.data),
+            static_cast<Bf16x8Pack*>(mailbox), epochs, scratch, channel_packs, eps, output, pointers));
+    };
+    if (x.ne[1] == 8) launch.template operator()<8>();
+    else if (x.ne[1] == 6) launch.template operator()<6>();
+    else if (control != nullptr) launch.template operator()<5, true>();
+    else launch.template operator()<5>();
 }
 
 } // namespace ninfer::ops::detail

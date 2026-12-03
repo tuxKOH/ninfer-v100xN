@@ -1,5 +1,6 @@
 #include "ops/linear/q4/q4_dispatch.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -187,6 +188,15 @@ void q4_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy pol
     // all, so unlike that route there is nothing to fall back from.
     if ((policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8) &&
         (w.layout == QuantLayout::VoltaQpnPrepacked || q4_uses_volta_qpn(out.ne[0], x.ne[0], t))) {
+        if (w.layout == QuantLayout::VoltaQpnPrepacked && t > 8) {
+            for (int begin = 0; begin < t; begin += 8) {
+                const int width = std::min(8, t - begin);
+                const auto input = x.slice(1, begin, width);
+                auto output = out.slice(1, begin, width);
+                launch_q4_volta_qpn(input, w, output, stream, 0, workspace);
+            }
+            return;
+        }
         launch_q4_volta_qpn(x, w, out, stream, 0, workspace);
         return;
     }

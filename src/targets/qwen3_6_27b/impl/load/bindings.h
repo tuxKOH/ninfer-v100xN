@@ -274,6 +274,7 @@ struct DFlashLayerPlan {
 
 struct DFlashPlan {
     artifact::NumericFormat projection_format = artifact::NumericFormat::BF16;
+    bool tp2_sharded = false;
     artifact::ObjectHandle feature_projection;
     artifact::ObjectHandle context_norm;
     std::array<DFlashLayerPlan, 5> layers;

@@ -12,13 +12,13 @@ namespace ninfer::ops::detail {
 namespace {
 
 __global__ void gather_equal_columns_rank0_kernel(const uint4* first, const uint4* second,
-    const uint4* third, const uint4* fourth, uint4* destination, int packs_per_shard) {
+    const uint4* third, const uint4* fourth, uint4* destination, int ranks, int packs_per_shard) {
     const int rank = blockIdx.y;
     const int column = blockIdx.z;
     const int pack = blockIdx.x * blockDim.x + threadIdx.x;
     if (pack >= packs_per_shard) { return; }
     const uint4* shard = rank == 0 ? first : rank == 1 ? second : rank == 2 ? third : fourth;
-    destination[(column * 4 + rank) * packs_per_shard + pack] =
+    destination[(column * ranks + rank) * packs_per_shard + pack] =
         shard[column * packs_per_shard + pack];
 }
 
@@ -27,11 +27,14 @@ __global__ void gather_equal_columns_rank0_kernel(const uint4* first, const uint
 void gather_equal_columns_rank0_launch(const Tensor& destination, std::span<const Tensor> parts,
                                        int packs_per_shard, cudaStream_t stream) {
     constexpr int threads = 128;
-    const dim3 grid(div_up(packs_per_shard, threads), 4, destination.ne[1]);
+    const int ranks = static_cast<int>(parts.size());
+    const dim3 grid(div_up(packs_per_shard, threads), ranks, destination.ne[1]);
     gather_equal_columns_rank0_kernel<<<grid, threads, 0, stream>>>(
-        static_cast<const uint4*>(parts[0].data), static_cast<const uint4*>(parts[1].data),
-        static_cast<const uint4*>(parts[2].data), static_cast<const uint4*>(parts[3].data),
-        static_cast<uint4*>(destination.data), packs_per_shard);
+        static_cast<const uint4*>(parts[0].data),
+        ranks > 1 ? static_cast<const uint4*>(parts[1].data) : nullptr,
+        ranks > 2 ? static_cast<const uint4*>(parts[2].data) : nullptr,
+        ranks > 3 ? static_cast<const uint4*>(parts[3].data) : nullptr,
+        static_cast<uint4*>(destination.data), ranks, packs_per_shard);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -283,21 +286,33 @@ void allreduce_packet_sum4_residual_norm_launch(
 void allreduce_packet_rmsnorm_launch(const Tensor& input, const Tensor& output,
     const Tensor& weight, const Tensor& normalized, float eps, bool unit_offset,
     void* local_storage, void* peer_storage, std::size_t epoch_bytes, cudaStream_t stream,
-    bool published) {
+    bool published, void* fp16_image) {
     auto* epochs = reinterpret_cast<unsigned*>(static_cast<std::uint8_t*>(local_storage) + 2 * epoch_bytes);
-    const auto launch = [&]<RmsEpilogue Epilogue, bool Published>() {
-        allreduce_packet_rmsnorm_5120_kernel<Epilogue, Published><<<input.ne[1], 512, 0, stream>>>(
-            static_cast<const __nv_bfloat162*>(input.data), static_cast<__nv_bfloat162*>(output.data),
-            static_cast<const __nv_bfloat162*>(weight.data), static_cast<__nv_bfloat162*>(normalized.data),
-            static_cast<unsigned*>(local_storage), static_cast<unsigned*>(peer_storage), epochs,
-            static_cast<int>(epoch_bytes / sizeof(__nv_bfloat162)), eps);
+    const int epoch_packs = static_cast<int>(epoch_bytes / sizeof(Bf16x8Pack));
+    const auto launch = [&]<RmsEpilogue Epilogue, bool Published, bool Fp16Only, bool DualOutput>() {
+        allreduce_packet_rmsnorm_5120_kernel<Epilogue, Published, Fp16Only, DualOutput>
+            <<<input.ne[1], 640, 0, stream>>>(
+            static_cast<const Bf16x8Pack*>(input.data), static_cast<Bf16x8Pack*>(output.data),
+            static_cast<const Bf16x8Pack*>(weight.data), static_cast<Bf16x8Pack*>(normalized.data),
+            static_cast<Bf16x8Pack*>(fp16_image),
+            static_cast<Bf16x8Pack*>(local_storage), static_cast<Bf16x8Pack*>(peer_storage),
+            epochs, epoch_packs, eps);
+    };
+    const auto by_dtype = [&]<RmsEpilogue Epilogue, bool Published>() {
+        if (normalized.dtype == DType::FP16) {
+            launch.template operator()<Epilogue, Published, true, false>();
+        } else if (fp16_image != nullptr) {
+            launch.template operator()<Epilogue, Published, false, true>();
+        } else {
+            launch.template operator()<Epilogue, Published, false, false>();
+        }
     };
     if (published) {
-        if (unit_offset) { launch.template operator()<RmsEpilogue::Offset, true>(); }
-        else { launch.template operator()<RmsEpilogue::Plain, true>(); }
+        if (unit_offset) { by_dtype.template operator()<RmsEpilogue::Offset, true>(); }
+        else { by_dtype.template operator()<RmsEpilogue::Plain, true>(); }
     } else {
-        if (unit_offset) { launch.template operator()<RmsEpilogue::Offset, false>(); }
-        else { launch.template operator()<RmsEpilogue::Plain, false>(); }
+        if (unit_offset) { by_dtype.template operator()<RmsEpilogue::Offset, false>(); }
+        else { by_dtype.template operator()<RmsEpilogue::Plain, false>(); }
     }
     CUDA_CHECK(cudaGetLastError());
 }

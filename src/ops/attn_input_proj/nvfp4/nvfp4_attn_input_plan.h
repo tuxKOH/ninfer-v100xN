@@ -50,6 +50,11 @@ struct Nvfp4AttnInputSections<Nvfp4AttnInputTp2ColumnGeometry> {
 void nvfp4_attn_input_sm70_launch(const Tensor& x, const Weight& weight, Tensor& q,
                                  Tensor& gate, Tensor& k, Tensor& v,
                                  WorkspaceArena* workspace, cudaStream_t stream);
+void nvfp4_attn_input_sm70_published_tp2_launch(const Tensor& image, const Weight& weight,
+                                                Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
+                                                const Tensor& residual, const Tensor& norm_weight,
+                                                void* mailbox, std::size_t channel_bytes,
+                                                float eps, cudaStream_t stream);
 #endif
 
 void nvfp4_attn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,

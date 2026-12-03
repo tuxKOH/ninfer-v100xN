@@ -410,9 +410,9 @@ GqaAttentionRoute gqa_attention_resolve_route(std::int32_t q_heads, std::int32_t
                                               GqaExecutionEnvelope envelope) {
     if (width >= 1 && width <= kSmallTChunkTokens) { return GqaAttentionRoute::SmallT; }
 #ifdef NINFER_VOLTA_BUILD
-    // TP4 long-profile width six uses one causal tile. Its gate is applied
+    // TP4/TP2 long-profile width six uses one causal tile. Its gate is applied
     // at the end of the same split reduction as the other narrow verifiers.
-    if (width == 6 && q_heads == 6 && batch_size == 1 && cache_dtype == DType::I8 &&
+    if (width == 6 && (q_heads == 6 || q_heads == 12) && batch_size == 1 && cache_dtype == DType::I8 &&
         envelope.volta_long_attention) {
         return GqaAttentionRoute::SmallT;
     }
@@ -693,7 +693,8 @@ void gqa_attention_gated(const Tensor& q, const Tensor& k, const Tensor& v, cons
     require_contiguous_nonnull(gate, op, "gate");
     const Tensor* fused_gate = nullptr;
 #ifdef NINFER_VOLTA_BUILD
-    if (q.ne[1] == 6 && (q.ne[2] == 1 || q.ne[2] == 5 || q.ne[2] == 6) && q.ne[3] == 1 && cache.dtype == DType::I8 &&
+    if ((q.ne[1] == 6 || q.ne[1] == 12) && (q.ne[2] == 1 || q.ne[2] == 5 || q.ne[2] == 6) &&
+        q.ne[3] == 1 && cache.dtype == DType::I8 &&
         cache.read_indices.data == nullptr && envelope.volta_long_attention) {
         // MTP context profiles share one Graph executable. Keep its attention
         // node count fixed across context ranges, including the staged merge.

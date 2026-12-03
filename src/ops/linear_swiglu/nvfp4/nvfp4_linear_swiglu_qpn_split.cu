@@ -55,6 +55,48 @@ __global__ __launch_bounds__(512, 2) void nvfp4_swiglu_tp4_published_norm(
             codes, scales, reinterpret_cast<const half*>(image), N, K, Width,
             inverse_divisor, output, tile);
 }
+
+// Persistent cooperative TP2 kernel: overlaps single-peer 128-bit AllReduce + RMSNorm
+// with L2 weight prefetches for SwiGLU, then executes all 272 paired tiles across the
+// resident cooperative grid with zero inter-kernel launch or barrier overhead.
+template <bool Fp16Output, int Width>
+__global__ __launch_bounds__(512, 2) void nvfp4_swiglu_tp2_published_norm(
+    const std::uint8_t* codes, const std::uint8_t* scales, float inverse_divisor,
+    Bf16x8Pack* residual, const Bf16x8Pack* gain, Bf16x8Pack* image,
+    Bf16x8Pack* inbox, unsigned* epochs, Tp4PacketRowNormScratch* scratch,
+    int channel_packs, float eps, Nvfp4PairedSwiGluOutput<Fp16Output> output) {
+    constexpr int K = 5120, N = 8704, Tile = 32, SplitK = 8, TotalTiles = N / Tile;
+    constexpr int NormParts = Tp4PacketRowNormScratch::kParts;
+    constexpr int NormBlocks = NormParts * Width;
+    const int block = static_cast<int>(blockIdx.x);
+    if (block < NormBlocks) {
+        tp2_packet_row_norm_part<RmsEpilogue::Offset, true, false, true>(
+            residual, gain, image, nullptr, inbox, epochs, scratch, channel_packs, eps,
+            block % NormParts, block / NormParts);
+    } else {
+        const int lane = static_cast<int>(threadIdx.x) % Tile;
+        if (lane % 16 == 0) {
+            const int warp = static_cast<int>(threadIdx.x) / Tile;
+            const int partition = warp % SplitK;
+            const int projection = warp / SplitK;
+            const int first_group = partition * (K / 16 / SplitK);
+            const int index = ((block + projection * TotalTiles) * (K / 16)
+                               + first_group) * Tile + lane;
+            asm volatile("prefetch.global.L2 [%0];" : : "l"(codes + index * 8));
+            asm volatile("prefetch.global.L2 [%0];" : : "l"(scales + index));
+        }
+    }
+    cooperative_groups::this_grid().sync();
+    for (int tile = block; tile < TotalTiles; tile += static_cast<int>(gridDim.x)) {
+        nvfp4_volta_qpn_prepacked_tile<1, SplitK, 2, Nvfp4PairedSwiGluOutput<Fp16Output>, half,
+            true, false, false, true, 8>(
+                codes, scales, reinterpret_cast<const half*>(image), N, K, Width,
+                inverse_divisor, output, tile);
+        if (tile + static_cast<int>(gridDim.x) < TotalTiles) {
+            __syncthreads();
+        }
+    }
+}
 } // namespace
 
 void nvfp4_swiglu_tp4_published_norm_launch(
@@ -98,6 +140,49 @@ void nvfp4_swiglu_tp4_published_norm_launch(
     case 3: issue.template operator()<3>(); break;
     default: throw std::invalid_argument("TP4 published norm SwiGLU requires rank in [0, 3]");
     }
+}
+
+void nvfp4_swiglu_tp2_published_norm_launch(
+    const Tensor& residual, const Tensor& gain, const Tensor& input_image,
+    const Weight& gate_up, const Tensor& output, void* mailbox,
+    std::size_t channel_bytes, float eps, cudaStream_t stream) {
+    const int channel_packs = static_cast<int>(channel_bytes / sizeof(Bf16x8Pack));
+    auto* epochs = reinterpret_cast<unsigned*>(static_cast<std::uint8_t*>(mailbox) + 2 * channel_bytes);
+    auto* scratch = reinterpret_cast<Tp4PacketRowNormScratch*>(epochs + channel_packs / 64);
+    cudaLaunchAttribute cooperative{};
+    cooperative.id = cudaLaunchAttributeCooperative;
+    cooperative.val.cooperative = 1;
+    cudaLaunchConfig_t config{};
+    constexpr int Intermediate = 8704;
+    constexpr int TotalTiles = Intermediate / 32;
+    config.blockDim = dim3(512);
+    config.stream = stream;
+    config.attrs = &cooperative;
+    config.numAttrs = 1;
+    const auto launch = [&]<bool Fp16, int Width>() {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        int sm_count = 80;
+        CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
+        int blocks_per_sm = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks_per_sm, nvfp4_swiglu_tp2_published_norm<Fp16, Width>, 512, 0));
+        const int resident_grid = std::min(TotalTiles, std::max(1, blocks_per_sm * sm_count));
+        config.gridDim = dim3(static_cast<unsigned>(resident_grid));
+        CUDA_CHECK(cudaLaunchKernelEx(&config, nvfp4_swiglu_tp2_published_norm<Fp16, Width>,
+            static_cast<const std::uint8_t*>(gate_up.qdata),
+            static_cast<const std::uint8_t*>(gate_up.scales), 1.0F / gate_up.weight_scale_divisor,
+            static_cast<Bf16x8Pack*>(residual.data), static_cast<const Bf16x8Pack*>(gain.data),
+            static_cast<Bf16x8Pack*>(input_image.data), static_cast<Bf16x8Pack*>(mailbox),
+            epochs, scratch, channel_packs, eps, Nvfp4PairedSwiGluOutput<Fp16>{output.data, Intermediate}));
+    };
+    const auto width = [&]<int Width>() {
+        if (output.dtype == DType::FP16) launch.template operator()<true, Width>();
+        else launch.template operator()<false, Width>();
+    };
+    if (output.ne[1] == 8) width.template operator()<8>();
+    else if (output.ne[1] == 6) width.template operator()<6>();
+    else width.template operator()<5>();
 }
 
 bool nvfp4_linear_swiglu_qpn_split_supported(std::int32_t n, std::int32_t k,

@@ -1,8 +1,11 @@
 #pragma once
+#include "core/arena.h"
 #include "core/tensor.h"
+#include "ninfer/ops/allreduce.h"
 #include "ninfer/ops/sampling.h"
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <span>
 namespace ninfer::ops {
 inline constexpr std::int32_t kDFlashSelectorTile = 2048;
 inline constexpr std::int32_t kDFlashSelectorCandidates = 16;
@@ -30,6 +33,12 @@ void dflash2_select(const Tensor& logits, const Tensor& gate, const Tensor& pred
 // global_keys=[16,K*B], and output=[K,B]. All scratch is caller-owned and contiguous.
 void dflash2_local_topk(const Tensor& logits, Tensor& partial, Tensor& keys,
                         std::int32_t global_id_offset, cudaStream_t stream);
+bool try_dflash2_fp8_local_topk_column_parallel(const Tensor& rank0_hidden,
+                                                std::span<const Weight> heads,
+                                                std::span<const Tensor> local_keys,
+                                                std::span<WorkspaceArena* const> work,
+                                                const ExecutionContext& ec,
+                                                const PeerEvents& events);
 void dflash2_select_sharded(const Tensor& keys, const Tensor& gate, const Tensor& predecessor,
                             const Tensor& successor, const Tensor& anchors, Tensor& global_keys,
                             Tensor& out, cudaStream_t stream,

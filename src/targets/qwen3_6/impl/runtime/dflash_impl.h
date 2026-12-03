@@ -131,9 +131,59 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
         const auto context_roots =
             workspace_recipe::dflash_context<Config>(state.execution.work, columns);
         Tensor projected = context_roots.projected;
-        ops::linear(features.view({Config::feature_rows, columns}),
-                    state.execution.model.dflash->feature_projection, projected,
-                    ops::LinearPolicy::A16Only, state.execution.work, state.execution.device.stream);
+        const Tensor feature_input = features.view({Config::feature_rows, columns});
+        if (state.execution.peers.size() == 1 &&
+            state.execution.model.dflash->feature_projection.n == Config::hidden / 2) {
+            const auto& ec = *state.execution.peers.front().execution;
+            const auto& events = *state.execution.peers.front().events;
+            const auto work = rank_views(state.execution, [&](int rank) {
+                return rank == 0 ? &state.execution.work : state.execution.peers[rank - 1].work;
+            });
+            const auto weights = rank_views(state.execution, [&](int rank) {
+                return rank == 0 ? state.execution.model.dflash->feature_projection
+                                 : state.execution.peers[rank - 1].model->dflash->feature_projection;
+            });
+            if (columns <= 8 && events.direct_peer_access()) {
+                std::array<std::optional<WorkspaceArena::Scope>, 2> scopes;
+                for (int rank = 0; rank < 2; ++rank) { scopes[rank].emplace(work[rank]->scope()); }
+                const auto shards = rank_views(state.execution, [&](int rank) {
+                    return work[rank]->alloc(DType::BF16, {weights[rank].n, columns});
+                });
+                CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), ec.dev[0]->stream));
+                for_each_rank(ec, [&](int rank) {
+                    const auto stream = ec.dev[rank]->stream;
+                    if (rank != 0) { CUDA_CHECK(cudaStreamWaitEvent(stream, events.inputs_ready(0), 0)); }
+                    Tensor dst = shards[rank];
+                    ops::linear(feature_input, weights[rank], dst, ops::LinearPolicy::A16Only,
+                                *work[rank], stream);
+                });
+                ops::gather_columns_rank0(projected, std::span(shards).first(2), ec, events);
+            } else {
+                constexpr std::int32_t kChunk = 512;
+                for (std::int32_t begin = 0; begin < columns; begin += kChunk) {
+                    const std::int32_t active = std::min(kChunk, columns - begin);
+                    std::array<std::optional<WorkspaceArena::Scope>, 2> scopes;
+                    for (int rank = 0; rank < 2; ++rank) { scopes[rank].emplace(work[rank]->scope()); }
+                    const Tensor x0 = feature_input.slice(1, begin, active);
+                    const auto inputs = rank_views(state.execution, [&](int rank) {
+                        return rank == 0 ? x0 : work[rank]->alloc(DType::BF16, {Config::feature_rows, active});
+                    });
+                    const auto shards = rank_views(state.execution, [&](int rank) {
+                        return work[rank]->alloc(DType::BF16, {weights[rank].n, active});
+                    });
+                    ops::broadcast_rank0(x0, std::span(inputs).subspan(1, 1), ec, events);
+                    ops::linear_column_parallel(std::span(inputs).first(2), std::span(weights).first(2),
+                                                std::span(shards).first(2), ops::LinearPolicy::A16Only,
+                                                std::span(work).first(2), ec);
+                    Tensor out_slice = projected.slice(1, begin, active);
+                    ops::gather_columns_rank0(out_slice, std::span(shards).first(2), ec, events);
+                }
+            }
+        } else {
+            ops::linear(feature_input,
+                        state.execution.model.dflash->feature_projection, projected,
+                        ops::LinearPolicy::A16Only, state.execution.work, state.execution.device.stream);
+        }
         Tensor context = context_roots.normalized;
         ops::rmsnorm(projected, state.execution.model.dflash->context_norm, Config::rms_epsilon,
                      false, context, state.execution.device.stream);
@@ -159,10 +209,10 @@ void append_context_impl(Context& state, const Tensor& features, const Tensor& p
                 layer_roots.value.view({Config::head_dim, Config::kv_heads, layer_columns});
             Tensor key_flat   = key_raw.view({Config::kv_size, layer_columns});
             Tensor value_flat = value.view({Config::kv_size, layer_columns});
-            ops::linear(layer_context, weight.key, key_flat,
-                        state.execution.device.stream);
-            ops::linear(layer_context, weight.value, value_flat,
-                        state.execution.device.stream);
+            ops::linear(layer_context, weight.key, key_flat, ops::LinearPolicy::A16Only,
+                        state.execution.work, state.execution.device.stream);
+            ops::linear(layer_context, weight.value, value_flat, ops::LinearPolicy::A16Only,
+                        state.execution.work, state.execution.device.stream);
             Tensor key = layer_roots.key.view({Config::head_dim, Config::kv_heads, layer_columns});
             ops::rmsnorm(key_raw, weight.key_norm, Config::rms_epsilon, false, key,
                          state.execution.device.stream);
@@ -197,14 +247,15 @@ void dflash_mlp_projection(ExecutionCore& execution, std::size_t layer,
     }
     const auto& ec = *execution.peers.front().execution;
     const auto& events = *execution.peers.front().events;
+    const auto ranks = static_cast<std::size_t>(ec.device_count);
     const auto work = rank_views(execution, [&](int rank) {
         return rank == 0 ? &execution.work : execution.peers[rank - 1].work;
     });
     const auto weights = rank_views(execution, [&](int rank) {
         return rank == 0 ? weight : execution.peers[rank - 1].model->dflash->layers[layer].*projection;
     });
-    std::array<std::optional<WorkspaceArena::Scope>, 4> scopes;
-    for (std::size_t rank = 0; rank < scopes.size(); ++rank) {
+    std::array<std::optional<WorkspaceArena::Scope>, kMaximumExecutionDevices> scopes;
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
         scopes[rank].emplace(work[rank]->scope());
     }
     const auto shards = rank_views(execution, [&](int rank) {
@@ -219,19 +270,81 @@ void dflash_mlp_projection(ExecutionCore& execution, std::size_t layer,
             ops::linear(input, weights[rank], destination, ops::LinearPolicy::A16Only,
                         *work[rank], stream);
         });
-        ops::gather_columns_rank0(output, shards, ec, events);
+        ops::gather_columns_rank0(output, std::span(shards).first(ranks), ec, events);
         return;
     }
     const auto inputs = rank_views(execution, [&](int rank) {
         return rank == 0 ? input : work[rank]->alloc(DType::BF16, {input.ne[0], input.ne[1]});
     });
-    ops::broadcast_rank0(input, std::span(inputs).subspan(1), ec, events);
-    ops::linear_column_parallel(inputs, weights, shards, ops::LinearPolicy::A16Only, work, ec);
-    ops::gather_columns_rank0(output, shards, ec, events);
+    ops::broadcast_rank0(input, std::span(inputs).subspan(1, ranks - 1), ec, events);
+    ops::linear_column_parallel(std::span(inputs).first(ranks), std::span(weights).first(ranks),
+                                std::span(shards).first(ranks), ops::LinearPolicy::A16Only,
+                                std::span(work).first(ranks), ec);
+    ops::gather_columns_rank0(output, std::span(shards).first(ranks), ec, events);
+}
+
+// Megatron-style TP2 DFlash MLP: gate_up is paired-intermediate split ([17408, 5120] per GPU),
+// silu_mul runs locally on both GPUs without intermediate PCIe transfers, down is column-split
+// ([5120, 8704] per GPU), and a single 128-bit packet allreduce_sum_to sums the [5120, T] partials.
+void dflash_mlp_tp2(ExecutionCore& execution, std::size_t layer, const Tensor& input,
+                    Tensor& output) {
+    const auto& ec = *execution.peers.front().execution;
+    const auto& events = *execution.peers.front().events;
+    const std::int32_t columns = input.ne[1];
+    const auto work = rank_views(execution, [&](int rank) {
+        return rank == 0 ? &execution.work : execution.peers[rank - 1].work;
+    });
+    const auto layers = rank_views(execution, [&](int rank) {
+        return rank == 0 ? &execution.model.dflash->layers[layer]
+                         : &execution.peers[rank - 1].model->dflash->layers[layer];
+    });
+    const std::int32_t shard_inter = layers[0]->gate_up.n / 2;
+    std::array<std::optional<WorkspaceArena::Scope>, 2> scopes;
+    for (int rank = 0; rank < 2; ++rank) { scopes[rank].emplace(work[rank]->scope()); }
+    std::array<Tensor, 2> partials{}, reduced{};
+    if (events.direct_peer_access()) {
+        CUDA_CHECK(cudaEventRecord(events.inputs_ready(0), ec.dev[0]->stream));
+        for_each_rank(ec, [&](int rank) {
+            const auto stream = ec.dev[rank]->stream;
+            if (rank != 0) { CUDA_CHECK(cudaStreamWaitEvent(stream, events.inputs_ready(0), 0)); }
+            Tensor gate_up = work[rank]->alloc(DType::BF16, {2 * shard_inter, columns});
+            Tensor inter   = work[rank]->alloc(DType::BF16, {shard_inter, columns});
+            partials[rank] = work[rank]->alloc(DType::BF16, {output.ne[0], columns});
+            reduced[rank]  = rank == 0 ? output
+                                       : work[rank]->alloc(DType::BF16, {output.ne[0], columns});
+            ops::linear(input, layers[rank]->gate_up, gate_up, ops::LinearPolicy::A16Only,
+                        *work[rank], stream);
+            ops::silu_mul(gate_up.slice(0, 0, shard_inter),
+                          gate_up.slice(0, shard_inter, shard_inter), inter, stream);
+            ops::linear(inter, layers[rank]->down, partials[rank], ops::LinearPolicy::A16Only,
+                        *work[rank], stream);
+        });
+        ops::allreduce_sum_to(partials, reduced, ec, events);
+        return;
+    }
+    const auto inputs = rank_views(execution, [&](int rank) {
+        return rank == 0 ? input : work[rank]->alloc(DType::BF16, {input.ne[0], columns});
+    });
+    ops::broadcast_rank0(input, std::span(inputs).subspan(1, 1), ec, events);
+    for_each_rank(ec, [&](int rank) {
+        const auto stream = ec.dev[rank]->stream;
+        Tensor gate_up = work[rank]->alloc(DType::BF16, {2 * shard_inter, columns});
+        Tensor inter   = work[rank]->alloc(DType::BF16, {shard_inter, columns});
+        partials[rank] = work[rank]->alloc(DType::BF16, {output.ne[0], columns});
+        reduced[rank]  = rank == 0 ? output
+                                   : work[rank]->alloc(DType::BF16, {output.ne[0], columns});
+        ops::linear(inputs[rank], layers[rank]->gate_up, gate_up, ops::LinearPolicy::A16Only,
+                    *work[rank], stream);
+        ops::silu_mul(gate_up.slice(0, 0, shard_inter),
+                      gate_up.slice(0, shard_inter, shard_inter), inter, stream);
+        ops::linear(inter, layers[rank]->down, partials[rank], ops::LinearPolicy::A16Only,
+                    *work[rank], stream);
+    });
+    ops::allreduce_sum_to(partials, reduced, ec, events);
 }
 
 bool samples_dflash_lattice(const DFlashBatchContext& state) {
-    return !state.greedy_target && state.execution.peers.size() == 3;
+    return !state.greedy_target && (state.execution.peers.size() == 3 || state.execution.peers.size() == 1);
 }
 
 ops::SparseDraftDistribution draft_distribution(const qwen3_6::DFlashDecodeState& frame,
@@ -287,8 +400,10 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                 Tensor value_flat = value.view({Config::kv_size, columns});
                 ops::linear(roots.conv_input, weight.query, query_flat, ops::LinearPolicy::A16Only,
                             state.execution.work, state.execution.device.stream);
-                ops::linear(roots.conv_input, weight.key, key_flat, state.execution.device.stream);
-                ops::linear(roots.conv_input, weight.value, value_flat, state.execution.device.stream);
+                ops::linear(roots.conv_input, weight.key, key_flat, ops::LinearPolicy::A16Only,
+                            state.execution.work, state.execution.device.stream);
+                ops::linear(roots.conv_input, weight.value, value_flat, ops::LinearPolicy::A16Only,
+                            state.execution.work, state.execution.device.stream);
                 Tensor query = roots.query.view({Config::head_dim, Config::query_heads, columns});
                 Tensor key   = roots.key.view({Config::head_dim, Config::kv_heads, columns});
                 ops::rmsnorm(query_raw, weight.query_norm, Config::rms_epsilon, false, query,
@@ -335,15 +450,21 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                             state.execution.device.stream);
                 ops::dflash2_conv(roots.hidden, roots.dynamic, weight.mlp_conv_base_kernel, 0,
                                   roots.input, state.execution.device.stream);
-                Tensor gate_up = state.execution.work.alloc(
-                    DType::BF16, {2 * Config::intermediate, columns});
-                dflash_mlp_projection(state.execution, layer, &DFlashLayerWeights::gate_up,
-                                      roots.input, gate_up);
-                ops::silu_mul(gate_up.slice(0, 0, Config::intermediate),
-                              gate_up.slice(0, Config::intermediate, Config::intermediate),
-                              roots.intermediate, state.execution.device.stream);
-                dflash_mlp_projection(state.execution, layer, &DFlashLayerWeights::down,
-                                      roots.intermediate, roots.projected);
+                if (state.execution.peers.size() == 1 &&
+                    weight.gate_up.n == Config::intermediate &&
+                    weight.down.k == Config::intermediate / 2) {
+                    dflash_mlp_tp2(state.execution, layer, roots.input, roots.projected);
+                } else {
+                    Tensor gate_up = state.execution.work.alloc(
+                        DType::BF16, {2 * Config::intermediate, columns});
+                    dflash_mlp_projection(state.execution, layer, &DFlashLayerWeights::gate_up,
+                                          roots.input, gate_up);
+                    ops::silu_mul(gate_up.slice(0, 0, Config::intermediate),
+                                  gate_up.slice(0, Config::intermediate, Config::intermediate),
+                                  roots.intermediate, state.execution.device.stream);
+                    dflash_mlp_projection(state.execution, layer, &DFlashLayerWeights::down,
+                                          roots.intermediate, roots.projected);
+                }
                 ops::dflash2_conv(roots.projected, roots.dynamic, weight.mlp_conv_base_kernel, 1,
                                   roots.convolved, state.execution.device.stream);
                 ops::residual_add(roots.convolved, residual, state.execution.device.stream);
@@ -401,32 +522,43 @@ void propose_batch_impl(DFlashBatchContext& state, qwen3_6::DFlashDecodeState& f
                 return rank == 0 ? state.execution.model.output_head
                                  : state.execution.peers[rank - 1].model->output_head;
             });
-            const auto hidden = rank_views(state.execution, [&](int rank) {
-                return rank == 0 ? proposal_hidden
-                    : work[rank]->alloc(DType::BF16, {Config::hidden, selector_columns});
-            });
-            ops::broadcast_rank0(proposal_hidden, std::span(hidden).subspan(1, ranks - 1),
-                                 ec, events);
-            const auto logits = rank_views(state.execution, [&](int rank) {
-                return work[rank]->alloc(DType::BF16, {shard, selector_columns});
-            });
-            ops::linear_column_parallel(std::span(hidden).first(ranks), std::span(heads).first(ranks),
-                                        std::span(logits).first(ranks), ec);
-            const auto local_keys = rank_views(state.execution, [&](int rank) {
-                return work[rank]->alloc(DType::I64, {16, selector_columns});
-            });
-            const std::int32_t local_parts =
-                (shard + ops::kDFlashSelectorTile - 1) / ops::kDFlashSelectorTile;
-            for_each_rank(ec, [&](int rank) {
-                auto scratch = work[rank]->scope();
-                Tensor partial = work[rank]->alloc(DType::I64, {16, local_parts, selector_columns});
-                Tensor keys = local_keys[rank];
-                ops::dflash2_local_topk(logits[rank], partial, keys, shard * rank,
-                                        ec.dev[rank]->stream);
-            });
             Tensor gathered_keys = state.execution.work.alloc(
                 DType::I64, {16 * ec.device_count, selector_columns});
-            ops::gather_columns_rank0(gathered_keys, std::span(local_keys).first(ranks), ec, events);
+            {
+                std::array<std::optional<WorkspaceArena::Scope>, kMaximumExecutionDevices> head_scopes;
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    head_scopes[rank].emplace(work[rank]->scope());
+                }
+                const auto local_keys = rank_views(state.execution, [&](int rank) {
+                    return work[rank]->alloc(DType::I64, {16, selector_columns});
+                });
+                if (!ops::try_dflash2_fp8_local_topk_column_parallel(
+                        proposal_hidden, std::span(heads).first(ranks),
+                        std::span(local_keys).first(ranks), std::span(work).first(ranks),
+                        ec, events)) {
+                    const auto hidden = rank_views(state.execution, [&](int rank) {
+                        return rank == 0 ? proposal_hidden
+                            : work[rank]->alloc(DType::BF16, {Config::hidden, selector_columns});
+                    });
+                    ops::broadcast_rank0(proposal_hidden, std::span(hidden).subspan(1, ranks - 1),
+                                         ec, events);
+                    const auto logits = rank_views(state.execution, [&](int rank) {
+                        return work[rank]->alloc(DType::BF16, {shard, selector_columns});
+                    });
+                    ops::linear_column_parallel(std::span(hidden).first(ranks), std::span(heads).first(ranks),
+                                                std::span(logits).first(ranks), ec);
+                    const std::int32_t local_parts =
+                        (shard + ops::kDFlashSelectorTile - 1) / ops::kDFlashSelectorTile;
+                    for_each_rank(ec, [&](int rank) {
+                        auto scratch = work[rank]->scope();
+                        Tensor partial = work[rank]->alloc(DType::I64, {16, local_parts, selector_columns});
+                        Tensor keys = local_keys[rank];
+                        ops::dflash2_local_topk(logits[rank], partial, keys, shard * rank,
+                                                ec.dev[rank]->stream);
+                    });
+                }
+                ops::gather_columns_rank0(gathered_keys, std::span(local_keys).first(ranks), ec, events);
+            }
             Tensor global_keys = state.execution.work.alloc(DType::I64, {16, selector_columns});
             Tensor selector_gate = state.execution.work.alloc(DType::BF16, {256, selector_columns});
             ops::linear(proposal_hidden, state.execution.model.dflash->selector_hidden_projection,

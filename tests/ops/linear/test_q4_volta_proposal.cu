@@ -14,8 +14,8 @@ namespace fixture = ninfer::test::input_projection;
 namespace qw = ninfer::test::quantized_weight;
 
 #ifdef NINFER_VOLTA_BUILD
-static int check_packed_tp4(cudaStream_t stream, qw::PatternedWeightOptions options) {
-    constexpr int N = 32768, K = 5120, Tokens = 8;
+static int check_packed_proposal(int N, cudaStream_t stream, qw::PatternedWeightOptions options) {
+    constexpr int K = 5120, Tokens = 8;
     auto host_weight = qw::make_patterned_weight(QType::Q4G64_F16S, N, K, 337U, options);
     fixture::DevicePackedWeight original(host_weight), device(host_weight);
     auto packed = device.view();
@@ -25,8 +25,8 @@ static int check_packed_tp4(cudaStream_t stream, qw::PatternedWeightOptions opti
     const auto represented = host_weight.device_weight(host_weight.payload.data());
     const auto expected_codes = static_cast<const std::uint8_t*>(represented.qdata);
     const auto expected_scales = static_cast<const std::uint16_t*>(represented.scales);
-    const auto packed_codes = from_device<std::uint8_t>(packed.qdata, std::size_t{N} * K / 2);
-    const auto packed_scales = from_device<std::uint16_t>(packed.scales, std::size_t{N} * K / 64);
+    const auto packed_codes = from_device<std::uint8_t>(packed.qdata, static_cast<std::size_t>(N) * K / 2);
+    const auto packed_scales = from_device<std::uint16_t>(packed.scales, static_cast<std::size_t>(N) * K / 64);
     for (int channel = 0; channel < N; ++channel) {
         const int row = channel % 32;
         const int lane = ((row & 7) / 4) * 16 + (row / 8) * 4 + (row & 3);
@@ -69,7 +69,7 @@ static int check_packed_tp4(cudaStream_t stream, qw::PatternedWeightOptions opti
         cuda_check(cudaGraphLaunch(executable, stream), "replay packed proposal");
         cuda_synchronize(stream);
         if (actual.bits() != expected.bits()) { ++failures; }
-        failures += fixture::compare("Q4 TP4 packed proposal FP64",
+        failures += fixture::compare("Q4 packed proposal FP64",
             fixture::gather_rows(actual.values(), N, 0, N, Tokens, 17),
             fixture::projection_oracle(host_weight, 0, N, host, K, Tokens, 17),
             ReductionCriterion{1.0 / 256, 1.0 / 256, 2.0 / 256});
@@ -93,7 +93,7 @@ static int check_packed_tp4(cudaStream_t stream, qw::PatternedWeightOptions opti
     cuda_synchronize(stream);
     const auto pairs = from_device<std::uint32_t>(result.p, 4);
     if (pairs[0] != pairs[1] || pairs[2] != pairs[3]) { ++failures; }
-    std::cout << "Q4 TP4 packed proposal failures=" << failures << '\n';
+    std::cout << "Q4 packed proposal N=" << N << " failures=" << failures << '\n';
     return failures;
 }
 #endif
@@ -119,6 +119,7 @@ int main() {
             Tensor x(input.p, DType::BF16, {K, 1});
             fixture::GuardedBf16Tensor baseline(N, 1), actual(N, 1);
             auto expected = baseline.tensor(), output = actual.tensor();
+            cuda_synchronize();
             ops::detail::q4_rowsplit_gemv_kernel<ops::detail::Q4GemvR4W1DirectSchedule>
                 <<<N / 4, 128, 0, stream>>>(
                     static_cast<const __nv_bfloat16*>(x.data),
@@ -153,7 +154,8 @@ int main() {
             std::cout << "Q4 Volta proposal N=" << N << " K=" << K << " seed=" << seed
                       << " failures=" << failures << '\n';
         }
-        failures += check_packed_tp4(stream, options);
+        failures += check_packed_proposal(32768, stream, options);
+        failures += check_packed_proposal(65536, stream, options);
         cudaStreamDestroy(stream);
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

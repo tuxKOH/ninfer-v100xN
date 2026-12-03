@@ -7,6 +7,7 @@
 #include "ops/linear/linear_dispatch.h"
 #include "ops/linear/ggml_k/ggml_k.h"
 #ifdef NINFER_VOLTA_BUILD
+#include "ops/linear/fp8/fp8_launch.h"
 #include "ops/linear/ggml_k/ggml_k_cutlass_sm70.h"
 #include "ops/linear/w8/w8_prepack_sm70.h"
 #endif
@@ -397,7 +398,7 @@ void linear_argmax(const Tensor& x, const Weight& weight, Tensor& scratch,
 #ifdef NINFER_VOLTA_BUILD
     if (device_sm == 70 && weight.qtype == QType::W8G32_F16S &&
         weight.layout == QuantLayout::VoltaQpnPrepacked && weight.k == 5120 &&
-        weight.n == 62080 && (x.ne[1] == 5 || x.ne[1] == 40)) {
+        (weight.n == 62080 || weight.n == 124160) && (x.ne[1] == 5 || x.ne[1] == 40)) {
         const auto cursor = reinterpret_cast<std::uintptr_t>(workspace.base()) + workspace.used();
         const auto padding = (std::uintptr_t{0} - cursor) & 255U;
         if (workspace.capacity() - workspace.used() >= x.bytes() + padding) {
@@ -416,34 +417,39 @@ bool try_linear_argmax_tp4_packet(std::span<const Tensor> input,
     std::span<const Weight> heads, int valid_rows, std::span<const Tensor> tokens,
     std::span<WorkspaceArena* const> workspace, const ExecutionContext& ec, const PeerEvents& events) {
 #ifdef NINFER_VOLTA_BUILD
-    constexpr int Ranks = 4, Rows = 62080, Domain = 248077, Width = 5120;
-    if (ec.device_count != Ranks || events.ranks() != Ranks || valid_rows != Domain ||
+    constexpr int Domain = 248077, Width = 5120;
+    const int ranks = ec.device_count;
+    if ((ranks != 4 && ranks != 2) || events.ranks() != ranks || valid_rows != Domain ||
         events.tp4_winner_mailboxes(0) == nullptr) return false;
-    if (input.size() != Ranks || heads.size() != Ranks || tokens.size() != Ranks ||
-        workspace.size() != Ranks) {
-        throw std::invalid_argument("TP4 target packet requires one view per rank");
+    const int rows = ranks == 4 ? 62080 : 124160;
+    const auto width = static_cast<std::size_t>(ranks);
+    if (input.size() != width || heads.size() != width || tokens.size() != width ||
+        workspace.size() != width) {
+        throw std::invalid_argument("TP2/TP4 target packet requires one view per rank");
     }
     const int columns = input[0].ne[1];
     if (columns != 5 && columns != 6) return false;
-    std::array<void*, Ranks> votes{};
-    std::array<std::optional<WorkspaceArena::Scope>, Ranks> scopes;
-    std::array<Tensor, Ranks> scratch;
-    for (int rank = 0; rank < Ranks; ++rank) {
+    std::array<void*, 4> votes{};
+    std::array<std::optional<WorkspaceArena::Scope>, 4> scopes;
+    std::array<Tensor, 4> scratch;
+    const QType head_qtype = heads[0].qtype;
+    if (head_qtype != QType::W8G32_F16S && head_qtype != QType::FP8_E4M3FN_ROW_BF16S) return false;
+    for (int rank = 0; rank < ranks; ++rank) {
         const auto& weight = heads[rank];
-        if (ec.dev[rank]->sm() != 70 || weight.n != Rows || weight.k != Width ||
-            weight.qtype != QType::W8G32_F16S || weight.layout != QuantLayout::VoltaQpnPrepacked ||
+        if (ec.dev[rank]->sm() != 70 || weight.n != rows || weight.k != Width ||
+            weight.qtype != head_qtype || weight.layout != QuantLayout::VoltaQpnPrepacked ||
             input[rank].ne[1] != columns) return false;
         votes[rank] = events.tp4_winner_mailboxes(rank);
         if (!votes[rank] || !workspace[rank]) {
-            throw std::invalid_argument("TP4 target packet has incomplete workspace storage");
+            throw std::invalid_argument("TP2/TP4 target packet has incomplete workspace storage");
         }
         const auto& result = tokens[rank];
         if (!result.data || result.dtype != DType::I32 || !result.is_contiguous() ||
             result.numel() != columns) {
-            throw std::invalid_argument("TP4 target packet has invalid winner storage");
+            throw std::invalid_argument("TP2/TP4 target packet has invalid winner storage");
         }
         scopes[rank].emplace(workspace[rank]->scope());
-        scratch[rank] = workspace[rank]->alloc(DType::BF16, {Rows, columns});
+        scratch[rank] = workspace[rank]->alloc(DType::BF16, {rows, columns});
         validate_linear_semantics(input[rank], heads[rank], scratch[rank], LinearPolicy::A16Only);
         const auto& arena = *workspace[rank];
         const auto cursor = reinterpret_cast<std::uintptr_t>(arena.base()) + arena.used();
@@ -453,11 +459,30 @@ bool try_linear_argmax_tp4_packet(std::span<const Tensor> input,
     int previous = 0;
     CUDA_CHECK(cudaGetDevice(&previous));
     try {
-        for (int rank = 0; rank < Ranks; ++rank) {
+        for (int rank = 0; rank < ranks; ++rank) {
             CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
-            detail::launch_w8_prepacked_vocab_argmax_tp4(input[rank], heads[rank], scratch[rank],
-                tokens[rank], std::min(Rows, Domain - rank * Rows), *workspace[rank], votes, rank,
-                ec.dev[rank]->stream);
+            const int local_valid = std::min(rows, Domain - rank * rows);
+            if (head_qtype == QType::FP8_E4M3FN_ROW_BF16S) {
+                if (ranks == 4) {
+                    detail::launch_fp8_prepacked_vocab_argmax_tp4(input[rank], heads[rank], scratch[rank],
+                        tokens[rank], local_valid, *workspace[rank], votes, rank,
+                        ec.dev[rank]->stream);
+                } else {
+                    const std::array<void*, 2> votes2{votes[0], votes[1]};
+                    detail::launch_fp8_prepacked_vocab_argmax_tp2(input[rank], heads[rank], scratch[rank],
+                        tokens[rank], local_valid, *workspace[rank], votes2, rank,
+                        ec.dev[rank]->stream);
+                }
+            } else if (ranks == 4) {
+                detail::launch_w8_prepacked_vocab_argmax_tp4(input[rank], heads[rank], scratch[rank],
+                    tokens[rank], local_valid, *workspace[rank], votes, rank,
+                    ec.dev[rank]->stream);
+            } else {
+                const std::array<void*, 2> votes2{votes[0], votes[1]};
+                detail::launch_w8_prepacked_vocab_argmax_tp2(input[rank], heads[rank], scratch[rank],
+                    tokens[rank], local_valid, *workspace[rank], votes2, rank,
+                    ec.dev[rank]->stream);
+            }
         }
     } catch (...) {
         (void)cudaSetDevice(previous);

@@ -62,7 +62,7 @@ void allreduce_projected_sum_rmsnorm(std::span<const Tensor> buffer,
 void allreduce_packet_rmsnorm_launch(const Tensor& input, const Tensor& output,
     const Tensor& weight, const Tensor& normalized, float eps, bool unit_offset,
     void* local_storage, void* peer_storage, std::size_t epoch_bytes, cudaStream_t stream,
-    bool published = false);
+    bool published = false, void* fp16_image = nullptr);
 // Finish the same packet protocol after a qualified projection epilogue has
 // published every contribution. Caller must use the same mailboxes/epoch domains.
 void allreduce_published_sum_rmsnorm_to(std::span<const Tensor> input,

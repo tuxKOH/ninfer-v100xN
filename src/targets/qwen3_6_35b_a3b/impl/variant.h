@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace ninfer::ops { struct GdnInputNormHandoff; }
+namespace ninfer::ops { struct AttnInputNormHandoff; struct GdnInputNormHandoff; }
 
 namespace ninfer::targets::qwen3_6_35b_a3b::detail {
 
@@ -58,7 +58,8 @@ struct Variant {
                                      std::span<const Tensor> key,
                                      std::span<const Tensor> value, qwen3_6::TextPhase phase,
                                      std::span<WorkspaceArena* const> workspace,
-                                     const ExecutionContext& ec);
+                                     const ExecutionContext& ec,
+                                     const ops::AttnInputNormHandoff* norm_handoff = nullptr);
     static void attention_output_projection(std::span<const Tensor> attention,
                                             std::span<const Weight> weight,
                                             std::span<const Tensor> residual,

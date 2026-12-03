@@ -1698,7 +1698,8 @@ void TextContext::attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecu
                                int fidx, Phase ph, const std::array<Tensor, kMaximumExecutionDevices>& staging,
                               const ops::ReplicatedRmsNorm* norm,
                               const std::array<Tensor, kMaximumExecutionDevices>* normalized_input,
-                              const std::array<Tensor, kMaximumExecutionDevices>& rope_images) {
+                              const std::array<Tensor, kMaximumExecutionDevices>& rope_images,
+                              bool published_input) {
     const ExecutionContext& execution = ec();
     const int T                       = x[0].ne[1];
     if (active_gqa_envelope_ == nullptr) {
@@ -1729,12 +1730,25 @@ void TextContext::attn_mix_tp2(const std::array<const FullLayerW*, kMaximumExecu
         k_flat[r]    = k[r].view({(kCfg.kv_size / ec().device_count), T});
         v_flat[r]    = v[r].view({(kCfg.kv_size / ec().device_count), T});
     }
-    if (normalized_input == nullptr) for_each_rank(execution, [&](int rank) {
-        const auto r = static_cast<std::size_t>(rank);
-        ops::rmsnorm(x[r], *w[r]->input_norm, kCfg.rms_eps, true, h[r], stream_for(rank));
-    });
+    std::array<Tensor, kMaximumExecutionDevices> input_norms{};
+    std::optional<ops::AttnInputNormHandoff> handoff;
+    if (published_input) {
+        for (int rank = 0; rank < ec().device_count; ++rank) {
+            input_norms[rank] = *w[rank]->input_norm;
+        }
+        handoff.emplace(ops::AttnInputNormHandoff{
+            active(x),
+            ops::ReplicatedRmsNorm{active(input_norms), active(h), kCfg.rms_eps, true},
+            tp_[0].events});
+    } else if (normalized_input == nullptr) {
+        for_each_rank(execution, [&](int rank) {
+            const auto r = static_cast<std::size_t>(rank);
+            ops::rmsnorm(x[r], *w[r]->input_norm, kCfg.rms_eps, true, h[r], stream_for(rank));
+        });
+    }
     Variant::attention_projection(active(h), active(rank_map([&](int rank) { return w[rank]->projection; })), active(q_flat), active(gate_flat), active(k_flat),
-                                  active(v_flat), ph, active(ws), execution);
+                                  active(v_flat), ph, active(ws), execution,
+                                  handoff ? &*handoff : nullptr);
 
     std::array<Tensor, kMaximumExecutionDevices> qn;
     std::array<Tensor, kMaximumExecutionDevices> kn;
@@ -2068,7 +2082,7 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
     auto input_norm_scopes = workspace_scopes();
     std::array<Tensor, kMaximumExecutionDevices> rope_images{};
 #ifdef NINFER_VOLTA_BUILD
-    if (phase == Phase::Verify && ec().device_count == 4 &&
+    if (phase == Phase::Verify && (ec().device_count == 4 || ec().device_count == 2) &&
         (x[0].ne[1] <= 6 || (sink != nullptr && x[0].ne[1] == 8)) &&
         active_sequence_batch_ != 0 && kCfg.rotary_dim == 64 &&
         rope_frequency_[0].inv_frequency == nullptr && ec().dev[0]->sm() == 70) {
@@ -2171,12 +2185,16 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
         const bool next_gdn_fp16 = !project_residual && prepare_fp16_gdn_input &&
             layer + 1 < kCfg.n_layers &&
             !ModelConfig::is_full(layer + 1);
-        // A feature tap has to observe the completed residual before the next GDN layer.
+        const bool next_attn_fp16 = !project_residual && handoff_norm && phase == Phase::Verify &&
+            layer + 1 < kCfg.n_layers && ModelConfig::is_full(layer + 1) &&
+            ec().device_count == 2 && tp_[0].events->packet_storage(0) &&
+            next_input[0].dtype == DType::FP16;
+        // A feature tap has to observe the completed residual before the next layer.
         const bool capture_feature = sink && std::ranges::find(sink->layers, layer) != sink->layers.end();
         const ops::ReplicatedRmsNorm next_norm{
             active(next_weights), active(next_input), kCfg.rms_eps, true, residual_image, false,
             next_gdn_fp16 ? active(gdn_fp16_input) : std::span<const Tensor>{},
-            fuse_gdn_input && next_gdn_fp16 && !capture_feature};
+            fuse_gdn_input && (next_gdn_fp16 || next_attn_fp16) && !capture_feature};
         // Projection changes the completed BF16 residual. The following layer must normalize
         // those projected bytes, so the collective cannot publish its input norm here.
         const auto* next_input_norm = handoff_norm && !project_residual && layer + 1 < kCfg.n_layers
@@ -2197,7 +2215,8 @@ void TextContext::run_layers_tp2(std::array<Tensor, kMaximumExecutionDevices>& x
                 nvtx::Category::Attention, layer);
             {
                 auto scopes = workspace_scopes();
-                attn_mix_tp2(weights, x, index, phase, staging, norm_output, input, rope_images);
+                attn_mix_tp2(weights, x, index, phase, staging, norm_output, input, rope_images,
+                             has_published_gdn_input);
             }
             {
                 auto scopes = workspace_scopes();
@@ -2937,7 +2956,8 @@ void TextContext::mtp_forward_tail_tp2(std::array<Tensor, kMaximumExecutionDevic
             ops::speculative_select_accepted_hidden(x_rows, accepted[rank], tail_x[rank], stream);
             ops::speculative_select_accepted_hidden(
                 attention_rows_view, accepted[rank], tail_attention[rank], stream);
-            tail_staging[rank] = staging[rank].slice(1, 0, tail_columns * ec().device_count);
+            tail_staging[rank] = staging[rank].slice(
+                1, 0, tail_columns * (ec().device_count == 4 ? 4 : 1));
         });
     }
 

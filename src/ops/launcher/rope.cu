@@ -264,8 +264,9 @@ void qk_rmsnorm_rope_tp4_launch(const Tensor& q, const Tensor& k, const Tensor& 
                                const Tensor& k_weight, float eps, const Tensor& positions,
                                float theta, const Tensor& image, Tensor& q_out, Tensor& k_out,
                                cudaStream_t stream) {
-    const auto launch = [&]<bool ReuseImage>() {
-        qk_rmsnorm_rope_tp4_kernel<ReuseImage><<<positions.ne[0] * 7, 32, 0, stream>>>(
+    const auto launch = [&]<bool ReuseImage, int QHeads, int KHeads>() {
+        qk_rmsnorm_rope_tp4_kernel<ReuseImage, QHeads, KHeads>
+            <<<positions.ne[0] * (QHeads + KHeads), 32, 0, stream>>>(
             static_cast<const __nv_bfloat162*>(q.data), static_cast<const __nv_bfloat162*>(k.data),
             static_cast<const __nv_bfloat162*>(q_weight.data),
             static_cast<const __nv_bfloat162*>(k_weight.data),
@@ -273,8 +274,12 @@ void qk_rmsnorm_rope_tp4_launch(const Tensor& q, const Tensor& k, const Tensor& 
             static_cast<const float2*>(image.data), static_cast<__nv_bfloat162*>(q_out.data),
             static_cast<__nv_bfloat162*>(k_out.data));
     };
-    if (image.data) { launch.template operator()<true>(); }
-    else { launch.template operator()<false>(); }
+    const auto dispatch = [&]<int QHeads, int KHeads>() {
+        if (image.data) { launch.template operator()<true, QHeads, KHeads>(); }
+        else { launch.template operator()<false, QHeads, KHeads>(); }
+    };
+    if (q.ne[1] == 12 && k.ne[1] == 2) { dispatch.template operator()<12, 2>(); }
+    else { dispatch.template operator()<6, 1>(); }
     CUDA_CHECK(cudaGetLastError());
 }
 #endif

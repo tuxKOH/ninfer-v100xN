@@ -98,7 +98,11 @@ void verify_plans(const Reader& reader, int tp) {
             if (name.starts_with("dflash/")) { ++resident.at(placement.device); }
             require(!name.starts_with("mtp/"), "DFlash/ordinary startup made MTP resident");
         }
-        require(resident == (enabled ? std::array{66, 0, 0, 0} : std::array{0, 0, 0, 0}),
+        const std::array<int, 4> expected_resident = !enabled ? std::array{0, 0, 0, 0}
+            : tp == 4 ? std::array{66, 10, 10, 10}
+            : plan.bindings.dflash.tp2_sharded ? std::array{66, 11, 0, 0}
+            : std::array{66, 0, 0, 0};
+        require(resident == expected_resident,
                 "DFlash2 startup materialization did not follow selected capability");
         for (const auto& layer : plan.bindings.dflash.layers) {
             const auto& qkv = std::get<TensorDescriptor>(binder.descriptor(layer.query_key_value));

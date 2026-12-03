@@ -339,7 +339,7 @@ void Variant::attention_projection(std::span<const Tensor>,
                                    std::span<const Tensor>, std::span<const Tensor>,
                                    std::span<const Tensor>, std::span<const Tensor>,
                                    qwen3_6::TextPhase, std::span<WorkspaceArena* const>,
-                                   const ExecutionContext&) {
+                                   const ExecutionContext&, const ops::AttnInputNormHandoff*) {
     reject_tensor_parallel("attention_projection");
 }
 

@@ -21,35 +21,36 @@ namespace {
 constexpr int kControlHeads = 12;
 constexpr int kHidden = 5120;
 
-Weight control_weight(const DeviceBuffer& storage) {
+Weight control_weight(const DeviceBuffer& storage, int heads = kControlHeads) {
     Weight weight{};
     weight.qtype = QType::BF16_CTRL;
     weight.layout = QuantLayout::Contiguous;
     weight.payload = weight.qdata = storage.p;
     weight.payload_bytes = storage.bytes;
     weight.ndim = 2;
-    weight.n = weight.shape[0] = weight.padded_shape[0] = 2 * kControlHeads;
+    weight.n = weight.shape[0] = weight.padded_shape[0] = 2 * heads;
     weight.k = weight.shape[1] = weight.padded_shape[1] = kHidden;
     return weight;
 }
 
 int check_control(const std::string& label, const std::vector<float>& activation,
                   const std::vector<float>& weight, const std::vector<float>& logs,
-                  const std::vector<float>& bias, const DeviceBuffer& g, const DeviceBuffer& beta) {
+                  const std::vector<float>& bias, const DeviceBuffer& g, const DeviceBuffer& beta,
+                  int heads = kControlHeads) {
     const auto tokens = activation.size() / kHidden;
-    std::vector<double> reference_g(kControlHeads * tokens), reference_beta(kControlHeads * tokens);
+    std::vector<double> reference_g(heads * tokens), reference_beta(heads * tokens);
     for (std::size_t token = 0; token < tokens; ++token) {
-        for (int head = 0; head < kControlHeads; ++head) {
+        for (int head = 0; head < heads; ++head) {
             double a = 0, b = 0;
             for (int k = 0; k < kHidden; ++k) {
                 const double value = activation[token * kHidden + k];
                 a += value * weight[head * kHidden + k];
-                b += value * weight[(kControlHeads + head) * kHidden + k];
+                b += value * weight[(heads + head) * kHidden + k];
             }
             const double v = a + bias[head];
-            reference_g[token * kControlHeads + head] =
+            reference_g[token * heads + head] =
                 -std::exp(double(logs[head])) * (std::max(v, 0.0) + std::log1p(std::exp(-std::abs(v))));
-            reference_beta[token * kControlHeads + head] = 1 / (1 + std::exp(-b));
+            reference_beta[token * heads + head] = 1 / (1 + std::exp(-b));
         }
     }
     const ReductionCriterion criterion{1.4e-6, 5e-7, 2.5e-6};
@@ -235,10 +236,12 @@ int run_projection(const ExecutionContext& ec, QType type, int tokens, bool prep
 // projection/convolution/SiLU formula. The record Op exposes a BF16 projection consumed by
 // convolution, so that named boundary is rounded in the oracle. The composed snapshot route
 // is an additional exact regression check, including the read-only source-state contract.
+template <int Ranks = 4>
 int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
                const ops::PeerEvents* published = nullptr) {
-    constexpr int hidden = 5120, channels = 2560, query_rows = 512, value_rows = 1536;
-    constexpr int down_input_rows = 1536;
+    constexpr int hidden = 5120, channels = 10240 / Ranks, query_rows = 2048 / Ranks, value_rows = 6144 / Ranks;
+    constexpr int down_input_rows = 6144 / Ranks;
+    constexpr int control_heads = 48 / Ranks;
     constexpr float norm_eps = 1e-6F;
     const int columns = tokens * batch;
     const int slots = columns + batch + 3;
@@ -247,43 +250,43 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
         initial_slots[row] = 2 + row;
         snapshot_slots[row] = 2 + batch + row * tokens;
     }
-    std::array<std::unique_ptr<DevicePackedWeight>, 4> weights;
-    std::array<DeviceBuffer, 4> dx, dc, ds, snapshot_state, di, db, dv, images;
-    std::array<Tensor, 4> record_input;
-    const bool test_fp16_image = fast && (tokens == 5 || tokens == 8) &&
+    std::array<std::unique_ptr<DevicePackedWeight>, Ranks> weights;
+    std::array<DeviceBuffer, Ranks> dx, dc, ds, snapshot_state, di, db, dv, images;
+    std::array<Tensor, Ranks> record_input;
+    const bool test_fp16_image = fast && (tokens == 5 || tokens == 6 || tokens == 8) &&
                                  batch == 1 && ec.dev[0]->sm() == 70;
-    std::array<std::unique_ptr<WorkspaceArena>, 4> arenas;
-    std::array<std::unique_ptr<GuardedBf16Tensor>, 4> record, q, k, v, z, sq, sk, sv, sz;
-    std::array<Tensor, 4> x, conv, state, snapshot, initial, base, valid, rec, query, key,
+    std::array<std::unique_ptr<WorkspaceArena>, Ranks> arenas;
+    std::array<std::unique_ptr<GuardedBf16Tensor>, Ranks> record, q, k, v, z, sq, sk, sv, sz;
+    std::array<Tensor, Ranks> x, conv, state, snapshot, initial, base, valid, rec, query, key,
         value, gate, snapshot_query, snapshot_key, snapshot_value, snapshot_gate;
-    std::array<Weight, 4> w;
-    std::array<WorkspaceArena*, 4> ws;
-    std::array<std::vector<float>, 4> activation, conv_host, state_host;
+    std::array<Weight, Ranks> w;
+    std::array<WorkspaceArena*, Ranks> ws;
+    std::array<std::vector<float>, Ranks> activation, conv_host, state_host;
     struct PublishedRank {
         std::unique_ptr<DevicePackedWeight> down_weight;
         DeviceBuffer zero, residual, staging, gamma, normalized;
         DeviceBuffer control, log, bias, g, beta;
         std::vector<float> control_host, log_host, bias_host;
     };
-    std::array<PublishedRank, 4> handoff_rank;
-    std::array<Tensor, 4> zero, residual, staging, gamma, normalized;
-    std::array<Weight, 4> down_weight;
-    std::array<ops::GdnRecordControl, 4> controls;
-    std::array<std::vector<std::int32_t>, 4> valid_count;
+    std::array<PublishedRank, Ranks> handoff_rank;
+    std::array<Tensor, Ranks> zero, residual, staging, gamma, normalized;
+    std::array<Weight, Ranks> down_weight;
+    std::array<ops::GdnRecordControl, Ranks> controls;
+    std::array<std::vector<std::int32_t>, Ranks> valid_count;
     const auto bytes = std::max({
         ops::gdn_input_proj_conv_record_column_parallel_workspace_capacity_bytes(
-            QType::NVFP4, ops::LinearPolicy::A16Only, batch, tokens, tokens, 4),
+            QType::NVFP4, ops::LinearPolicy::A16Only, batch, tokens, tokens, Ranks),
         ops::gdn_input_proj_conv_snapshot_column_parallel_workspace_capacity_bytes(
-            QType::NVFP4, ops::LinearPolicy::A16Only, batch, tokens, tokens, 4),
+            QType::NVFP4, ops::LinearPolicy::A16Only, batch, tokens, tokens, Ranks),
         published ? ops::linear_add_workspace_capacity_bytes(QType::NVFP4, hidden, down_input_rows,
             ops::LinearPolicy::A16Only, tokens, tokens) : 0U});
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < Ranks; ++r) {
         CUDA_CHECK(cudaSetDevice(ec.dev[r]->device));
         quantized_weight::PatternedWeightOptions options;
         options.weight_scale_divisor = .125F;
         options.input_scale_divisor = 3.5F;
         weights[r] = std::make_unique<DevicePackedWeight>(quantized_weight::make_patterned_weight(
-            QType::NVFP4, 4096, hidden, 2211U + r, options), true);
+            QType::NVFP4, 16384 / Ranks, hidden, 2211U + r, options), true);
         activation[r] = make_bf16_activation(hidden, columns, 2221U + r);
         conv_host[r].resize(channels * 4);
         state_host[r].resize(channels * 3 * slots);
@@ -350,7 +353,7 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
             down_weight[r].volta_fp32_scale = true;
             rank.zero = to_device_bf16(std::vector<float>(down_input_rows * tokens));
             rank.residual = to_device_bf16(make_bf16_activation(hidden, tokens, 2321U));
-            rank.staging = DeviceBuffer(4 * columns * hidden * sizeof(std::uint16_t));
+            rank.staging = DeviceBuffer((Ranks == 4 ? 4 : 1) * columns * hidden * sizeof(std::uint16_t));
             std::vector<float> norm_weight(hidden);
             fill_uniform(norm_weight, 2331U, -.75F, .75F);
             round_to_bf16(norm_weight);
@@ -358,24 +361,24 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
             rank.normalized = DeviceBuffer(columns * hidden * sizeof(std::uint16_t));
             zero[r] = Tensor(rank.zero.p, DType::BF16, {down_input_rows, tokens});
             residual[r] = Tensor(rank.residual.p, DType::BF16, {hidden, tokens});
-            staging[r] = Tensor(rank.staging.p, DType::BF16, {hidden, tokens, 4});
+            staging[r] = Tensor(rank.staging.p, DType::BF16, {hidden, tokens, Ranks == 4 ? 4 : 1});
             gamma[r] = Tensor(rank.gamma.p, DType::BF16, {hidden});
             normalized[r] = Tensor(rank.normalized.p, DType::BF16, {hidden, tokens});
-            rank.control_host = make_bf16_activation(hidden, 2 * kControlHeads, 2341U + r);
-            rank.log_host.resize(kControlHeads);
-            rank.bias_host.resize(kControlHeads);
+            rank.control_host = make_bf16_activation(hidden, 2 * control_heads, 2341U + r);
+            rank.log_host.resize(control_heads);
+            rank.bias_host.resize(control_heads);
             fill_uniform(rank.log_host, 2351U + r, -2.0F, 1.0F);
             fill_uniform(rank.bias_host, 2361U + r, -1.0F, 1.0F);
             rank.control = to_device_bf16(rank.control_host);
             rank.log = to_device(rank.log_host);
             rank.bias = to_device(rank.bias_host);
-            rank.g = DeviceBuffer(kControlHeads * tokens * sizeof(float));
-            rank.beta = DeviceBuffer(kControlHeads * tokens * sizeof(float));
-            controls[r] = {control_weight(rank.control),
-                           Tensor(rank.log.p, DType::FP32, {kControlHeads}),
-                           Tensor(rank.bias.p, DType::FP32, {kControlHeads}),
-                           Tensor(rank.g.p, DType::FP32, {kControlHeads, tokens}),
-                           Tensor(rank.beta.p, DType::FP32, {kControlHeads, tokens})};
+            rank.g = DeviceBuffer(control_heads * tokens * sizeof(float));
+            rank.beta = DeviceBuffer(control_heads * tokens * sizeof(float));
+            controls[r] = {control_weight(rank.control, control_heads),
+                           Tensor(rank.log.p, DType::FP32, {control_heads}),
+                           Tensor(rank.bias.p, DType::FP32, {control_heads}),
+                           Tensor(rank.g.p, DType::FP32, {control_heads, tokens}),
+                           Tensor(rank.beta.p, DType::FP32, {control_heads, tokens})};
             CUDA_CHECK(cudaDeviceSynchronize());
             ops::rmsnorm(residual[r], gamma[r], norm_eps, true, x[r], ec.dev[r]->stream);
             ec.dev[r]->synchronize();
@@ -391,7 +394,8 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
     if (published) {
         const ops::ReplicatedRmsNorm norm{.weight = gamma, .output = normalized, .eps = norm_eps,
             .unit_offset = true, .fp16_image = record_input, .defer_to_projection = true};
-        const ops::GdnInputNormHandoff handoff{residual, norm, *published, controls};
+        const ops::GdnInputNormHandoff handoff{residual, norm, *published,
+            tokens == 5 ? std::span<const ops::GdnRecordControl>(controls) : std::span<const ops::GdnRecordControl>{}};
         ops::linear_add_row_parallel(zero, down_weight, residual, staging,
                                      ops::LinearPolicy::A16Only, ws, ec, *published, &norm);
         run(&handoff);
@@ -402,17 +406,17 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
         base, snapshot_query, snapshot_key, snapshot_value, snapshot_gate,
         ops::LinearPolicy::A16Only, ws, ec);
     int failures = 0;
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < Ranks; ++r) {
         CUDA_CHECK(cudaSetDevice(ec.dev[r]->device));
         ec.dev[r]->synchronize();
-        const std::string label = "TP4 GDN record rank=" + std::to_string(r) +
+        const std::string label = "TP" + std::to_string(Ranks) + " GDN record rank=" + std::to_string(r) +
             " T=" + std::to_string(tokens) + " B=" + std::to_string(batch) + " fast=" + std::to_string(fast);
         if (published) {
             const auto& rank = handoff_rank[r];
             failures += verify_exact(label.c_str(),
                 from_device<std::uint16_t>(rank.normalized, hidden * tokens), bf16_bits(activation[r]));
-            failures += check_control(label + " published", activation[r], rank.control_host,
-                                      rank.log_host, rank.bias_host, rank.g, rank.beta);
+            if (tokens == 5) failures += check_control(label + " published", activation[r], rank.control_host,
+                                      rank.log_host, rank.bias_host, rank.g, rank.beta, control_heads);
         }
         const ReductionCriterion criterion{3.15e-3, 4.0e-3, 3.2e-3};
         const auto record_values = record[r]->values();
@@ -502,21 +506,130 @@ int run_record(const ExecutionContext& ec, int tokens, bool fast, int batch = 1,
     }
     return failures;
 }
+// The represented norm image is public FP16; the independent projection oracle
+// decodes original NVFP4 codes/scales, while the norm itself is checked in FP64.
+int run_attention_published_tp2(const ExecutionContext& ec, const ops::PeerEvents& events,
+                                int tokens) {
+    constexpr int hidden = 5120, down_k = 3072;
+    constexpr float eps = 1e-6F;
+    struct Rank {
+        std::unique_ptr<DevicePackedWeight> down, projection;
+        DeviceBuffer zero, residual, staging, gamma, image;
+        std::array<std::unique_ptr<GuardedBf16Tensor>, 4> output;
+        std::vector<float> residual_host, gamma_host;
+        std::unique_ptr<WorkspaceArena> workspace;
+    };
+    std::array<Rank, 2> storage;
+    std::array<Tensor, 2> zero, residual, staging, gamma, image, q, gate, k, v;
+    std::array<Weight, 2> down, projection;
+    std::array<WorkspaceArena*, 2> work;
+    const auto bytes = std::max(
+        ops::linear_add_workspace_capacity_bytes(QType::NVFP4, hidden, down_k,
+            ops::LinearPolicy::A16Only, tokens, tokens),
+        ops::attn_input_proj_column_parallel_workspace_capacity_bytes(QType::NVFP4,
+            ops::LinearPolicy::A16Only, tokens, tokens, 2));
+    for (int rank = 0; rank < 2; ++rank) {
+        CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
+        auto& r = storage[rank];
+        quantized_weight::PatternedWeightOptions options;
+        options.weight_scale_divisor = .125F;
+        options.input_scale_divisor = 3.5F;
+        r.down = std::make_unique<DevicePackedWeight>(quantized_weight::make_patterned_weight(
+            QType::NVFP4, hidden, down_k, 2501U + rank, options), true);
+        r.projection = std::make_unique<DevicePackedWeight>(quantized_weight::make_patterned_weight(
+            QType::NVFP4, 7168, hidden, 2511U + rank, options), true);
+        down[rank] = r.down->view(); down[rank].volta_fp32_scale = true;
+        projection[rank] = r.projection->view(); projection[rank].volta_fp32_scale = true;
+        r.residual_host = make_bf16_activation(hidden, tokens, 2521U);
+        r.gamma_host.resize(hidden);
+        fill_uniform(r.gamma_host, 2531U, -.75F, .75F); round_to_bf16(r.gamma_host);
+        r.zero = to_device_bf16(std::vector<float>(down_k * tokens));
+        r.residual = to_device_bf16(r.residual_host);
+        r.gamma = to_device_bf16(r.gamma_host);
+        r.staging = DeviceBuffer(2ULL * hidden * tokens);
+        r.image = DeviceBuffer(2ULL * hidden * tokens);
+        zero[rank] = Tensor(r.zero.p, DType::BF16, {down_k, tokens});
+        residual[rank] = Tensor(r.residual.p, DType::BF16, {hidden, tokens});
+        staging[rank] = Tensor(r.staging.p, DType::BF16, {hidden, tokens});
+        gamma[rank] = Tensor(r.gamma.p, DType::BF16, {hidden});
+        image[rank] = Tensor(r.image.p, DType::FP16, {hidden, tokens});
+        for (int i = 0; i < 4; ++i) {
+            r.output[i] = std::make_unique<GuardedBf16Tensor>(i < 2 ? 3072 : 512, tokens);
+        }
+        q[rank] = r.output[0]->tensor(); gate[rank] = r.output[1]->tensor();
+        k[rank] = r.output[2]->tensor(); v[rank] = r.output[3]->tensor();
+        r.workspace = std::make_unique<WorkspaceArena>(std::max<std::size_t>(bytes, 256));
+        work[rank] = r.workspace.get();
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+    const ops::ReplicatedRmsNorm norm{.weight = gamma, .output = image,
+        .eps = eps, .unit_offset = true, .defer_to_projection = true};
+    const ops::AttnInputNormHandoff handoff{residual, norm, &events};
+    ops::linear_add_row_parallel(zero, down, residual, staging,
+        ops::LinearPolicy::A16Only, work, ec, events, &norm);
+    ops::attn_input_proj_column_parallel(image, projection, q, gate, k, v,
+        ops::LinearPolicy::A16Only, work, ec, &handoff);
+    int failures = 0;
+    for (int rank = 0; rank < 2; ++rank) {
+        CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device)); ec.dev[rank]->synchronize();
+        auto& r = storage[rank];
+        const auto bits = from_device<std::uint16_t>(r.image, hidden * tokens);
+        std::vector<float> input(bits.size());
+        std::vector<double> actual(bits.size()), expected(bits.size());
+        for (int token = 0; token < tokens; ++token) {
+            double ss = 0;
+            for (int row = 0; row < hidden; ++row) {
+                const double x = r.residual_host[token * hidden + row]; ss += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(ss / hidden + double(eps));
+            for (int row = 0; row < hidden; ++row) {
+                const auto i = token * hidden + row;
+                input[i] = quantized_weight::detail::f16_to_f32(bits[i]); actual[i] = input[i];
+                expected[i] = r.residual_host[i] * inv * (1.0 + r.gamma_host[row]);
+            }
+        }
+        const auto label = "TP2 published attention T=" + std::to_string(tokens);
+        failures += compare(label + " norm FP64", actual, expected, {1.85e-3, 1e-5, 1.0 / 256});
+        for (const auto section : {std::array{0, 3072, 0}, std::array{3584, 3072, 1},
+                                   std::array{3072, 512, 2}, std::array{6656, 512, 3}}) {
+            auto& output = *r.output[section[2]];
+            failures += compare(label, gather_rows(output.values(), section[1], 0, section[1], tokens),
+                projection_oracle(r.projection->host, section[0], section[1], input, hidden, tokens),
+                {1.0 / 256, 1.0 / 256, 2.0 / 256});
+            failures += output.verify_guards(label);
+            failures += output.verify_fully_written(label);
+        }
+        failures += r.projection->verify_preserved(label);
+    }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const bool nvfp4_decode = argc == 2 && std::string_view(argv[1]) == "--nvfp4-decode";
+    const bool tp2_published = argc == 2 && std::string_view(argv[1]) == "--tp2-published";
     const bool controls_only = argc == 2 && std::string_view(argv[1]) == "--controls-only";
     const bool gdn_decode = argc == 2 && std::string_view(argv[1]) == "--gdn-decode";
-    if (argc != 1 && !nvfp4_decode && !controls_only && !gdn_decode) { return 2; }
+    if (argc != 1 && !nvfp4_decode && !controls_only && !gdn_decode && !tp2_published) { return 2; }
     int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess || count < 4) {
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count < (tp2_published ? 2 : 4)) {
         std::cout << "SKIP: four CUDA devices required\n";
         return 77;
     }
     try {
-        ExecutionContext ec({0, 1, 2, 3});
+        ExecutionContext ec(tp2_published ? std::vector<int>{0, 1} : std::vector<int>{0, 1, 2, 3});
         int failures = 0;
+        if (tp2_published) {
+            if (!ops::enable_peer_access(ec)) return 77;
+            const ops::PeerEvents events(ec, true);
+            for (int tokens : {5, 6, 8}) {
+                failures += run_record<2>(ec, tokens, true, 1, &events);
+                failures += run_attention_published_tp2(ec, events, tokens);
+            }
+            std::cout << (failures ? "FAIL" : "OK") << " TP2 published GDN FP64/state checks\n";
+            return failures ? 1 : 0;
+        }
         if (gdn_decode) {
             for (bool fast : {false, true}) {
                 for (int tokens : {1, 2, 4, 5, 6, 8}) {

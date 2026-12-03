@@ -34,6 +34,13 @@ void nvfp4_gdn_input_sm70_published_record_launch(
     const Tensor& residual, const Tensor& norm_weight, const Tensor& normalized,
     void* mailbox, std::size_t channel_bytes, float eps, int rank, cudaStream_t stream,
     const GdnRecordControl* control);
+void nvfp4_gdn_input_sm70_published_record_tp2_launch(
+    const Tensor& x, const Weight& weight, const Tensor& conv_weight, const Tensor& state,
+    const Tensor& valid_columns, const Tensor& initial_slots, const Tensor& record,
+    const Tensor& query, const Tensor& key, const Tensor& value, const Tensor& z,
+    const Tensor& residual, const Tensor& norm_weight, const Tensor& normalized,
+    void* mailbox, std::size_t channel_bytes, float eps, cudaStream_t stream,
+    const GdnRecordControl* control);
 #endif
 
 void nvfp4_gdn_input_decode_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,

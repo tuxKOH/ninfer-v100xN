@@ -603,7 +603,8 @@ int exercise_long_attention(const char* artifact, ninfer::SpeculativeOptions pro
                 resumed.generated_token_ids.size() == 1 &&
                 resumed.generated_token_ids.front() == captured.back().generated_token_ids.back(),
                 "long attention committed frontier did not resume exactly");
-        if (fast_decode && v100x2_test::tp() == 4 && profile.draft_tokens == 4) {
+        if (fast_decode && (v100x2_test::tp() == 2 || v100x2_test::tp() == 4) &&
+            profile.draft_tokens == 4) {
             const auto& output = captured[0].generated_token_ids;
             bool truncated = false;
             for (std::size_t i = 1; i + 1 < output.size() && !truncated; ++i) {
@@ -618,7 +619,7 @@ int exercise_long_attention(const char* artifact, ninfer::SpeculativeOptions pro
                         stopped.generated_token_ids.size() == i + 1 &&
                         std::equal(stopped.generated_token_ids.begin(),
                                    stopped.generated_token_ids.end(), output.begin()),
-                        "candidate fold stop changed the committed token prefix");
+                        "MTP stop changed the committed token prefix");
                 const auto& stats = stopped.speculative;
                 truncated = stats.rounds + stats.fallback_steps + stats.accepted_tokens > i;
                 if (truncated) {
@@ -627,10 +628,10 @@ int exercise_long_attention(const char* artifact, ninfer::SpeculativeOptions pro
                     const auto restored = engine.generate(engine.prepare_tokens(stop_frontier), request);
                     require(restored.reused_prompt_tokens == stop_frontier.size() &&
                             restored.generated_token_ids == Tokens{output[i]},
-                            "candidate fold partial commit resumed from the wrong state");
+                            "MTP partial commit resumed from the wrong state");
                 }
             }
-            require(truncated, "candidate fold stop did not exercise a partial commit");
+            require(truncated, "MTP stop did not exercise a partial commit");
 
             const auto short_prompt = prompts(engine)[1];
             const auto clean = generate(engine, short_prompt, 12);
@@ -641,10 +642,11 @@ int exercise_long_attention(const char* artifact, ninfer::SpeculativeOptions pro
             const auto cancelled = engine.generate(engine.prepare_tokens(short_prompt),
                                                     request_options(512), nullptr, cancel);
             require(cancelled.finish_reason == ninfer::FinishReason::Cancelled &&
-                    cancelled.speculative.rounds >= 1, "candidate fold cancellation did not reach decode");
+                    cancelled.speculative.rounds >= 1, "MTP cancellation did not reach decode");
             const auto restarted = generate(engine, short_prompt, 12);
             compare_rounds(clean, restarted);
-            std::cout << "TP4 MTP candidate fold partial commit, cancellation, and restart PASS\n";
+            std::cout << "TP" << v100x2_test::tp()
+                      << " MTP partial commit, cancellation, and restart PASS\n";
         }
         require((engine.memory_summary().cuda_graph_node_count > 0) == graphs,
                 "long attention graph admission differs from the selected route");
