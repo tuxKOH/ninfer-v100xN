@@ -43,7 +43,7 @@ services:
       - ${NINFER_DEVICES:-0,1}
       # 上下文长度
       - --max-context
-      - ${NINFER_MAX_CONTEXT:-180000}
+      - ${NINFER_MAX_CONTEXT:-262144}
       # kv缓存量化
       - --kv-dtype
       - ${NINFER_KV_DTYPE:-int8}
@@ -64,10 +64,10 @@ services:
       - ${NINFER_SPEC:-mtp}
       - --draft-tokens
       - ${NINFER_DRAFT_TOKENS:-4}
-      # 可选加速配置；取消注释启用，可能改变 logits 与草稿接受率。
-      # - --lm-head-draft
-      # - --volta-long-attention
-      # - --volta-fast-decode
+      # 加速配置默认开启，可能改变 logits 与草稿接受率；关闭时注释对应行。
+      - --lm-head-draft
+      - --volta-long-attention
+      - --volta-fast-decode
       # 输出 token 硬上限；0 不限制
       - --max-output-tokens
       - ${NINFER_MAX_OUTPUT_TOKENS:-0}

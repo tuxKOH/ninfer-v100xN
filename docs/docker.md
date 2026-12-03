@@ -51,10 +51,12 @@ docker compose -f docker-compose-headless.yml logs -f
 ```
 
 使用前先载入上述成品镜像，或运行 `docker build -t ninfer-v100:0.3.0 .`。
-默认 TP2、180000 上下文、INT8 KV、MTP4、一个活动请求，API 映射到宿主机 8080。
+默认 TP2、262144（256K）总上下文、INT8 KV、MTP4、一个活动请求，API 映射到宿主机 8080。
 TP4 时在 `.env` 中设置 `NINFER_TP=4` 和 `NINFER_DEVICES=0,1,2,3`。
 `NINFER_API_KEY` 留空时不启用认证；设置后健康检查也会携带该密钥。
-其他常用参数见 `.env.example`；可选加速与视觉开关在 Compose 的 `command` 中启用。
+`--lm-head-draft`、`--volta-long-attention` 和 `--volta-fast-decode` 默认开启，
+可能改变 logits、草稿接受率和输出；关闭时注释 Compose `command` 中对应行。
+其他常用参数见 `.env.example`；视觉开关在 Compose 的 `command` 中启用。
 此配置直接运行 `ninfer-serve`，不会下载模型或读取 TUI 配置。
 
 ## 启动
