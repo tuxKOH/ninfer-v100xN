@@ -448,6 +448,9 @@ ninfer_add_op_test(ninfer_mtp_split_test
 ninfer_add_op_test(ninfer_gqa_attention_test
   SOURCES ops/test_gqa_attention.cpp
   LIBRARIES ninfer_ops)
+add_test(NAME ninfer_gqa_attention_tp4_batch_regression
+  COMMAND ninfer_gqa_attention_test --tp4-batch-regression)
+set_tests_properties(ninfer_gqa_attention_tp4_batch_regression PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_add_op_test(ninfer_ram_kv_test
   SOURCES ops/test_ram_kv.cpp
   LIBRARIES ninfer_ops)

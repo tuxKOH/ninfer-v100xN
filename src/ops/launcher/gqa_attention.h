@@ -28,7 +28,8 @@ struct GqaSmallTInvocation {
 };
 
 std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
-                                          DType cache_dtype, GqaExecutionEnvelope envelope);
+                                          DType cache_dtype, GqaExecutionEnvelope envelope,
+                                          std::int32_t batch_size);
 
 inline bool gqa_attention_uses_wide_long_verify(std::int32_t q_heads, std::int32_t tokens,
                                                DType cache_dtype, GqaExecutionEnvelope envelope) {

@@ -103,6 +103,8 @@ def main() -> None:
     (destination / 'docker').mkdir()
     for file in ('entrypoint.py', 'Dockerfile.release'):
         shutil.copy2(repo / 'docker' / file, destination / 'docker' / file)
+    for file in ('docker-compose.yml', 'docker-compose-headless.yml', '.env.example'):
+        shutil.copy2(repo / file, destination / file)
     shutil.copytree(repo / 'third_party/licenses', destination / 'licenses/project-dependencies')
     # Distribution copyright files include the license and required attribution for system DSOs.
     missing_licenses = []
@@ -152,7 +154,8 @@ def main() -> None:
     manifest = {
         'version': args.version, 'platform': 'linux-x86_64', 'cuda': '12.8', 'sm': 70,
         'minimum_glibc': '.'.join(map(str, max(glibc_versions))),
-        'tested_distribution': 'Ubuntu 22.04', 'recommended_driver': '570 or newer',
+        'tested_distribution': platform.freedesktop_os_release().get('PRETTY_NAME', platform.system()),
+        'recommended_driver': '570 or newer',
         'weights_included': False, 'executables': executables,
         'bundled_libraries': sorted(libraries),
         'external_libraries': sorted(SYSTEM_LIBS),

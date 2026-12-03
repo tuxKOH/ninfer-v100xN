@@ -97,7 +97,7 @@ std::int32_t gqa_small_t_split_count(std::int32_t window, std::int32_t tokens, D
 
 template <typename Geometry>
 std::int32_t gqa_small_t_launch_capacity(GqaExecutionEnvelope envelope, std::int32_t tokens,
-                                         DType dtype, std::int32_t batch_size = 1) {
+                                         DType dtype, std::int32_t batch_size) {
     std::int32_t capacity = 0;
     const auto include    = [&](std::uint32_t window) {
         if (window < envelope.min_visible_keys || window > envelope.max_visible_keys) { return; }
@@ -406,15 +406,16 @@ PagedKVBatchLayerView single_row_batch_view(const PagedKVLayerView& cache) {
 } // namespace
 
 std::int32_t gqa_attention_split_capacity(std::int32_t q_heads, std::int32_t tokens,
-                                          DType cache_dtype, GqaExecutionEnvelope envelope) {
-    if (tokens < 1 || (tokens > 6 && !gqa_attention_uses_wide_long_verify(
+                                          DType cache_dtype, GqaExecutionEnvelope envelope,
+                                          std::int32_t batch_size) {
+    if (batch_size < 1 || tokens < 1 || (tokens > 6 && !gqa_attention_uses_wide_long_verify(
             q_heads, tokens, cache_dtype, envelope)) ||
         (cache_dtype != DType::BF16 && cache_dtype != DType::I8) ||
         envelope.min_visible_keys == 0 || envelope.min_visible_keys > envelope.max_visible_keys) {
         throw std::invalid_argument("gqa_attention split capacity: invalid profile");
     }
     return dispatch_gqa_geometry(q_heads, [&]<typename Geometry>() {
-        return gqa_small_t_launch_capacity<Geometry>(envelope, tokens, cache_dtype);
+        return gqa_small_t_launch_capacity<Geometry>(envelope, tokens, cache_dtype, batch_size);
     });
 }
 

@@ -2,6 +2,14 @@
 
 [English](README.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [详细测评](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## v0.3.1 · 四卡并发长注意力修复
+
+修复 v0.3.0 在 TP4 MTP 并发流式请求中启用 `--volta-long-attention` 时的非法显存访问
+（[#23](https://github.com/tuxKOH/ninfer-v100xN/issues/23)）。原发布二进制已在四张 V100
+上复现，修复版通过 186 个流式请求、Graph/eager 检查和专项内存检查。
+本版同时包含无头 Docker Compose 启动配置（[#22](https://github.com/tuxKOH/ninfer-v100xN/pull/22)）。
+[下载 v0.3.1](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.3.1) · [修复与验证](docs/tp4.md#concurrent-long-attention-memory-fix)
+
 ## v0.3.0 · QUASAR 四卡解码和启动器
 
 四张 NVLink V100-SXM2 16 GB 运行 QUASAR MTP4，无思考代码的 2K / 85K 单流实测

@@ -180,9 +180,10 @@ __host__ __device__ inline constexpr int gqa_volta_long_i8_splits(int window, in
 // Concurrent short-context TP4 already supplies independent request CTAs. Reuse
 // longer key panels instead of multiplying the single-request occupancy grid.
 // Like 1Cat's SM70 batch/context routing, this is selected by live batch geometry;
-// all keys and the original packed KV remain visible. Allocation may retain the
-// single-request upper bound. Host launch and live device selection use this
-// same rule, including Graph replay intervals spanning split-policy boundaries.
+// all keys and the original packed KV remain visible. Allocation, host launch
+// and live device selection use this same batch size and rule, including Graph
+// replay intervals spanning split-policy boundaries. The single-request short
+// cap is smaller than some concurrent profiles and cannot bound their storage.
 template <typename Geometry>
 __host__ __device__ inline constexpr int gqa_volta_grouped_i8_splits(
     int splits, int window, int tokens, int batch_size, bool long_attention) {

@@ -2,6 +2,15 @@
 
 [中文](README.zh-CN.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Detailed measurements](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## v0.3.1 · Concurrent TP4 long-attention fix
+
+Fixes the v0.3.0 illegal memory access with concurrent TP4 MTP streaming requests and
+`--volta-long-attention` ([#23](https://github.com/tuxKOH/ninfer-v100xN/issues/23)).
+The original release reproduces the fault on four V100s; the fix passes 186 streaming
+requests, Graph/eager checks and the focused memory sanitizer regression.
+Also includes headless Docker Compose startup ([#22](https://github.com/tuxKOH/ninfer-v100xN/pull/22)).
+[Download v0.3.1](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.3.1) · [Fix and validation](docs/tp4.md#concurrent-long-attention-memory-fix)
+
 ## v0.3.0 · QUASAR TP4 decode and launchers
 
 On four NVLink V100-SXM2 16 GB GPUs, QUASAR MTP4 reaches **409.78 / 326.23 tok/s**

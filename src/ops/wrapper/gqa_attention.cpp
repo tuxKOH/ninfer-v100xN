@@ -359,7 +359,7 @@ void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceA
         const std::int32_t count = std::min(kSmallTChunkTokens, q.ne[2] - begin);
         auto chunk_scope         = workspace.scope();
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[1], count, cache_dtype, envelope);
+            detail::gqa_attention_split_capacity(q.ne[1], count, cache_dtype, envelope, 1);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits);
         Tensor q_chunk          = q.slice(2, begin, count);
         Tensor position_chunk   = positions.slice(0, begin, count);
@@ -377,7 +377,7 @@ void launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
         const std::int32_t count = std::min(kSmallTChunkTokens, q.ne[2] - begin);
         auto chunk_scope         = workspace.scope();
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[1], count, cache.dtype, envelope);
+            detail::gqa_attention_split_capacity(q.ne[1], count, cache.dtype, envelope, q.ne[3]);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3],
                 detail::gqa_attention_small_t_accumulator_dtype(
@@ -498,7 +498,7 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType c
 
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q_heads, width, cache_dtype, envelope);
+            detail::gqa_attention_split_capacity(q_heads, width, cache_dtype, envelope, batch_size);
         WorkspaceLayoutBuilder layout;
         (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size,
             detail::gqa_attention_small_t_accumulator_dtype(
@@ -514,7 +514,7 @@ std::size_t gqa_attention_workspace_capacity_bytes(std::int32_t q_heads, DType c
                 q_heads, cache_dtype, short_envelope, batch_size, width) == DType::FP32) {
             WorkspaceLayoutBuilder short_layout;
             const auto short_splits = detail::gqa_attention_split_capacity(
-                q_heads, width, cache_dtype, short_envelope);
+                q_heads, width, cache_dtype, short_envelope, batch_size);
             (void)allocate_small_t_workspace(short_layout, q_heads, width, short_splits,
                                               batch_size, DType::FP32);
             maximum = std::max(maximum, short_layout.peak_bytes(1));
@@ -656,7 +656,7 @@ void gqa_attention_impl(const Tensor& q, const Tensor& k, const Tensor& v, const
     }
     if (route == detail::GqaAttentionRoute::SmallT) {
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[1], width, cache.dtype, envelope);
+            detail::gqa_attention_split_capacity(q.ne[1], width, cache.dtype, envelope, batch);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch,
                 detail::gqa_attention_small_t_accumulator_dtype(
@@ -773,7 +773,7 @@ void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
     }
     if (route == detail::GqaAttentionRoute::SmallT) {
         const std::int32_t splits =
-            detail::gqa_attention_split_capacity(q.ne[1], q.ne[2], cache.dtype, envelope);
+            detail::gqa_attention_split_capacity(q.ne[1], q.ne[2], cache.dtype, envelope, 1);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], q.ne[2], splits);
         detail::gqa_attention_cached_small_t_launch(q, positions, scale, cache, envelope,
                                                     partial.acc, partial.m, partial.l, out, stream);

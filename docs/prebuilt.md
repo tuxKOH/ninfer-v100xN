@@ -1,6 +1,6 @@
 # Linux V100 prebuilt package
 
-The v0.3.0 release provides Linux x86_64 / `sm_70` / CUDA 12.8 binaries for single-card
+The v0.3.1 release provides Linux x86_64 / `sm_70` / CUDA 12.8 binaries for single-card
 QUASAR text inference, V100 TP2 and QUASAR TP4 Text/MTP with 1–8 active requests.
 It includes the optional attention and decode profiles, QUASAR TP4 Vision and the
 WebUI, PyQt and terminal launchers, with the bundled ESP calibration for TP2/TP4 text.
@@ -9,7 +9,8 @@ Model weights, the NVIDIA driver, Python and Qt are separate downloads.
 Concurrent requests share the configured KV capacity; 180000 tokens admit only two
 85000-input / 512-output requests at a time. Additional requests queue.
 
-Use Ubuntu 22.04 or newer, or a compatible Linux distribution whose glibc meets the exact
+The v0.3.1 archive is built on Pop!_OS 24.04 and qualified on Ubuntu 24.04.
+Use Ubuntu 24.04 or newer, or a compatible Linux distribution whose glibc meets the exact
 `minimum_glibc` in `manifest.json`. A working NVIDIA driver is required; use driver 570 or newer
 for the CUDA 12.8 build. The separate native Linux TP4 host also passes real serving on
 driver 550.163.01 through CUDA minor-version compatibility; this is a measured configuration,
@@ -69,11 +70,11 @@ artifact rows. Target verification uses all 248,320 vocabulary rows. Generated I
 The two CUDA Graph runs produced the same 513 IDs as eager on the measured 85K input.
 GPQA and long-context retrieval quality remain unmeasured for this profile.
 
-To reproduce the v0.3.0 package after building with the private dependency prefix:
+To reproduce the v0.3.1 package after building with the private dependency prefix:
 
 ```bash
 .venv/bin/python3 tools/release/package_linux.py --build build-v100-tp4 \
-  --output dist --version 0.3.0 --dependency-prefix build/_deps/install
+  --output dist --version 0.3.1 --dependency-prefix build/_deps/install
 ```
 
 The packager checks transitive library resolution, glibc symbols, dependency license files and

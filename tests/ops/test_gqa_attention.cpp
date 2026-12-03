@@ -6,6 +6,7 @@
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -287,7 +288,8 @@ int verify_invalid_columns_zero(const std::string& label, std::span<const std::u
 }
 
 int run_batch_case(const Geometry& geometry, DType dtype, const BatchAttentionCase& test_case,
-                   bool volta_long_attention = false, bool verify_gate = false) {
+                   bool volta_long_attention = false, bool verify_gate = false,
+                   bool verify_graph = false) {
     const std::int32_t batch = static_cast<std::int32_t>(test_case.contexts.size());
     if (batch <= 0 || test_case.valid_columns.size() != static_cast<std::size_t>(batch) ||
         test_case.table_rows.size() != static_cast<std::size_t>(batch)) {
@@ -456,6 +458,55 @@ int run_batch_case(const Geometry& geometry, DType dtype, const BatchAttentionCa
 
         failures += verify_input(label + " gate unchanged", dgate, gate_bits);
     }
+    if (verify_graph) {
+        auto replay_envelope = envelope;
+        replay_envelope.min_visible_keys = 1;
+        const auto replay_bytes = ops::gqa_attention_workspace_capacity_bytes(
+            geometry.q_heads, dtype, replay_envelope, batch, test_case.width, test_case.width);
+        GuardedDeviceBuffer replay_buffer(std::max<std::size_t>(replay_bytes, 256));
+        WorkspaceArena replay_workspace(DeviceSpan{replay_buffer.data(), replay_buffer.bytes()});
+        // Guard initialization runs on the default stream. Complete it before
+        // this independent nonblocking stream starts using the scratch image.
+        cuda_synchronize();
+        cudaStream_t stream = nullptr;
+        cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "batch regression stream");
+        const auto invoke = [&](ops::GqaExecutionEnvelope current) {
+            replay_workspace.reset();
+            ops::gqa_attention(tq, tk, tv, tp, masked ? tvalid : Tensor{}, ttable_rows,
+                               kAttentionScale, cache.view(), current, replay_workspace, tout, stream);
+        };
+        invoke(replay_envelope);
+        cuda_synchronize(stream);
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "batch regression capture");
+        invoke(replay_envelope);
+        cuda_check(cudaStreamEndCapture(stream, &graph), "batch regression end capture");
+        cuda_check(cudaGraphInstantiate(&executable, graph, 0), "batch regression instantiate");
+        auto changed_query = q_bits;
+        for (auto& value : changed_query) { value ^= 0x8000u; }
+        for (const auto* query :
+             std::array<const std::vector<std::uint16_t>*, 2>{&q_bits, &changed_query}) {
+            cuda_check(cudaMemcpyAsync(dq.data(), query->data(),
+                query->size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream),
+                "batch regression query upload");
+            invoke(envelope);
+            cuda_synchronize(stream);
+            const auto eager = copy_from_guarded<std::uint16_t>(dout, q_bits.size());
+            cuda_check(cudaMemcpyAsync(dout.data(), output_canary.data(),
+                output_canary.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream),
+                "batch regression output reset");
+            cuda_check(cudaGraphLaunch(executable, stream), "batch regression replay");
+            cuda_synchronize(stream);
+            failures += verify_exact((label + " changed-query Graph/eager").c_str(),
+                copy_from_guarded<std::uint16_t>(dout, q_bits.size()), eager);
+        }
+        dq.copy_from_host(q_bits.data(), q_bits.size() * sizeof(std::uint16_t));
+        cuda_check(cudaGraphExecDestroy(executable), "batch regression executable destroy");
+        cuda_check(cudaGraphDestroy(graph), "batch regression graph destroy");
+        cuda_check(cudaStreamDestroy(stream), "batch regression stream destroy");
+        failures += replay_buffer.verify_guards((label + " graph workspace").c_str());
+    }
     failures += cache.verify(label, expected);
     failures += verify_input(label + " q unchanged", dq, q_bits);
     failures += verify_input(label + " k unchanged", dk, k_bits);
@@ -540,6 +591,27 @@ int run_batch_cases() {
                                 {7, 0, 5, 2, 6, 1, 4, 3},
                                 MappingPattern::Fragmented,
                                 506u}, true);
+#endif
+    return failures;
+}
+
+int run_tp4_batch_regression() {
+    int failures = 0;
+#ifdef NINFER_VOLTA_BUILD
+    // TP4 attention is head-local, so this regression needs one GPU, not a TP4
+    // Engine. In particular, B=2/3 must not inherit B=1's 80-split short cap.
+    for (const int width : {5, 6, 7, 8}) {
+        for (const int batch : {2, 3, 4, 8}) {
+            BatchAttentionCase test_case{width, {}, {}, {}, MappingPattern::Fragmented,
+                                          static_cast<std::uint32_t>(900 + batch + 10 * width)};
+            for (int row = 0; row < batch; ++row) {
+                test_case.contexts.push_back(4096 - width - row * 7);
+                test_case.valid_columns.push_back(row == 0 ? width : 3);
+                test_case.table_rows.push_back(batch - 1 - row);
+            }
+            failures += run_batch_case(kGeometries[2], DType::I8, test_case, true, true, true);
+        }
+    }
 #endif
     return failures;
 }
@@ -647,17 +719,31 @@ int verify_workspace_capacity_contract() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool tp4_batch_only = argc == 2 && std::string(argv[1]) == "--tp4-batch-regression";
+    if (argc != 1 && !tp4_batch_only) { return 2; }
+#ifndef NINFER_VOLTA_BUILD
+    if (tp4_batch_only) {
+        std::cout << "SKIP: TP4 concurrent long attention requires an SM70 build\n";
+        return 77;
+    }
+#endif
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
 
     int failures = 0;
+    if (tp4_batch_only) {
+        failures = run_tp4_batch_regression();
+        std::cout << (failures == 0 ? "PASS" : "FAIL") << " TP4 concurrent long attention\n";
+        return failures == 0 ? 0 : 1;
+    }
     failures += verify_workspace_capacity_contract();
     for (const Geometry& geometry : kGeometries) { failures += run_geometry(geometry); }
     failures += run_int8_split_policy_cases();
     failures += run_batch_cases();
+    failures += run_tp4_batch_regression();
     std::cout << (failures == 0 ? "PASS" : "FAIL")
               << " gqa_attention public-contract correctness\n";
     return failures == 0 ? 0 : 1;

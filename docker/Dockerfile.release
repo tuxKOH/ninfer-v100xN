@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install --yes --no-install-recommends \
 
 # The build context is the extracted Linux SM70 release package.
 FROM base AS release
-ARG VERSION=0.3.0
+ARG VERSION=0.3.1
 WORKDIR /opt/ninfer
 COPY . .
 RUN ln -s /opt/ninfer/bin/ninfer /usr/local/bin/ninfer \

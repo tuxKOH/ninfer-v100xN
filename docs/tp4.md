@@ -4,6 +4,53 @@ The four-card results below belong to a separate NVLink host. Local V100X2 contr
 explicitly. QUASAR and the older official NVFP4/native FP8 measurements use different artifacts
 and draft windows; keep their results separate.
 
+## Concurrent long-attention memory fix
+
+Issue [#23](https://github.com/tuxKOH/ninfer-v100xN/issues/23) reports illegal memory access
+with concurrent TP4 MTP streaming requests and `--volta-long-attention` in v0.3.0.
+Short-context attention allocated split buffers using the single-request policy, while
+the launcher used the actual batch size. At 4,096 visible keys, the single-request
+five-column verifier caps its grid at 80 splits, but batches of two or three need 256
+and a batch of four needs 128. The resulting partial-result writes exceed their buffers.
+Workspace queries, arena suballocation and launch now use the same explicit batch size.
+
+The focused regression runs the TP4 head-local attention geometry on one SM70 GPU with
+INT8 group-64 KV, batches of 2/3/4/8 and query widths 5/6/7/8. It checks the independent
+FP64 attention oracle, fragmented page tables, masked columns, fused gating, buffer guards
+and changed-query CUDA Graph/eager agreement across execution-envelope policies.
+Restoring the pre-fix wrapper's single-request capacity calculation reproduces invalid
+global writes in the partial-result kernel in this regression.
+It passes on a local V100-SXM2 16 GB with CUDA 12.8; Compute Sanitizer memcheck reports
+zero errors. Run it with
+`build-v100-debug/tests/ninfer_gqa_attention_test --tp4-batch-regression`.
+
+On 2026-12-03, the retained v0.3.0 release server reproduces
+`device.cu:179 cudaErrorIllegalAddress` in the first four-request streaming wave on the
+four-V100 NVLink host. It uses QUASAR v3, MTP4 with the proposal head, both experimental
+profiles, eager execution, 262,144 maximum context, 600,000 shared INT8-G64 KV tokens,
+2,560-token prefill chunks, eight startup lanes and a 1,024-token output budget. One
+1,191-token-input request completes before the remaining streams terminate with the fault.
+
+The fixed server completes the following repeated streaming tests on that same host with
+CUDA 12.8. Each profile alternates ordinary multi-turn requests and requests advertising a
+function tool, uses temperature 1.0 and verifies stream completion, usage and request logs.
+Each starts with eight four-request waves; the short combined-profile runs additionally
+offer batches of two, three and eight. Logged actual decode batches reach the offered maxima.
+
+| Fixed profile | Input tokens | Completed requests | Output tokens | Maximum observed decode batch |
+| --- | ---: | ---: | ---: | ---: |
+| Graph, long + fast | 651–906 | 45 | 31,681 | 8 |
+| Eager, long + fast | 651–906 | 45 | 32,013 | 8 |
+| Graph, long only | 651–906 | 32 | 23,107 | 4 |
+| Graph, long + fast | 1,191 / 1,446 | 32 | 22,585 | 4 |
+| Eager, long + fast | 1,191 / 1,446 | 32 | 21,691 | 4 |
+
+All 186 fixed-server requests finish without CUDA errors; the remote focused memcheck also
+reports zero errors. These are functional and memory checks, not an output-equivalence or
+model-quality evaluation. This host uses NVLink; the issue reporter's PCIe-only transport
+was not reproduced. The qualified server is installed and the preceding WebUI startup
+configuration is restored. Reports remain in `~/.cache/ninfer-issue23/` on the test host.
+
 ## QUASAR Vision
 
 In v0.3.0, `--vision --volta-fast-decode` enables the experimental language-model
