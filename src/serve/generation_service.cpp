@@ -275,6 +275,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.pending_timeout_ms       = options_.pending_timeout_ms;
     engine_options.prefill_chunk            = options_.prefill_chunk;
     engine_options.prefill_decode_rounds    = options_.prefill_decode_rounds;
+    engine_options.prefill_decode_share     = options_.prefill_decode_share;
     engine_options.kv_cache                 = options_.kv_cache;
     engine_options.ram_kv                   = options_.ram_kv;
     engine_options.prefix_cache_tokens      = options_.prefix_cache_tokens;
@@ -319,6 +320,7 @@ ninfer::RuntimeStats add_execution_stats(ninfer::RuntimeStats current,
     current.decode_rounds += completed.decode_rounds;
     current.decode_row_rounds += completed.decode_row_rounds;
     current.decode_wall_seconds += completed.decode_wall_seconds;
+    current.decode_unit_seconds += completed.decode_unit_seconds;
     current.speculative_drafted_tokens += completed.speculative_drafted_tokens;
     current.speculative_accepted_tokens += completed.speculative_accepted_tokens;
     return current;
