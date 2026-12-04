@@ -698,6 +698,7 @@ curl http://127.0.0.1:8080/v1/models \
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000`, or `600000` for concurrent RAM-KV |
 | `--prefill-chunk N` | text-prefill chunk | `1024` |
 | `--prefill-decode-rounds N` | experimental decode rounds between prefill steps while both phases are runnable; `1..64`; larger values favor existing streams and delay the prefilling request's first token | `1` |
+| `--prefill-decode-share N` | experimental minimum share of wall time for decode while a prefill owner and decode-ready lanes coexist, measured against the last prefill step; `0..95` percent, `0` keeps the fixed burst; the prefilling request's first token is delayed accordingly | `0` |
 | `--log-stats-interval-ms N` | aggregate throughput report interval; `0` disables it | `5000` |
 | `--device N` | CUDA device index | `0` |
 | `--tp 1\|2` | tensor-parallel width; `2` splits the model across two GPUs | `1` |
@@ -843,6 +844,12 @@ compact decode rounds between bounded prefill steps. The default `1` retains alt
 larger values favor existing streams and increase the prefilling request's TTFT. Each round
 still includes every decode-ready lane and processes completion/cancellation at its boundary.
 With one active request, or when only one phase is runnable, this option has no effect.
+
+`--prefill-decode-share N` (`1..95`) replaces the fixed burst with measured time: after each
+prefill step of duration `T`, decode rounds continue until they have used `N/(100-N) * T`, so
+the prefilling request's prefill takes about `100/(100-N)` times its GPU time in wall clock
+while other streams decode. `--prefill-decode-rounds` remains the minimum burst per step. The
+policy only chooses between the two existing GPU units and changes no kernel or output.
 
 Input memory is bounded by the outstanding-request count and the per-request
 `--max-request-mib` limit. Media requests additionally share one preparation permit, so a waiting

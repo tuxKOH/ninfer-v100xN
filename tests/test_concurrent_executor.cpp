@@ -24,7 +24,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -37,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -178,6 +181,10 @@ public:
 
     void push_script(GenerationScript script) { queued_.push_back(std::move(script)); }
 
+    // Simulated GPU time per unit, so time-based scheduler policies can be exercised.
+    std::chrono::milliseconds prefill_step_sleep{0};
+    std::chrono::milliseconds decode_round_sleep{0};
+
     [[nodiscard]] rt::AdmissionResources admission_capacity() const noexcept {
         return rt::AdmissionResources{
             .active_lanes = max_concurrency_, .main_kv_pages = max_concurrency_, .backend_kv_pages = 0};
@@ -243,6 +250,7 @@ public:
             throw std::logic_error("scripted prefill has no remaining work");
         }
         trace_.push_back('P');
+        if (prefill_step_sleep.count() > 0) { std::this_thread::sleep_for(prefill_step_sleep); }
         const bool complete = --state.prefill_remaining == 0;
         if (complete) {
             state.lifecycle = Lifecycle::Active;
@@ -267,6 +275,7 @@ public:
     rt::BatchedGeneratedRound decode_batch(std::span<const std::uint32_t> lanes,
                                            std::span<const rt::RoundBudget>) {
         trace_.push_back('D');
+        if (decode_round_sleep.count() > 0) { std::this_thread::sleep_for(decode_round_sleep); }
         batch_.clear();
         for (const std::uint32_t lane : lanes) {
             Lane& state = lanes_[lane];
@@ -778,6 +787,65 @@ void test_host_preparation_failure_releases_capacity(const q36::Frontend& fronte
     }
 }
 
+// The time accounting behind --prefill-decode-share, without a GPU: after a prefill step of T
+// seconds, decode is owed share/(100-share) * T of round time.
+void test_decode_share_budget() {
+    Executor::DecodeShareBudget fixed_burst;
+    fixed_burst.after_prefill_step(2.0);
+    expect(!fixed_burst.decode_owed(), "the fixed-burst policy must never owe decode time");
+    Executor::DecodeShareBudget unmeasured{50};
+    expect(!unmeasured.decode_owed(), "decode time is owed before any prefill step was measured");
+    Executor::DecodeShareBudget half{50};
+    Executor::DecodeShareBudget quarter{25};
+    half.after_prefill_step(2.0);
+    quarter.after_prefill_step(3.0);
+    unsigned half_rounds = 0;
+    while (half.decode_owed()) { half.after_decode_round(0.5); ++half_rounds; }
+    unsigned quarter_rounds = 0;
+    while (quarter.decode_owed()) { quarter.after_decode_round(0.4); ++quarter_rounds; }
+    expect(half_rounds == 4 && quarter_rounds == 3,
+           "the decode share owed the wrong amount of round time");
+}
+
+// With --prefill-decode-share the burst between prefill steps follows measured time, not a fixed
+// count: a 4 ms prefill step with 1 ms decode rounds owes about share/(100-share) x 4 rounds.
+void test_prefill_decode_share(const q36::Frontend& frontend, const ninfer::DeviceContext& device,
+                               std::uint32_t share, double least, double most) {
+    ScriptedInstance instance{.loaded = std::make_shared<ScriptedLoaded>(ScriptedLoaded{frontend}),
+                              .program = std::make_unique<ScriptedProgram>(2),
+                              .request_memory = {}, .kv_capacity_resolution = {}};
+    instance.program->prefill_step_sleep = std::chrono::milliseconds(4);
+    instance.program->decode_round_sleep = std::chrono::milliseconds(1);
+    instance.program->push_script(GenerationScript{.tokens = std::vector<TokenId>(2000, 0)});
+    instance.program->push_script(GenerationScript{.tokens = {0, 0}});
+    auto options = executor_options(2);
+    options.prefill_decode_share = share;
+    Executor executor(instance, options, device);
+    auto first  = submit_request(executor, frontend, 2000);
+    auto second = submit_request(executor, frontend, 2, 40);
+    const auto first_result  = await(std::move(first));
+    const auto second_result = await(std::move(second));
+    expect(first_result.ok && first_result.content == std::string(2000, 'x') &&
+               second_result.ok && second_result.content == "xx",
+           "the time-shared interleaving changed either request's output");
+    // First request, a donor round, the second request's admission chunk, then 39 bursts, each
+    // followed by one prefill step of the second request.
+    const std::string trace = instance.program->trace();
+    const std::size_t last_prefill = trace.rfind('P');
+    expect(trace.starts_with("PDP") && last_prefill != std::string::npos,
+           "unexpected unit order under the decode share policy: " + trace.substr(0, 48));
+    const auto begin = trace.begin() + static_cast<std::ptrdiff_t>(3);
+    const auto last  = trace.begin() + static_cast<std::ptrdiff_t>(last_prefill);
+    const double steps  = static_cast<double>(std::count(begin, last + 1, 'P'));
+    const double rounds = static_cast<double>(std::count(begin, last, 'D'));
+    const double ratio  = rounds / steps;
+    expect(ratio >= least && ratio <= most,
+           "decode rounds per prefill step left [" + std::to_string(least) + ", " +
+               std::to_string(most) + "] for share " + std::to_string(share) + ": " +
+               std::to_string(ratio) + " (" + trace.substr(0, 64) + ")");
+    expect(instance.program->all_lanes_idle(), "the time-shared interleaving left a lane active");
+}
+
 } // namespace
 
 int main() {
@@ -798,6 +866,9 @@ int main() {
     test_prefill_decode_rounds(frontend, device, 1, 64);
     test_prefill_decode_rounds(frontend, device, 4, 64);
     test_prefill_decode_rounds(frontend, device, 4, 3);
+    test_decode_share_budget();
+    test_prefill_decode_share(frontend, device, 25, 0.6, 2.6);
+    test_prefill_decode_share(frontend, device, 75, 6.0, 18.0);
     test_host_preparation_failure_releases_capacity(frontend, device);
     return failures == 0 ? 0 : 1;
 }

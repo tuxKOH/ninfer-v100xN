@@ -163,6 +163,10 @@ struct EngineOptions {
     // Decode rounds between bounded prefill steps when both phases are runnable (1..64).
     // More rounds favor active streams at the cost of the prefilling request's TTFT.
     std::uint32_t prefill_decode_rounds = 1;
+    // While a prefill owner and decode-ready lanes coexist, decode gets at least this share of
+    // the wall time, measured against the last prefill step (percent 1..95). Zero keeps the fixed
+    // prefill_decode_rounds burst; when set, that burst is the minimum per prefill step.
+    std::uint32_t prefill_decode_share  = 0;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // Complete-history SM70 TP2/TP4 long attention with coarser KV partitions and FP32 PV.
     // Numerically qualified, not output-bit-equivalent to the default profile.

@@ -906,6 +906,47 @@ LD_LIBRARY_PATH="$PWD/build/_deps/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PAT
 
 Local reports and health logs: `profiles/bench/quasar-scheduling-20261022/`.
 
+### Measured decode share during another request's prefill (2026-12-04)
+
+`--prefill-decode-share P` keeps the two GPU units of the scheduling model and replaces the
+fixed `--prefill-decode-rounds` burst with measured time: after each prefill step of duration
+`T`, decode rounds continue until they have used `P/(100-P) * T`, and `--prefill-decode-rounds`
+remains the minimum burst. `0` (default) keeps the fixed burst. No operator changes.
+
+Measured on a serving host with 2× V100-SXM2 32 GB TP2 over PCIe (no active NVLink), CUDA 12.8,
+a third-party QUASAR-recipe NVFP4 container loaded under the `quasar-nvfp4` profile, MTP4,
+INT8 group-64 KV, CUDA Graphs, long attention, prefill chunk 2560, `--prefill-decode-rounds 8`
+and `--max-concurrency 8`. Each setting ran once, in one of three maintenance windows, against
+the fixed-burst configuration of the same window (its two runs agreed within 0.5% on every row
+below).
+
+- **Standard workload**: 20 requests with 27–29K-token prompts at temperature 0.7; C5 and C8
+  offer concurrency with 256-token outputs.
+- **Interference**: three greedy streams (2048 tokens) started half a second before one
+  32K-token prompt with one output token. Rates are the server's 5-second throughput intervals
+  with a prefill in progress and decode-ready lanes.
+
+| | 8 rounds | share 30 | share 35 | share 50 | 32 rounds | 48 rounds | share 75 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Stream during the 32K prefill, tok/s | 14.0 | 25.3 | 28.3 | 54.3 | 30.8 | 44.1 | 66.7 |
+| Prefill rate in those intervals, tok/s | 951 | 942 | 857 | 768 | 860 | 687 | 430 |
+| TTFT of the 32K prompt, seconds | 22.9 | 28.3 | 30.3 | 39.0 | 26.3 | 26.5 | 40.3 |
+| C8, wall-clock tok/s per request (`total − TTFT`) | 30.4 | 53.9 | 52.6 | 56.6 | 43.4 | — | 61.2 |
+| C8, mean TTFT / total seconds per request | 90.0 / 100.8 | 89.8 / 93.7 | 90.0 / 93.7 | 89.9 / 93.2 | 90.6 / 95.6 | — | 90.1 / 93.4 |
+
+Single-stream decode (19.9 ms per round), six parallel streams without an interfering prefill
+(41 ms per round, 50 tok/s per stream) and greedy single-request outputs did not change under
+any setting. With short decode demand every setting is close: 54–68 wall-clock tok/s in C5 and
+C8, unchanged TTFT, and each request finishing sooner. With continuous demand the prefilling
+request's TTFT tends to `1/(1-P/100)` times its GPU prefill time; the measured values are lower
+because the streams exhausted their outputs first. `32 rounds` corresponds to `share ≈ 35` here
+(32 rounds of about 32 ms against a 1.77-second prefill step). This is scheduling evidence:
+with concurrent requests the batch membership over time changes, as with
+`--prefill-decode-rounds`. Default remains `0`.
+
+The six-row round costs 41 ms against 17 ms for one row inside the Program's decode unit, with
+a host share of 3.5 ms against 0.5 ms, which bounds what scheduling alone can recover.
+
 ## QUASAR v3: saved-configuration MTP4 speed matrix (2026-10-19)
 
 The speed-only rerun is complete: **80/80 measured requests**, 40 per saved configuration,

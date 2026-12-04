@@ -114,7 +114,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--model-id ID] [--max-context N] [--kv-capacity N|auto] [--max-concurrency N] "
            "[--rope native|yarn] [--yarn-factor F] [--yarn-origin O] "
            "[--max-pending-requests N] [--pending-timeout-ms N] "
-           "[--prefill-chunk N] [--prefill-decode-rounds N] "
+           "[--prefill-chunk N] [--prefill-decode-rounds N] [--prefill-decode-share N] "
            "[--log-stats-interval-ms N] [--device N] [--tp 1|2|4] "
            "[--devices N,...] [--storage-device N] "
            "[--max-request-mib N] [--media-cache-mib N] [--media-live-mib N] "
@@ -131,6 +131,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--frequency-penalty F] [--seed N] [--greedy]\n"
            "       serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints\n"
            "       --prefill-decode-rounds N: experimental decode rounds between prefill steps (1..64, default 1); larger values delay the new request's first token\n"
+           "       --prefill-decode-share N: experimental minimum share of wall time for decode while a prefill runs (1..95 percent, default off); the prefilling request's first token is delayed accordingly\n"
            "       --volta-long-attention: experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ\n"
            "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
            "       --esp-vectors FILE [--esp-strength F]: experimental QUASAR v3 TP2/TP4 Text residual projection (default off, strength 0.25 with FILE; range (0,1]).\n"
@@ -295,6 +296,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         } else if (arg == "--prefill-decode-rounds") {
             options.prefill_decode_rounds = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--prefill-decode-rounds"), "prefill-decode-rounds"));
+        } else if (arg == "--prefill-decode-share") {
+            options.prefill_decode_share = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--prefill-decode-share"), "prefill-decode-share"));
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--log-stats-interval-ms"), "log-stats-interval-ms"));
@@ -498,6 +502,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     }
     if (options.prefill_decode_rounds == 0 || options.prefill_decode_rounds > 64) {
         throw std::invalid_argument("--prefill-decode-rounds must be between 1 and 64");
+    }
+    if (options.prefill_decode_share > 95) {
+        throw std::invalid_argument("--prefill-decode-share must be at most 95");
     }
     product::validate_speculative_cli_options(options.speculative);
     if (options.esp_strength && options.esp_vectors_path.empty()) {

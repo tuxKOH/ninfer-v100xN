@@ -75,6 +75,17 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "out-of-range decode burst was accepted");
     }
+    failures += check(defaults.prefill_decode_share == 0, "decode time share is on by default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--prefill-decode-share", "50"})
+                          .prefill_decode_share == 50,
+                      "configured decode time share was lost");
+    for (const char* invalid : {"96"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--prefill-decode-share", invalid});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "out-of-range decode time share was accepted");
+    }
     failures += check(parse({"ninfer-serve", "model.ninfer", "--volta-long-attention"}).volta_long_attention &&
                           !defaults.volta_long_attention,
                       "server Volta long attention must be explicit and disabled by default");
@@ -263,6 +274,8 @@ int main() {
     failures +=
         check(serve_usage_text("ninfer-serve").find("--no-prefix-reuse") != std::string::npos,
               "serve help omits --no-prefix-reuse");
+    failures += check(serve_usage_text("ninfer-serve").find("--prefill-decode-share") !=
+                           std::string::npos, "serve help omits decode time share control");
     failures += check(serve_usage_text("ninfer-serve").find("--prefill-decode-rounds") !=
                           std::string::npos, "serve help omits decode burst control");
     failures +=

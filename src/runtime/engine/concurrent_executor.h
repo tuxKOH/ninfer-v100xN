@@ -42,17 +42,44 @@ public:
     using Plan     = typename Package::RequestPlan;
     using Clock    = std::chrono::steady_clock;
 
+    // Time accounting behind --prefill-decode-share. After a prefill step of duration T the
+    // policy owes decode share/(100-share) * T of round time before the next prefill step.
+    class DecodeShareBudget {
+    public:
+        constexpr explicit DecodeShareBudget(std::uint32_t percent = 0) noexcept
+            : ratio_(percent == 0 ? 0.0 : static_cast<double>(percent) / (100.0 - percent)) {}
+
+        void after_prefill_step(double seconds) noexcept {
+            owed_ = seconds * ratio_;
+            spent_ = 0.0;
+            measured_ = true;
+        }
+        void after_decode_round(double seconds) noexcept { spent_ += seconds; }
+        // False until a prefill step has been measured, and always for the fixed-burst policy.
+        [[nodiscard]] constexpr bool decode_owed() const noexcept {
+            return measured_ && spent_ < owed_;
+        }
+
+    private:
+        double ratio_  = 0.0;
+        double owed_   = 0.0;
+        double spent_  = 0.0;
+        bool measured_ = false;
+    };
+
     ConcurrentExecutor(Instance& instance, const EngineOptions& options, const DeviceContext& device)
         : instance_(instance), device_(device.device), max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           prefill_decode_rounds_(options.prefill_decode_rounds),
+          share_budget_(options.prefill_decode_share),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           admission_capacity_(instance.program->admission_capacity()),
           full_batch_decode_observer_(options.full_batch_decode_observer) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0 ||
-            prefill_decode_rounds_ == 0 || prefill_decode_rounds_ > 64) {
+            prefill_decode_rounds_ == 0 || prefill_decode_rounds_ > 64 ||
+            options.prefill_decode_share > 95) {
             throw std::invalid_argument("concurrent executor bounds are invalid");
         }
         if (admission_capacity_.active_lanes != max_concurrency_ ||
@@ -1238,6 +1265,10 @@ private:
         publish_runtime_stats();
     }
 
+    static double elapsed_seconds(Clock::time_point started) noexcept {
+        return std::chrono::duration<double>(Clock::now() - started).count();
+    }
+
     void worker_loop() noexcept {
         bool previous_unit_was_decode = false;
         std::uint32_t decode_rounds_since_prefill = 0;
@@ -1269,13 +1300,20 @@ private:
                 const RoundMembership membership = build_round_membership();
 
                 if (prefill_lane_) {
+                    // Fixed burst first, then the time share: after a prefill step of duration T,
+                    // decode keeps the floor until its rounds have used share/(100-share) * T.
                     if (!membership.empty() &&
-                        decode_rounds_since_prefill < prefill_decode_rounds_) {
+                        (decode_rounds_since_prefill < prefill_decode_rounds_ ||
+                         share_budget_.decode_owed())) {
+                        const Clock::time_point started = Clock::now();
                         run_decode_round(membership);
+                        share_budget_.after_decode_round(elapsed_seconds(started));
                         ++decode_rounds_since_prefill;
                         previous_unit_was_decode = true;
                     } else {
+                        const Clock::time_point started = Clock::now();
                         run_prefill_step();
+                        share_budget_.after_prefill_step(elapsed_seconds(started));
                         decode_rounds_since_prefill = 0;
                         previous_unit_was_decode = false;
                     }
@@ -1283,8 +1321,10 @@ private:
                 }
 
                 if (have_pending && (membership.empty() || previous_unit_was_decode)) {
+                    const Clock::time_point started = Clock::now();
                     const AdmissionProgress progress = try_admit_one();
                     if (progress == AdmissionProgress::RanGpuUnit) {
+                        share_budget_.after_prefill_step(elapsed_seconds(started));
                         decode_rounds_since_prefill = 0;
                         previous_unit_was_decode = false;
                         continue;
@@ -1320,6 +1360,7 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::uint32_t prefill_decode_rounds_;
+    DecodeShareBudget share_budget_;
     const std::chrono::milliseconds pending_timeout_;
     const AdmissionResources admission_capacity_;
     const std::function<void(double, std::uint32_t)> full_batch_decode_observer_;
