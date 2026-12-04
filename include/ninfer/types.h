@@ -590,6 +590,9 @@ struct RuntimeStats {
     std::uint64_t decode_row_rounds     = 0;
     // Sum of executor decode-round wall time, including commit/publication, excluding prefill.
     double decode_wall_seconds = 0.0;
+    // The part of that time spent inside the Program's decode unit (launch, GPU work, sync);
+    // the difference to decode_wall_seconds is the executor's own per-row and boundary work.
+    double decode_unit_seconds = 0.0;
     // Draft proposals and target-accepted drafts; bonus tokens are not accepted drafts.
     std::uint64_t speculative_drafted_tokens  = 0;
     std::uint64_t speculative_accepted_tokens = 0;

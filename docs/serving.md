@@ -816,7 +816,11 @@ and DFlash this is the accepted committed output, not draft or rejected tokens.
 `running`, `prefilling`, `decode_ready`, and `waiting` fields are the Engine scheduler snapshot at
 the end of the interval. Fully idle zero intervals are omitted. The JSONL `throughput` event keeps
 the raw token and round deltas as well as derived rates; downstream measurement should prefer those
-raw values.
+raw values. `decode_ms` is the executor's mean wall time per decode round in the interval and
+`unit_ms` the part spent inside the Program's decode unit (launch, GPU work and the wait for its
+result); their difference is the executor's own per-row and boundary work. The JSONL `throughput`
+event carries them as `decode_batch.ms_per_round.wall` and `.unit`, `null` in intervals without
+decode rounds.
 
 ## Execution behavior
 

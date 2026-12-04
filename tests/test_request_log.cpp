@@ -378,6 +378,8 @@ int main() {
     throughput.committed_decode_tokens         = 40;
     throughput.decode_rounds                   = 10;
     throughput.decode_row_rounds               = 18;
+    throughput.decode_wall_seconds             = 0.5;
+    throughput.decode_unit_seconds             = 0.3;
     throughput.speculative_drafted_tokens       = 30;
     throughput.speculative_accepted_tokens      = 23;
     throughput.scheduler.running_requests      = 2;
@@ -389,6 +391,8 @@ int main() {
                           human_throughput.find("decode=20.0tok/s") != std::string::npos &&
                           human_throughput.find("avg_decode_batch=1.80") != std::string::npos,
                       "human throughput report mismatch");
+    failures += check(human_throughput.find("decode_ms=50.0 unit_ms=30.0") != std::string::npos,
+                      "human throughput report omits the decode round breakdown");
     const Json throughput_json =
         Json::parse(format_throughput_json("serve-test", 5000, throughput));
     failures += check(throughput_json.at("event") == "throughput", "throughput event mismatch");
@@ -397,6 +401,9 @@ int main() {
                       "throughput token deltas mismatch");
     failures += check(throughput_json.at("decode_batch").at("average_size") == 1.8,
                       "throughput batch average mismatch");
+    failures += check(throughput_json.at("decode_batch").at("ms_per_round").at("wall") == 50.0 &&
+                          throughput_json.at("decode_batch").at("ms_per_round").at("unit") == 30.0,
+                      "throughput decode round breakdown mismatch");
     failures += check(throughput_json.at("speculative").at("drafted_tokens") == 30 &&
                           throughput_json.at("speculative").at("accepted_tokens") == 23,
                       "real-time speculative token deltas mismatch");

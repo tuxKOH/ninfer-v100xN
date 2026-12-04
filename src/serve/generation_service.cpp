@@ -320,6 +320,7 @@ ninfer::RuntimeStats add_execution_stats(ninfer::RuntimeStats current,
     current.decode_rounds += completed.decode_rounds;
     current.decode_row_rounds += completed.decode_row_rounds;
     current.decode_wall_seconds += completed.decode_wall_seconds;
+    current.decode_unit_seconds += completed.decode_unit_seconds;
     current.speculative_drafted_tokens += completed.speculative_drafted_tokens;
     current.speculative_accepted_tokens += completed.speculative_accepted_tokens;
     return current;

@@ -427,9 +427,12 @@ std::string format_throughput(const ThroughputReport& report) {
     if (report.decode_rounds == 0) {
         out << "n/a";
     } else {
+        const double rounds = static_cast<double>(report.decode_rounds);
         out << std::setprecision(2)
-            << static_cast<double>(report.decode_row_rounds) /
-                   static_cast<double>(report.decode_rounds);
+            << static_cast<double>(report.decode_row_rounds) / rounds;
+        out << " decode_ms=" << std::setprecision(1)
+            << 1000.0 * report.decode_wall_seconds / rounds
+            << " unit_ms=" << 1000.0 * report.decode_unit_seconds / rounds;
     }
     return out.str();
 }
@@ -617,9 +620,14 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
             ? static_cast<double>(report.committed_decode_tokens) / report.interval_seconds
             : 0.0;
     Json average_batch = nullptr;
+    Json round_ms      = nullptr;
     if (report.decode_rounds != 0) {
         average_batch = static_cast<double>(report.decode_row_rounds) /
                         static_cast<double>(report.decode_rounds);
+        round_ms = Json{{"wall", 1000.0 * report.decode_wall_seconds /
+                                    static_cast<double>(report.decode_rounds)},
+                        {"unit", 1000.0 * report.decode_unit_seconds /
+                                     static_cast<double>(report.decode_rounds)}};
     }
     record["interval_seconds"] = report.interval_seconds;
     record["speculative"] = Json{{"drafted_tokens", report.speculative_drafted_tokens},
@@ -634,7 +642,8 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                                   {"waiting", report.scheduler.waiting_requests}};
     record["decode_batch"] = Json{{"rounds", report.decode_rounds},
                                   {"row_rounds", report.decode_row_rounds},
-                                  {"average_size", std::move(average_batch)}};
+                                  {"average_size", std::move(average_batch)},
+                                  {"ms_per_round", std::move(round_ms)}};
     return record.dump();
 }
 

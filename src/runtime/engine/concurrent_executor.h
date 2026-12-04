@@ -1106,8 +1106,10 @@ private:
             const auto& stats = instance_.program->speculative_stats_lane(lanes[row]);
             previous_speculative[row] = {stats.drafted_tokens, stats.accepted_tokens};
         }
+        const auto unit_started = Clock::now();
         const BatchedGeneratedRound round =
             instance_.program->decode_batch(lanes, membership.budget_span());
+        cumulative_stats_.decode_unit_seconds += elapsed_seconds(unit_started);
         // These are verification counters, not output-publication counters. Include
         // work already performed even if a stop or cancellation truncates the round.
         for (std::size_t row = 0; row < lanes.size(); ++row) {
