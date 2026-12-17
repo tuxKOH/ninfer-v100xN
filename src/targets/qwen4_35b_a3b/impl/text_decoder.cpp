@@ -1,3 +1,4 @@
+#include "targets/qwen4_35b_a3b/impl/vision_cache.h"
 #include "ninfer/ops/gdn_record_batch.h"
 #include "targets/qwen4_35b_a3b/impl/text_decoder.h"
 #include "targets/qwen4_35b_a3b/impl/frontend.h"
@@ -805,12 +806,23 @@ public:
             const bool retained=cached_tokens && last.begin+last.count<=cached_tokens;
             if(retained){
                 // Program verified content, grid, spans and all prefix positions.
-                // The same embedding offsets remain resident across restoration.
+                // Restored KV covers these rows. Only the suffix reads embeddings.
             }else if(cpu_vision_){
                 if(item.host_embeddings.size()*sizeof(std::uint16_t)!=output.bytes())
                     throw std::invalid_argument("Qwen4 CPU Vision embeddings do not match the image grid");
                 CUDA_CHECK(cudaMemcpyAsync(output.data,item.host_embeddings.data(),output.bytes(),cudaMemcpyHostToDevice,primary_stream));
-            }else encode_vision(*primary.weights.vision,item.patches,item.grid,*primary.workspace,output,primary_stream);
+            }else if(auto rows=gpu_images_.lookup(item)){
+                if(rows->size()*sizeof(std::uint16_t)!=output.bytes())
+                    throw std::logic_error("Qwen4 cached Vision rows do not match the image grid");
+                CUDA_CHECK(cudaMemcpyAsync(output.data,rows->data(),output.bytes(),cudaMemcpyHostToDevice,primary_stream));
+                execution_.dev[0]->synchronize();
+            }else{
+                encode_vision(*primary.weights.vision,item.patches,item.grid,*primary.workspace,output,primary_stream);
+                std::vector<std::uint16_t> encoded(output.bytes()/sizeof(std::uint16_t));
+                CUDA_CHECK(cudaMemcpyAsync(encoded.data(),output.data,output.bytes(),cudaMemcpyDeviceToHost,primary_stream));
+                execution_.dev[0]->synchronize();
+                gpu_images_.save(item,std::move(encoded));
+            }
             first+=item_tokens[i];
         }
         execution_.dev[0]->synchronize();
@@ -909,6 +921,52 @@ public:
         }
         resident_prefix_image_=image;
         resident_prefix_frontier_=frontier_;
+    }
+    // A complete GPU lane reserves the entire pool at startup. Archive
+    // physical pages, including their original quantization scales, and
+    // the position-addressed selector and dense mirrors on the same path.
+    template<class Visit>
+    void prefix_range(int begin,int end,Visit visit){
+        if(begin<0 || begin>=end || end>capacity_ || ram_kv_.gpu_tokens)
+            throw std::logic_error("invalid prefix page range");
+        for(int r=0;r<ranks_;++r){
+            const auto& rank=rank_[r];
+            const auto ids=rank.allocation.page_ids();
+            for(int i=0;i<10+int(mtp_);++i){
+                for(int p=0;p<4;++p){
+                    const auto& plane=rank.pool->plane(i*4+p);
+                    const int last=(end+63)/64;
+                    for(int first=begin/64;first<last;){
+                        int next=first+1;
+                        while(next<last && ids[next]==ids[first]+next-first)++next;
+                        visit(r,static_cast<std::byte*>(plane.data)+ids[first]*plane.nb[3],(next-first)*plane.nb[3]);
+                        first=next;
+                    }
+                }
+                const auto& index=rank.b.index[i];
+                if(end/4>begin/4)visit(r,static_cast<std::byte*>(index.keys.data)+(begin/4)*index.keys.nb[1],
+                    (end/4-begin/4)*index.keys.nb[1]);
+                const auto& dense=index.dense_kv;
+                if(dense_request_ && dense.data && begin<dense.ne[1]){
+                    const auto bytes=(std::min<int>(end,dense.ne[1])-begin)*dense.nb[1];
+                    for(int j=0;j<2;++j)visit(r,static_cast<std::byte*>(dense.data)+j*dense.nb[2]+begin*dense.nb[1],bytes);
+                }
+            }
+        }
+    }
+    template<bool Save>
+    void transfer_range(int begin,int end,std::conditional_t<Save,std::span<std::byte>,std::span<const std::byte>> image){
+        int current=-1;
+        prefix_range(begin,end,[&](int r,std::byte* device,std::size_t bytes){
+            if(bytes>image.size())throw std::logic_error("truncated prefix tree edge");
+            if(current!=r){set(r);current=r;}
+            const auto stream=execution_.dev[r]->stream;
+            if constexpr(Save)CUDA_CHECK(cudaMemcpyAsync(image.data(),device,bytes,cudaMemcpyDeviceToHost,stream));
+            else CUDA_CHECK(cudaMemcpyAsync(device,image.data(),bytes,cudaMemcpyHostToDevice,stream));
+            image=image.subspan(bytes);
+        });
+        sync();
+        if(!image.empty())throw std::logic_error("unexpected prefix tree edge size");
     }
     std::size_t prefix_logits_bytes()const{
         return static_cast<std::size_t>(Config::vocabulary)*sizeof(std::uint16_t);
@@ -2933,6 +2991,7 @@ public:
     RamKvOptions ram_kv_;
     int ram_rank_frontier_=-1;
     std::uint32_t ram_window_pages_=0;
+    VisionCache gpu_images_;
     bool vision_active_=false;
     const int verifier_width_;
     const bool dflash_resources_;
@@ -3014,6 +3073,16 @@ bool TextDecoder::prefix_prefill_compatible(std::size_t a,std::size_t b)const no
 }
 std::size_t TextDecoder::prefix_checkpoint_bytes()const{return impl_->prefix_checkpoint_bytes();}
 void TextDecoder::save_prefix_target_logits(std::span<std::byte> image){impl_->save_prefix_target_logits(image);}
+std::vector<std::byte> TextDecoder::archive_prefix(int begin,int end){
+    std::size_t bytes=0;
+    impl_->prefix_range(begin,end,[&](int,auto*,std::size_t n){bytes+=n;});
+    std::vector<std::byte> image(bytes);
+    impl_->transfer_range<true>(begin,end,image);
+    return image;
+}
+void TextDecoder::replay_prefix(int begin,int end,std::span<const std::byte> data){
+    impl_->transfer_range<false>(begin,end,data);
+}
 void TextDecoder::save_prefix_checkpoint(std::span<std::byte> image){impl_->save_prefix_checkpoint(image);}
 void TextDecoder::restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,
                                             std::span<const std::int32_t> prompt,bool greedy_without_logits){

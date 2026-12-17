@@ -12,7 +12,7 @@ let allDefaults;
 let allProfiles;
 let hardwareProfiles;
 let df2Profiles;
-const qwen4Presets = {'native': '原生 MTP4', 'tp2-mtp4': '实验 TP2 W16 / MTP4', 'tp4-mtp4': '实验 TP4 / MTP4', 'tp4-mtp4-frozen': 'TP4 历史数值配置 / MTP4', 'tp4-adaptive-frozen': 'TP4 FC32 / 自适应 MTP4 + DF2'};
+let qwen4Presets = {'native': '原生 MTP4', 'tp2-mtp4': '实验 TP2 W16 / MTP4', 'tp4-mtp4': '实验 TP4 / MTP4'};
 const qwen4ProfileIds = Object.keys(qwen4Presets);
 const drafts = new Map();
 let running = false;
@@ -96,7 +96,7 @@ const qwen4Groups = {
       ['draft_selection_interval', '选择间隔（提交 token）', [1, 2147483647]],
       ['lm_head_draft', '优化草稿头', 'check']
     ], 'DF2-7 需要内嵌草稿权重、TP4 纯文本、完整 GPU KV 和 Greedy。八路推荐 FP8 投影。fixed 仅用 DF2，throughput 按实测吞吐切换 MTP4 与 DF2，acceptance 按接受率切换。FC32 自适应预设支持 phase（思考结束后切换 DF2）和 phase-probe（思考中也探测 DF2）。'],
-    ['前缀缓存', [['prefix_reuse', '复用前缀', 'check']]],
+    ['前缀缓存', [['prefix_reuse', '复用前缀', 'check'], ['prefix_cache_tokens', '前缀树预算（tokens，0 关闭历史分支）', [0, 100000000]]]],
     groups.engine[3]
   ],
   media: [
@@ -129,7 +129,7 @@ function makeField([key, label, kind]) {
   const input = document.createElement(select ? 'select' : 'input');
   input.id = caption.htmlFor;
   if (select) {
-    for (const value of kind) input.add(new Option(value, value));
+    for (const value of kind) input.add(new Option(key === 'qwen4_profile' ? qwen4Presets[value] : value, value));
   } else if (Array.isArray(kind)) {
     input.type = 'number';
     input.min = kind[0];
@@ -272,8 +272,8 @@ function updateDependencies() {
     const multi = input('tp').value === '4' && !vision && !ram && !input('vision_api_base_url').value.trim();
     if (!multi) input('max_concurrency').value = '1';
     disable('max_concurrency', !multi);
-    if (df2 || ram) input('prefix_reuse').checked = false;
-    disable('prefix_reuse', df2 || ram);
+    if (ram) input('prefix_reuse').checked = false;
+    disable('prefix_reuse', ram);
     if (frozen) input('qwen4_short_dense_attention').checked = true;
     else if (!dense) input('qwen4_short_dense_attention').checked = false;
     if (!rows) input('qwen4_df2_row_prefill').checked = false;
@@ -709,9 +709,12 @@ try {
   allDefaults = initial.defaults;
   allProfiles = initial.profiles;
   hardwareProfiles = initial.hardware_profiles;
+  qwen4Presets = {...initial.recommended, ...qwen4Presets};
+  qwen4ProfileIds.unshift(...Object.keys(initial.recommended));
   df2Profiles = initial.df2_profiles;
   for (const [id, [policy, lanes]] of Object.entries(df2Profiles)) {
     const mode = policy === 'fixed' ? 'DF2-7' : 'MTP4 + DF2-7 自适应';
+    if (Object.hasOwn(qwen4Presets, id)) continue;
     qwen4Presets[id] = 'TP4 / ' + mode + ' / ' + lanes + ' 路';
     qwen4ProfileIds.push(id);
   }

@@ -37,7 +37,7 @@ to enable grouped draft execution. Native MTP4 remains the page default.
 | `tp4-adaptive-c8` | MTP4 and DF2-7 by throughput | 8 | 4096 | 2048 | Row prefill |
 
 These presets enable TP4, Fast Decode, CUDA Graphs, W16 HC and greedy text
-decoding with complete INT8 GPU KV. They disable Vision, RAM-KV and prefix reuse.
+decoding with complete INT8 GPU KV. They enable prefix reuse and disable Vision and RAM-KV.
 Keep presence and frequency penalties at zero. The default output limit is
 1024 tokens for eight requests or 4096 for one, subject to remaining context.
 Each request reserves independent KV capacity. Increasing context and concurrency

@@ -26,7 +26,7 @@ if __package__:
     from .gui_cache import CacheMonitor
     from .launcher_sampling import validate_sampling
     from .launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
-    from .launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_PROFILES,
+    from .launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_PROFILES, QWEN4_RECOMMENDED,
                                    build_command, display_command, qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
                                    runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from .launcher_model import ModelControl
@@ -36,7 +36,7 @@ else:
     from gui_cache import CacheMonitor
     from launcher_sampling import validate_sampling
     from launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
-    from launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_PROFILES,
+    from launcher_command import (QWEN4_DF2_OPTIONS, QWEN4_DF2_PROFILES, QWEN4_FROZEN_PROFILES, QWEN4_PROFILES, QWEN4_RECOMMENDED,
                                   build_command, display_command, qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
                                   runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from launcher_model import ModelControl
@@ -342,7 +342,8 @@ class NInferGui(QWidget):
             "使用完整 GPU KV 和标准注意力／解码。重启服务后生效，可能改变输出。")
         self.ram_kv = QCheckBox("实验：RAM-KV 近似历史检索")
         self.qwen4_profile = QComboBox()
-        self.qwen4_profile.addItems(QWEN4_PROFILES)
+        for profile in QWEN4_PROFILES:
+            self.qwen4_profile.addItem(QWEN4_RECOMMENDED.get(profile, profile), profile)
         self.qwen4_profile.setToolTip("TP4 MTP4 使用 W16 / FC32 模型。DF2-7 和 MTP4 + DF2 自适应使用含草稿权重的 W16 模型，"
                                        "历史数值配置需要 BF16 目标头、FC32 和内嵌索引，自适应还需 DF2 companion。八路推荐 FP8 投影；-c8 每路 4096。")
         self.qwen4_short_dense_attention = QCheckBox("固定 DF2-7 短稠密注意力")
@@ -486,7 +487,7 @@ class NInferGui(QWidget):
         impact_button = QPushButton("数值影响与测量说明")
         impact_button.clicked.connect(self.show_experimental_details)
         experimental.addRow(impact_button)
-        self.qwen3_rows = ((inference, self.adaptive_mtp), (inference, self.prefix_cache_tokens),
+        self.qwen3_rows = ((inference, self.adaptive_mtp),
                            (experimental, self.esp_strength_percent), (experimental, self.volta_long_attention),
                            (experimental, self.pp), (experimental, self.pipeline_chunks),
                            (experimental, attention_note), (experimental, impact_button))
@@ -779,7 +780,7 @@ class NInferGui(QWidget):
             elif isinstance(widget, QSpinBox):
                 values[name] = widget.value()
             elif isinstance(widget, QComboBox):
-                values[name] = widget.currentText()
+                values[name] = widget.currentData() if name == "qwen4_profile" else widget.currentText()
             else:
                 values[name] = widget.text()
         return values
@@ -803,7 +804,7 @@ class NInferGui(QWidget):
             elif isinstance(widget, QSpinBox):
                 valid = type(value) is int and widget.minimum() <= value <= widget.maximum()
             elif isinstance(widget, QComboBox):
-                valid = type(value) is str and value in [widget.itemText(i) for i in range(widget.count())]
+                valid = type(value) is str and (widget.findData(value) >= 0 if name == "qwen4_profile" else widget.findText(value) >= 0)
             else:
                 valid = type(value) is str
             if not valid:
@@ -829,7 +830,10 @@ class NInferGui(QWidget):
                 elif isinstance(widget, QSpinBox):
                     widget.setValue(value)
                 elif isinstance(widget, QComboBox):
-                    widget.setCurrentText(value)
+                    if name == "qwen4_profile":
+                        widget.setCurrentIndex(widget.findData(value))
+                    else:
+                        widget.setCurrentText(value)
                 else:
                     widget.setText(value)
         finally:
@@ -1314,10 +1318,10 @@ class NInferGui(QWidget):
         df2 = qwen4 and self.spec.currentText() == 'dflash'
         self.draft_selection.setEnabled(df2)
         self.draft_selection_interval.setEnabled(df2 and self.draft_selection.currentText() != 'fixed')
-        frozen = qwen4 and self.qwen4_profile.currentText() in QWEN4_FROZEN_PROFILES
+        frozen = qwen4 and self.qwen4_profile.currentData() in QWEN4_FROZEN_PROFILES
         dense = df2 and self.draft_selection.currentText() == 'fixed' and self.volta_fast_decode.isChecked()
-        rows = df2 and self.qwen4_profile.currentText() in QWEN4_DF2_PROFILES and self.prefill_chunk.value() > 256
-        long_df2 = dense and self.tp.currentText() == '4' and self.max_concurrency.value() == 1 and not self.vision.isChecked() and not self.ram_kv.isChecked() and self.qwen4_profile.currentText() in QWEN4_DF2_PROFILES
+        rows = df2 and self.qwen4_profile.currentData() in QWEN4_DF2_PROFILES and self.prefill_chunk.value() > 256
+        long_df2 = dense and self.tp.currentText() == '4' and self.max_concurrency.value() == 1 and not self.vision.isChecked() and not self.ram_kv.isChecked() and self.qwen4_profile.currentData() in QWEN4_DF2_PROFILES
         for control, enabled in ((self.qwen4_short_dense_attention, dense), (self.qwen4_df2_row_prefill, rows), (self.qwen4_df2_long_context, long_df2)):
             if frozen and control is self.qwen4_short_dense_attention:
                 control.setChecked(True)
@@ -1326,7 +1330,7 @@ class NInferGui(QWidget):
                 if not enabled:
                     control.setChecked(False)
                 control.setEnabled(enabled)
-        disable_reuse = df2 or (qwen4 and self.ram_kv.isChecked())
+        disable_reuse = qwen4 and self.ram_kv.isChecked()
         if disable_reuse:
             self.prefix_reuse.setChecked(False)
         self.prefix_reuse.setEnabled(not disable_reuse)
@@ -1370,7 +1374,7 @@ class NInferGui(QWidget):
     def _qwen4_profile_changed(self, profile: str) -> None:
         if self.process is not None:
             return
-        self._set_options(qwen4_configuration(profile))
+        self._set_options(qwen4_configuration(self.qwen4_profile.currentData()))
 
     def start_server(self) -> None:
         error = self._validate()

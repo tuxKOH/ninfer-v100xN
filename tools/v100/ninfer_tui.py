@@ -21,7 +21,7 @@ from urllib.request import ProxyHandler, build_opener
 
 if __package__:
     from .gui_cache import CacheMonitor
-    from .launcher_command import (QWEN4_DF2_PROFILES, build_command, display_command,
+    from .launcher_command import (QWEN4_DF2_PROFILES, QWEN4_RECOMMENDED, build_command, display_command,
                                    qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
                                    runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from .launcher_configs import HARDWARE_PROFILES, hardware_configuration
@@ -30,7 +30,7 @@ if __package__:
     from .launcher_resources import DEFAULT_RAM_RATIO, QUASAR_V3_ID, ram_kv_cap
 else:
     from gui_cache import CacheMonitor
-    from launcher_command import (QWEN4_DF2_PROFILES, build_command, display_command,
+    from launcher_command import (QWEN4_DF2_PROFILES, QWEN4_RECOMMENDED, build_command, display_command,
                                   qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
                                   runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from launcher_configs import HARDWARE_PROFILES, hardware_configuration
@@ -92,6 +92,7 @@ QWEN4_PROFILES = {'native': 'Native QSA', 'tp2-mtp4': 'Experimental TP2 W16 MTP4
 for name, (policy, lanes) in QWEN4_DF2_PROFILES.items():
     mode = 'DF2-7' if policy == 'fixed' else 'MTP4 + DF2-7 adaptive'
     QWEN4_PROFILES[name] = f'TP4 W16 / {mode} / {lanes} x {"4K" if lanes == 8 else "256K"}'
+QWEN4_PROFILES = QWEN4_RECOMMENDED | {k: v for k, v in QWEN4_PROFILES.items() if k not in QWEN4_RECOMMENDED}
 COMMAND_FIELDS = {
     'max_context': 'context', 'prefill_chunk': 'chunk', 'spec': 'backend',
     'draft_tokens': 'drafts', 'lm_head_draft': 'optimized', 'cuda_graph': 'graphs',
@@ -498,7 +499,7 @@ FIELDS = [
     ('ram_window', 'RAM-KV GPU cap per request (0 auto)', None),
     ('ram_ratio', 'RAM-KV context tokens per GPU token', None), ('ram_budget', 'RAM archive bytes', None),
     ('graphs', 'CUDA Graphs', (False, True)), ('prefix_reuse', 'Prefix cache', (False, True)),
-    ('prefix_cache_tokens', 'History RAM tokens (384K ~12.8 GiB + state; 0 off)', None),
+    ('prefix_cache_tokens', 'History RAM tokens (0 disables branches)', None),
     ('thinking', 'Default thinking', (False, True)), ('greedy', 'Force greedy', (False, True)),
     ('thinking_budget', 'Thinking token cap (0 off)', None),
     ('preserve_thinking', 'Preserve thinking', (False, True)),
@@ -513,7 +514,7 @@ QWEN4_FIELDS = [
      choices)
     for key, label, choices in FIELDS
     if key not in {'pp', 'pipeline_chunks', 'kv_dtype', 'adaptive_mtp',
-                   'long_attention', 'esp_strength_percent', 'prefix_cache_tokens'}
+                   'long_attention', 'esp_strength_percent'}
 ]
 FIELDS = [item for item in FIELDS if item[0] not in {'draft_selection', 'draft_selection_interval',
                                                      'qwen4_short_dense_attention', 'qwen4_df2_row_prefill', 'qwen4_df2_long_context'}]

@@ -2,6 +2,19 @@
 
 [中文](README.zh-CN.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Detailed measurements](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## Latest · [v0.4.1](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.1) · Qwen4 prefix tree and image cache
+
+Return to an earlier conversation after another request and reuse its saved prompt checkpoints.
+WebUI, GUI and TUI highlight [three TP4 presets](docs/qwen4-release.md) with history enabled.
+Choose **MTP4 (1M)** for long context, **DF2-7 (256K)** for code or **Adaptive (256K)** for reasoning followed by code.
+
+## Sponsors and thanks
+
+**meglinge** (qh984963655@outlook.com) lent us the first four-GPU server for over a week.
+**胡桃的C137伺服器工坊** lent us the second. Their support made these V100 tests possible.
+
+[Buy me a coffee on Afdian](https://afdian.com/a/tuxjhtd) to support further development.
+
 ## v0.4.0 · Qwen4 DFlash2, adaptive inference and TP4 concurrency
 
 On four NVLink V100-SXM2 16 GB GPUs, Qwen4-35B-A3B delivers **607.7 / 545.3 tok/s

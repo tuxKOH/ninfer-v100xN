@@ -1002,6 +1002,8 @@ pages cannot satisfy its complete entitlement; the Engine never admits it and la
 older request to recover capacity. Startup rejects a KV pool smaller than one sequence, too small to
 provide one page per configured lane, or larger than all configured lanes could use.
 
+Qwen4 uses a [per-lane prefix tree](qwen4-release.md#prefix-tree-in-v041) for complete GPU KV, including DF2 and adaptive text. It saves prefill checkpoints only. The following turn and response checkpoint rules describe the 27B engine.
+
 Compatible resident prefixes are reused for both text and multimodal histories unless the server is
 started with `--no-prefix-reuse`. A multimodal hit requires matching token types, three-axis MRoPE
 positions, encoded-media digest, grid, and consumer spans; changing an earlier image or video

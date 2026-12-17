@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from gui_cache import CacheMonitor
-from launcher_command import (QWEN4_DF2_PROFILES, QWEN4_MODEL, QWEN4_NATIVE_CONTEXT,
+from launcher_command import (QWEN4_RECOMMENDED, QWEN4_DF2_PROFILES, QWEN4_MODEL, QWEN4_NATIVE_CONTEXT,
                               QWEN4_PROFILES, build_command, display_command, local_path, qwen4_configuration, qwen4_defaults,
                               runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
 from launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
@@ -335,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
                     active = app.running_settings
                 self.json({'token': app.token, 'defaults': app.defaults, 'profiles': profiles,
                            'hardware_profiles': {key: profile[0] for key, profile in HARDWARE_PROFILES.items()},
-                           'df2_profiles': QWEN4_DF2_PROFILES,
+                           'df2_profiles': QWEN4_DF2_PROFILES, 'recommended': QWEN4_RECOMMENDED,
                            'active': active, 'workspace': str(app.repo)})
             except (OSError, ValueError) as error:
                 self.json({'error': str(error)}, 400)
@@ -406,6 +406,9 @@ class Handler(BaseHTTPRequestHandler):
             if model == '35b':
                 profile = body['profile']
                 values = qwen4_configuration(profile)
+                artifact = os.environ.get('NINFER_35B_ARTIFACT_' + profile.upper().replace('-', '_'))
+                if artifact:
+                    values['artifact'] = artifact
                 if profile in QWEN4_DF2_PROFILES:
                     mode = '固定 DF2-7' if values['draft_selection'] == 'fixed' else 'MTP4 + DF2-7 自适应'
                     note = (f"TP4 {mode}，{values['max_concurrency']} 路，每路 {values['max_context']} token。"

@@ -1,4 +1,4 @@
-# v0.4.0 · Qwen4 TP4 DFlash2 and adaptive inference
+# v0.4.1 · Qwen4 TP4 DFlash2 and adaptive inference
 
 This release adds experimental Qwen4-35B-A3B native MTP4, DFlash2-7,
 adaptive MTP4/DF2 and up to eight TP4 text requests to the public Engine,
@@ -12,7 +12,7 @@ FC32 container with BF16 target head, W8 MTP head, embedded bound index and
 offline MoE controls. Set `NINFER_35B_ARTIFACT` to its path or place
 `model-bf16-fc32-index.ninfer` or `model-bf16-fc32-index-df2.ninfer` under
 `models/`. The native profile uses greedy text, one request, 1,048,576 INT8
-group-64 KV tokens, chunk 4096, a 30K reasoning budget and prefix reuse off.
+group-64 KV tokens, chunk 4096, a 30K reasoning budget and prefix reuse on.
 The older public FC32 file alone lacks the required index. Saved settings
 remain unchanged.
 
@@ -34,8 +34,33 @@ Single-request `tp4-adaptive` uses ordinary sparse decode and row prefill off.
 `tp4-dflash7-c8` and `tp4-adaptive-c8` reserve 4096 tokens per lane with chunk2048;
 they enable row prefill, and only fixed DF2 enables short dense attention.
 They do not imply eight simultaneous 1M contexts. DF2/adaptive is text-only
-and recomputes prefixes. Complete-GPU-KV None/MTP supports prefix reuse,
+and supports prefix reuse. Complete-GPU-KV None/MTP supports prefix reuse,
 including supported Vision requests. RAM-KV does not gain this reuse.
+
+### Prefix tree in v0.4.1
+
+The three starred presets are full-speed MTP4, fixed DF2-7 and adaptive
+`tp4-adaptive-frozen` (FC32 with embedded DF2, 256K, phase selection).
+Regenerate a preset to replace old saved cache settings. WebUI deployments
+can supply a separate path per preset, for example
+`NINFER_35B_ARTIFACT_TP4_DFLASH7`, `NINFER_35B_ARTIFACT_TP4_MTP4_FROZEN`
+and `NINFER_35B_ARTIFACT_TP4_ADAPTIVE_FROZEN`.
+
+For images select full-speed MTP4 and enable Vision. DF2 and adaptive remain text-only.
+The CPU or GPU encoder caches up to 128 MiB of final BF16 embeddings in host RAM,
+keyed by media digest, type and grid. A changed prompt can reuse these rows even
+when its token prefix misses. Only model prefix hits count toward cached tokens.
+
+The engine restores the longest compatible saved prefill checkpoint per lane.
+Generated continuations are not archived as new checkpoints. MTP lookahead
+must match. Only restored tokens count as hits. On a fork, packed KV and
+attention index data are copied to host memory. DF2 also retains its draft ring.
+The default 384000-token history budget is divided among lanes. FIFO eviction
+charges each archived path in 64-token pages, including shared prefixes.
+Over-budget paths cannot be archived. The budget does not limit process RSS.
+Use `--prefix-cache-tokens 0` for current-path reuse only or
+`--no-prefix-reuse` for cold requests. Prior benchmark figures below used
+their stated cache settings.
 
 ## Model acquisition and conversion
 

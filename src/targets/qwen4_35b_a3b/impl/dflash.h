@@ -66,6 +66,10 @@ public:
     ~DFlash();
     DFlash(const DFlash&)=delete;
     DFlash& operator=(const DFlash&)=delete;
+    static constexpr std::size_t prefix_bytes=2ULL*DFlashConfig::layers*DFlashConfig::kv_heads*
+        DFlashConfig::window*DFlashConfig::head_dim*sizeof(std::uint16_t);
+    void save_prefix(std::span<std::byte> image,int frontier);
+    void restore_prefix(std::span<const std::byte> image,int frontier);
     void reset();
     // Original target HC inputs, [2048,5,T] or [10240,T]. FP16 target images
     // explicitly round to BF16 before the original-BF16 feature projection.

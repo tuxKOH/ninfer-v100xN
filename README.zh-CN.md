@@ -2,6 +2,19 @@
 
 [English](README.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [详细测评](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## 最新版本 · [v0.4.1](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.1) · Qwen4 前缀树和图片缓存
+
+插入其他请求后，切回之前的会话也能复用已保存的输入检查点。
+WebUI、GUI 和 TUI 置顶[三套推荐配置](docs/qwen4-release.md)，默认开启历史分支。
+长上下文选 **全速 MTP4（1M）**，写代码选 **固定 DF2-7（256K）**，先思考再写代码选 **自适应（256K）**。
+
+## 赞助与致谢
+
+感谢 **meglinge**（qh984963655@outlook.com）借出一号四卡机一周以上，感谢 **胡桃的C137伺服器工坊** 借出二号四卡机。
+有了两位的支持，我们才能在四张 V100 上反复优化和验证。
+
+想支持后续开发，欢迎[在爱发电请我喝杯咖啡](https://afdian.com/a/tuxjhtd)。
+
 ## v0.4.0 · Qwen4 DFlash2、自适应与四卡并发
 
 Qwen4-35B-A3B 在四张 NVLink V100-SXM2 16 GB 上实测，代码输入 2K／85K

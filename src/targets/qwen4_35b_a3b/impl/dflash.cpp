@@ -115,6 +115,31 @@ struct DFlash::Impl {
   primary();
  }
  void primary(int r=0)const{CUDA_CHECK(cudaSetDevice(execution.dev[r]->device));}
+ template<bool Save>
+ void transfer_prefix(std::conditional_t<Save,std::span<std::byte>,std::span<const std::byte>> image,int frontier){
+  if(image.size()!=DFlash::prefix_bytes || frontier<=0 || (Save && frontier!=length))
+   throw std::logic_error("invalid DF2 prefix frontier");
+  sync();
+  primary(attention_rank);
+  // Keep physical ring order, including the wrapped tail. Before the first
+  // wrap only the occupied rows of each head are defined.
+  constexpr auto pitch=C::head_dim*sizeof(std::uint16_t);
+  const auto bytes=pitch*std::min(frontier,C::window);
+  for(const auto& ring:state.rings)for(const auto& plane:{ring.k,ring.v}){
+   for(int h=0;h<C::kv_heads;++h){
+    auto* ptr=static_cast<std::byte*>(plane.data)+h*plane.nb[2];
+    if constexpr(Save)CUDA_CHECK(cudaMemcpyAsync(image.data(),ptr,bytes,cudaMemcpyDeviceToHost,execution.dev[attention_rank]->stream));
+    else CUDA_CHECK(cudaMemcpyAsync(ptr,image.data(),bytes,cudaMemcpyHostToDevice,execution.dev[attention_rank]->stream));
+    image=image.subspan(C::window*pitch);
+   }
+  }
+  sync();
+  if constexpr(!Save){
+   length=frontier;
+   ops::set_i32_scalar(state.length,length,device.stream);
+   ops::set_i32_scalar(state.width,C::width,device.stream);
+  }
+ }
  void sync()const{for(int r=0;r<4;++r)execution.dev[r]->synchronize();primary();}
  void linear(const Tensor& x,const ops::DFlash2LinearWeight& w,Tensor& out){ops::dflash2_linear(x,w,work,out,device.stream);}
  DFlashProposal proposal()const{return {state.normalized.slice(1,1,C::drafts),state.gate};}
@@ -220,6 +245,8 @@ DFlash::DFlash(std::span<const DFlashWeights> w,const Weight& e,ExecutionContext
  impl_=std::make_unique<Impl>(w,e,ec,events,arena,scratch,graph,owner);reset();
 }
 DFlash::~DFlash()=default;
+void DFlash::save_prefix(std::span<std::byte> image,int frontier){impl_->transfer_prefix<true>(image,frontier);}
+void DFlash::restore_prefix(std::span<const std::byte> image,int frontier){impl_->transfer_prefix<false>(image,frontier);}
 void DFlash::reset(){auto& p=*impl_;p.primary();p.length=0;ops::set_i32_scalar(p.state.length,0,p.device.stream);ops::set_i32_scalar(p.state.width,C::width,p.device.stream);}
 int DFlash::frontier()const noexcept{return impl_->length;}
 std::size_t DFlash::graph_node_count()const noexcept{return impl_->graph_nodes+(impl_->batch_exec.ready()?impl_->batch_definition.node_count():0);}

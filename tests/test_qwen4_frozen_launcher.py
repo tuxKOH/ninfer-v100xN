@@ -91,7 +91,8 @@ class FrozenLauncher(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'requires FC32'):
             validate_qwen4(settings, self.path)
         self.write()
-        for key, bad in [('greedy', False), ('vision', True), ('max_concurrency', 2),
+        validate_qwen4(settings | {'vision': True, 'vision_device': 'gpu'}, self.path)
+        for key, bad in [('greedy', False), ('max_concurrency', 2),
                          ('draft_tokens', 5), ('cuda_graph', False)]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 validate_qwen4(settings | {key: bad}, self.path)

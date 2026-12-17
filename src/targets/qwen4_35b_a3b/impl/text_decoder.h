@@ -72,6 +72,8 @@ public:
     [[nodiscard]] bool prefix_prefill_compatible(std::size_t old_prompt,std::size_t new_prompt)const noexcept;
     [[nodiscard]] std::size_t prefix_checkpoint_bytes()const;
     // The target distribution is saved before MTP overwrites the logit buffer.
+    std::vector<std::byte> archive_prefix(int begin,int end);
+    void replay_prefix(int begin,int end,std::span<const std::byte> data);
     void save_prefix_target_logits(std::span<std::byte> image);
     void save_prefix_checkpoint(std::span<std::byte> image);
     void restore_prefix_checkpoint(int frontier,std::span<const std::byte> image,

@@ -29,7 +29,13 @@ QWEN4_DF2_PROFILES = {
     'tp4-adaptive-c8': ('throughput', 8),
 }
 QWEN4_FROZEN_PROFILES = ('tp4-mtp4-frozen', 'tp4-adaptive-frozen')
-QWEN4_PROFILES = (*QWEN4_FROZEN_PROFILES, 'native', 'tp2-mtp4', 'tp4-mtp4', *QWEN4_DF2_PROFILES)
+QWEN4_RECOMMENDED = {
+    'tp4-mtp4-frozen': '★ 推荐 · TP4 全速 MTP4 · 1M',
+    'tp4-dflash7': '★ 推荐 · TP4 固定 DF2-7 · 256K',
+    'tp4-adaptive-frozen': '★ 推荐 · TP4 自适应 MTP4 + DF2 · 256K',
+}
+QWEN4_PROFILES = (*QWEN4_RECOMMENDED, 'native', 'tp2-mtp4', 'tp4-mtp4',
+                  *(p for p in QWEN4_DF2_PROFILES if p not in QWEN4_RECOMMENDED))
 QWEN4_DF2_OPTIONS = {'qwen4_short_dense_attention': False, 'qwen4_df2_row_prefill': False, 'qwen4_df2_long_context': False}
 
 
@@ -49,7 +55,7 @@ def qwen4_defaults(repo: Path) -> dict:
         'max_concurrency': 1, 'spec': 'mtp', 'draft_tokens': 4, 'adaptive_mtp': False,
         'draft_selection': 'fixed', 'draft_selection_interval': 512,
         'lm_head_draft': True, 'cuda_graph': True, 'vision': False, 'vision_device': 'cpu',
-        'prefix_reuse': True, 'prefix_cache_tokens': 0, 'default_max_tokens': 4096,
+        'prefix_reuse': True, 'prefix_cache_tokens': 384000, 'default_max_tokens': 4096,
         'thinking_budget': QWEN4_THINKING_BUDGET,
         'esp_strength_percent': 0, 'ram_kv': False, 'volta_fast_decode': False,
         'volta_long_attention': False,
@@ -109,7 +115,7 @@ def qwen4_backend_settings(spec: str) -> dict:
     result = {'qwen4_profile': 'native', 'draft_selection': 'fixed', 'draft_tokens': 4,
               'lm_head_draft': spec != 'none', **QWEN4_DF2_OPTIONS}
     if spec == 'dflash':
-        result.update(draft_tokens=7, prefix_reuse=False)
+        result.update(draft_tokens=7)
     return result
 
 
@@ -130,7 +136,7 @@ def qwen4_df2_configuration(profile: str = 'tp4-dflash7') -> dict:
             'volta_long_attention': False, 'esp_strength_percent': 0,
             'kv_dtype': 'int8', 'vision': False,
             'vision_api_base_url': '', 'vision_api_model': '', 'ram_kv': False,
-            'prefix_reuse': False, 'presence_penalty': '', 'frequency_penalty': '',
+            'prefix_reuse': True, 'prefix_cache_tokens': 384000, 'presence_penalty': '', 'frequency_penalty': '',
             'greedy': True, 'thinking_budget': QWEN4_THINKING_BUDGET}
 
 
@@ -262,12 +268,12 @@ def validate_qwen4(settings: dict, artifact: Path) -> None:
         raise ValueError('Qwen4 W8 requires TP2/TP4 Fast Decode; FC32 requires TP4')
     if frozen:
         adaptive = profile == 'tp4-adaptive-frozen'
-        if (weights != QWEN4_FC32 or tp != 4 or concurrency != 1 or value('vision') or ram or
+        if (weights != QWEN4_FC32 or tp != 4 or concurrency != 1 or (adaptive and value('vision')) or ram or
                 value('vision_api_base_url', '').strip() or not value('greedy') or
                 spec != ('dflash' if adaptive else 'mtp') or int(value('draft_tokens')) != (7 if adaptive else 4) or
                 value('draft_selection', 'fixed') not in (('throughput', 'phase', 'phase-probe') if adaptive else ('fixed',)) or
                 not all(value(key) for key in ('lm_head_draft', 'cuda_graph', 'volta_fast_decode'))):
-            raise ValueError('Frozen TP4 requires FC32, C1 text, greedy, complete GPU KV and optimized MTP4/DF2')
+            raise ValueError('Frozen TP4 requires FC32, C1, greedy, complete GPU KV and optimized MTP4/DF2')
         validate_frozen_artifact(artifact)
     elif profile == 'tp4-mtp4':
         if (weights not in (QWEN4_W16, QWEN4_FC32) or tp != 4 or value('spec') != 'mtp' or
@@ -365,8 +371,7 @@ def build_command(repo: Path, settings: dict, request_log: Path, secrets: dict) 
                       ('kv_dtype', '--kv-dtype'), ('prefill_chunk', '--prefill-chunk'),
                       ('max_concurrency', '--max-concurrency'), ('default_max_tokens', '--default-max-tokens')):
         option(flag, str(value(key)).strip())
-    if settings.get('model_profile') != '35b':
-        option('--prefix-cache-tokens', value('prefix_cache_tokens'))
+    option('--prefix-cache-tokens', value('prefix_cache_tokens'))
     if str(value('pp')) != '1':
         option('--pp', value('pp'))
         option('--pipeline-chunks', value('pipeline_chunks'))
@@ -405,7 +410,7 @@ def build_command(repo: Path, settings: dict, request_log: Path, secrets: dict) 
     command.extend(esp_arguments(value('esp_strength_percent')))
     command.extend(qwen4_arguments(settings))
     no_reuse = not value('prefix_reuse') or (settings.get('model_profile') == '35b' and
-                                            (value('ram_kv') or spec == 'dflash'))
+                                            value('ram_kv'))
     for enabled, flag in ((not value('cuda_graph'), '--no-cuda-graph'),
                           (no_reuse, '--no-prefix-reuse'),
                           (value('volta_long_attention'), '--volta-long-attention'),

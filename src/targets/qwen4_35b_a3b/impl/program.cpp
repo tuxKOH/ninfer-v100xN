@@ -1,3 +1,4 @@
+#include "targets/qwen4_35b_a3b/impl/vision_cache.h"
 #include "targets/qwen4_35b_a3b/impl/program.h"
 #include "targets/qwen4_35b_a3b/impl/draft_selection.h"
 #include "core/layout.h"
@@ -19,7 +20,10 @@ struct PrefixCheckpoint {
     std::size_t frontier=0;
     TokenId next=-1;
     bool greedy_tail=false;
-    std::unique_ptr<std::byte[]> image;
+    std::shared_ptr<std::byte[]> image;
+    std::shared_ptr<std::byte[]> ring;
+    // Materialized only on a fork. Paths share the same immutable edges.
+    std::shared_ptr<const std::vector<std::byte>> edge;
 };
 struct PrefixMediaIdentity {
     MediaKind kind;
@@ -205,22 +209,70 @@ public:
         if(produced<1 || produced>count+1 || accepted_drafts!=produced-1)throw std::logic_error("Qwen4 sampler returned an invalid licensed prefix");
         licensed.assign(ids.begin(),ids.begin()+produced);capture(accepted_drafts);
     }
-    std::size_t prefix_match(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& execution_options)const{
-        if(draft || options.ram_kv.gpu_tokens || !execution_options.allow_prefix_reuse || !next.reusable_prefix || retained_ids.empty() ||
-           !decoder.prefix_prefill_compatible(retained_ids.size(),next.ids.size()))
-            return 0;
-        const auto [left,right]=std::mismatch(retained_ids.begin(),retained_ids.end(),next.ids.begin(),next.ids.end());
-        const auto shared=retained_identity.matching(next,static_cast<std::size_t>(left-retained_ids.begin()));
-        for(auto it=checkpoints.rbegin();it!=checkpoints.rend();++it){
+    struct Branch {
+        std::vector<TokenId> ids;
+        PrefixIdentity identity;
+        std::vector<PrefixCheckpoint> path;
+    };
+    std::vector<Branch> branches;
+    std::size_t match_path(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& execution_options,
+                           const std::vector<TokenId>& ids,const PrefixIdentity& identity,
+                           const std::vector<PrefixCheckpoint>& path)const{
+        if(ids.empty() || !decoder.prefix_prefill_compatible(ids.size(),next.ids.size()))return 0;
+        const auto [left,right]=std::mismatch(ids.begin(),ids.end(),next.ids.begin(),next.ids.end());
+        const auto shared=identity.matching(next,static_cast<std::size_t>(left-ids.begin()));
+        for(auto it=path.rbegin();it!=path.rend();++it){
             if(it->frontier>shared || !PrefixIdentity::complete_items(next,it->frontier))continue;
-            if(!mtp)return it->frontier;
-            if(it->frontier<next.ids.size()){
-                if(next.ids[it->frontier]==it->next)return it->frontier;
-            }else if(it->greedy_tail && execution_options.sampling.temperature<=0){
-                return it->frontier;
-            }
+            if(!mtp || (it->frontier<next.ids.size()?next.ids[it->frontier]==it->next:
+                        it->greedy_tail && execution_options.sampling.temperature<=0))return it->frontier;
         }
         return 0;
+    }
+    std::size_t prefix_match(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& exec)const{
+        if(options.ram_kv.gpu_tokens || !exec.allow_prefix_reuse || !next.reusable_prefix)return 0;
+        auto best=match_path(next,exec,retained_ids,retained_identity,checkpoints);
+        for(const auto& branch:branches){
+            if(best==next.ids.size())break;
+            if(branch.ids.size()>best)best=std::max(best,match_path(next,exec,branch.ids,branch.identity,branch.path));
+        }
+        return best;
+    }
+    void fork_prefix(const PreparedPrompt& next,const runtime::ResolvedExecutionOptions& exec,std::size_t reuse){
+        // Save the selected path before FIFO eviction. Restoring a sibling
+        // must never write into an archived image or reuse unrelated KV.
+        std::vector<PrefixCheckpoint> selected;
+        if(reuse && match_path(next,exec,retained_ids,retained_identity,checkpoints)!=reuse){
+            for(auto it=branches.begin();it!=branches.end();++it){
+                if(match_path(next,exec,it->ids,it->identity,it->path)!=reuse)continue;
+                selected=it->path;
+                if(reuse==it->ids.size())branches.erase(it);
+                break;
+            }
+            if(selected.empty())throw std::logic_error("missing historical prefix");
+        }
+        const auto budget=options.prefix_cache_tokens/options.max_concurrency;
+        const auto pages=[](std::size_t n){return (n+63)/64*64;};
+        if(!checkpoints.empty() && (!selected.empty() || reuse<retained_ids.size()) &&
+           pages(retained_ids.size())<=budget && !retained_ids.empty()){
+            auto tokens=pages(retained_ids.size()),states=checkpoints.size();
+            for(const auto& branch:branches){tokens+=pages(branch.ids.size());states+=branch.path.size();}
+            while(!branches.empty() && (tokens>budget || states>prefix_image_limit)){
+                tokens-=pages(branches.front().ids.size());states-=branches.front().path.size();
+                branches.erase(branches.begin());
+            }
+            int begin=0;
+            for(auto& node:checkpoints){
+                if(!node.edge)node.edge=std::make_shared<const std::vector<std::byte>>(
+                    decoder.archive_prefix(begin,node.frontier));
+                begin=node.frontier;
+            }
+            branches.push_back({retained_ids,retained_identity,checkpoints});
+        }
+        if(!selected.empty()){
+            checkpoints=std::move(selected);
+            retained_prefix_end=0;
+            replay_edges=true;
+        }
     }
     runtime::BeginSummary begin_summary()const{
         const auto reuse=plan.description.reusable_prompt_tokens;
@@ -230,6 +282,7 @@ public:
                 .reused_prompt_tokens=reuse,.prefix_reuse_path=path};
     }
     void clear_prefix()noexcept{
+        branches.clear();replay_edges=false;
         retained_ids.clear();
         retained_identity={};
         checkpoints.clear();
@@ -265,9 +318,11 @@ public:
         PrefixCheckpoint checkpoint;
         if(checkpoint_here(end,final)){
             if(checkpoints.size()==prefix_image_limit){
-                checkpoint.image=std::move(checkpoints.front().image);
                 checkpoints.erase(checkpoints.begin());
-            }else checkpoint.image=std::make_unique_for_overwrite<std::byte[]>(prefix_image_bytes);
+                // The new first edge now starts at the root.
+                if(!checkpoints.empty())checkpoints.front().edge.reset();
+            }
+            checkpoint.image=std::make_shared_for_overwrite<std::byte[]>(prefix_image_bytes);
             checkpoint.frontier=end;
             checkpoint.greedy_tail=final && host_config.temperature<=0;
             decoder.save_prefix_target_logits(std::span(checkpoint.image.get(),prefix_image_bytes));
@@ -281,6 +336,10 @@ public:
         }
         if(checkpoint.image){
             decoder.save_prefix_checkpoint(std::span(checkpoint.image.get(),prefix_image_bytes));
+            if(draft){
+                checkpoint.ring=std::make_shared_for_overwrite<std::byte[]>(DFlash::prefix_bytes);
+                draft->save_prefix({checkpoint.ring.get(),DFlash::prefix_bytes},end);
+            }
             checkpoints.push_back(std::move(checkpoint));
         }
         prefill_offset=end;frontier=prefill_offset;
@@ -328,8 +387,9 @@ public:
     PrefixIdentity retained_identity;
     std::vector<PrefixCheckpoint> checkpoints;
     std::size_t prefix_image_bytes=0,prefix_image_limit=0,chunk_checkpoint_interval=1,retained_prefix_end=0;
-    bool capture_prefix=false;
+    bool capture_prefix=false,replay_edges=false;
     Clock::time_point decode_begin;
+    VisionCache cpu_images;
     std::shared_ptr<const HostVisionWeights> host_vision;
 };
 Program::Program(std::span<const ModelView> weights,ExecutionContext& execution,const EngineOptions& options,
@@ -345,7 +405,12 @@ double Program::prepare_media(PreparedPrompt& prompt,const PreparationControl& c
     if(!lanes_[0]->host_vision || !prompt.has_media())return 0;
     const auto started=Clock::now();
     for(auto& item:prompt.vision_items){
-        item.host_embeddings=encode_host_vision(*lanes_[0]->host_vision,item.patches,item.grid,control);
+        auto& cache=lanes_[0]->cpu_images;
+        if(auto rows=cache.lookup(item))item.host_embeddings=*rows;
+        else{
+            item.host_embeddings=encode_host_vision(*lanes_[0]->host_vision,item.patches,item.grid,control);
+            cache.save(item,item.host_embeddings);
+        }
         std::vector<std::uint16_t>().swap(item.patches);
     }
     return std::chrono::duration<double>(Clock::now()-started).count();
@@ -387,6 +452,9 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
     const bool greedy=plan.execution.sampling.temperature<=0 && !p.capture_logits;
     double vision_seconds=0.0;
     p.retained_prefix_end=p.retained_ids.size();
+    const bool cacheable=!p.options.ram_kv.gpu_tokens && plan.execution.allow_prefix_reuse && prompt.reusable_prefix;
+    if(cacheable)p.fork_prefix(prompt,plan.execution,reuse);
+    else p.clear_prefix();
     const PrefixCheckpoint* restored=nullptr;
     if(reuse){
         const auto beyond=std::upper_bound(p.checkpoints.begin(),p.checkpoints.end(),reuse,
@@ -396,11 +464,20 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
             throw std::logic_error("Qwen4 planned prefix checkpoint is unavailable");
         restored=&p.checkpoints.back();
         p.decoder.restore_prefix_checkpoint(reuse,std::span(restored->image.get(),p.prefix_image_bytes),prompt.ids,greedy);
+        if(p.replay_edges){
+            int begin=0;
+            for(const auto& node:p.checkpoints){
+                p.decoder.replay_prefix(begin,node.frontier,*node.edge);
+                begin=node.frontier;
+            }
+            p.replay_edges=false;
+        }
+        if(p.draft)p.draft->restore_prefix({restored->ring.get(),DFlash::prefix_bytes},reuse);
         const auto started=Clock::now();
         p.decoder.set_vision(prompt,reuse);
         vision_seconds=std::chrono::duration<double>(Clock::now()-started).count();
     }else{
-        p.clear_prefix();
+        p.checkpoints.clear();p.retained_ids.clear();p.retained_identity={};
         p.decoder.reset(prompt.ids.size(),greedy);
         if(prompt.has_media()){
             const auto started=Clock::now();
@@ -410,15 +487,15 @@ runtime::PrefillStepResult Program::start_prefill_lane(std::uint32_t lane,Prepar
         p.decoder.set_proposal_vocabulary(prompt.ids);
     }
     p.install(plan.execution.sampling);p.prompt=std::move(prompt);p.plan=std::move(plan);
-    if(p.draft){p.primary();p.draft->reset();}
+    if(p.draft && !reuse){p.primary();p.draft->reset();}
     p.selection.reset(p.prompt.starts_in_reasoning || p.prompt.ids.back()==kThinkingOpenToken);
     p.last_proposer=-1;
     p.timings={.vision_seconds=vision_seconds};p.stats={.backend=p.options.speculative.backend,.enabled=p.mtp || bool(p.draft),.draft_window=p.options.speculative.draft_tokens,
         .accepted_per_position=std::vector<std::uint64_t>(p.options.speculative.draft_tokens,0)};
-    p.capture_prefix=!p.draft && !p.options.ram_kv.gpu_tokens && p.plan.execution.allow_prefix_reuse && p.prompt.reusable_prefix;
+    p.capture_prefix=cacheable;
     if(p.capture_prefix){
         p.prefix_image_bytes=p.decoder.prefix_checkpoint_bytes();
-        p.prefix_image_limit=prefix_state_budget/lanes_.size()/p.prefix_image_bytes;
+        p.prefix_image_limit=prefix_state_budget/lanes_.size()/(p.prefix_image_bytes+(p.draft?DFlash::prefix_bytes:0));
         p.capture_prefix=p.prefix_image_limit!=0;
         const auto intervals=std::max<std::size_t>(1,p.prefix_image_limit-unsigned(p.prefix_image_limit!=0));
         const auto span=(p.prompt.ids.size()+intervals-1)/intervals;

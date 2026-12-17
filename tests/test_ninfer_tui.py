@@ -181,7 +181,7 @@ class LaunchContract(unittest.TestCase):
         native = settings.command()
         self.assertIn('--vision', native)
         self.assertNotIn('--no-prefix-reuse', native)
-        self.assertNotIn('--prefix-cache-tokens', native)
+        self.assertIn('--prefix-cache-tokens', native)
         self.assertFalse(any(arg.startswith('--qwen4-') for arg in native))
         write_identity(QWEN4_FC32)
         settings.apply_profile('tp4-mtp4')
@@ -396,7 +396,7 @@ class LaunchContract(unittest.TestCase):
                                    ('--max-context', '4096' if lanes == 8 else '262144'),
                                    ('--kv-capacity', '4096' if lanes == 8 else '262144')):
                     self.assertEqual(command[command.index(key) + 1], value)
-                self.assertIn('--no-prefix-reuse', command)
+                self.assertNotIn('--no-prefix-reuse', command)
                 self.assertIn('--greedy', command)
                 self.assertEqual('--qwen4-df2-row-prefill' in command, lanes == 8 or selection == 'fixed')
                 self.assertEqual('--qwen4-short-dense-attention' in command, selection == 'fixed')
@@ -708,7 +708,7 @@ class LaunchContract(unittest.TestCase):
             self.assertIn(text, captured, captured.decode(errors='replace'))
         expect(b'NInfer V100')
         os.write(master, b'fj\n')
-        expect(b'TP4 W16 / DF2-7')
+        expect('推荐 · TP4 固定 DF2-7'.encode())
         os.write(master, b'f\n')
         expect(b'Profile: custom')
         os.write(master, b's')

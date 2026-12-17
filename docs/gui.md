@@ -25,15 +25,15 @@ PyQt 在 **模型 → 执行配置** 中选择预设。选择含 DFlash2 草稿�
 
 | 预设 | 解码策略 | 最大并发 | 每路上下文与 KV | Prefill chunk | 启用的 DF2 实验 |
 | --- | --- | ---: | ---: | ---: | --- |
-| `tp4-dflash7` | 固定 DF2-7 | 1 | 262144 | 4096 | 无 |
+| `tp4-dflash7` | 固定 DF2-7 | 1 | 262144 | 4096 | 短稠密注意力、按行预填充、长上下文验证 |
 | `tp4-adaptive` | MTP4 + DF2-7 自适应 | 1 | 262144 | 4096 | 无 |
 | `tp4-dflash7-c8` | 固定 DF2-7 | 8 | 4096 | 2048 | 短稠密注意力、按行预填充 |
 | `tp4-adaptive-c8` | MTP4 + DF2-7 自适应 | 8 | 4096 | 2048 | 按行预填充 |
 
 上述预设均开启 Fast Decode、CUDA Graph 和 Greedy，使用 TP4 纯文本与完整 GPU INT8 KV。
-关闭前缀复用、Vision 和 RAM-KV，presence 和 frequency penalty 必须为 0。
+开启前缀复用，关闭 Vision 和 RAM-KV，presence 和 frequency penalty 必须为 0。
 预设保留本机模型路径与 API 地址。每路独立保留 KV，增加并发或上下文都会增加显存需求。
-八路预设默认最多输出 1024 个 token，单路为 4096，实际可用长度受剩余上下文限制。
+八路预设默认最多输出 1024 个 token，单路为 128000，实际可用长度受剩余上下文限制。
 
 在 **推理** 中修改 **DF2 / MTP4 选择**。`fixed` 仅用 DF2-7。
 `throughput` 按每个已提交 token 的实测耗时选择原生 MTP4 或 DF2-7，计入探测、验证和双方历史维护。
@@ -299,6 +299,8 @@ API 客户端也可读取缓存命中数：OpenAI Chat 使用
 `usage.prompt_tokens_details.cached_tokens`（流式需 `stream_options.include_usage:true`），
 Responses 使用 `usage.input_tokens_details.cached_tokens`，Anthropic Messages 使用
 `usage.cache_read_input_tokens`。详见 [HTTP serving](serving.md)。
+
+以下为 27B 的缓存规则。35B 的三套推荐预设默认开启[前缀树](qwen4-release.md#prefix-tree-in-v041)，历史分支默认预算为 384000 tokens。
 
 普通 Text/MTP 请求还会在 RAM 中保存有界的完整循环状态检查点。下一次输入较短或
 只修改后半段时，可恢复公共前缀内最近的检查点，再重算余下部分；命中数只计真正
