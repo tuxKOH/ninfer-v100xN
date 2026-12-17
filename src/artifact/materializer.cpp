@@ -38,7 +38,8 @@ std::uint64_t align_up(std::uint64_t value, std::uint64_t alignment, const char*
 // once every device has finished reading it.
 class Slot {
 public:
-    Slot(std::size_t bytes, std::span<DeviceContext* const> devices) : buffer(bytes) {
+    Slot(std::size_t bytes, std::span<DeviceContext* const> devices)
+        : buffer(bytes + Reader::direct_io_alignment - 1) {
         for (std::size_t i = 0; i < devices.size(); ++i) {
             CUDA_CHECK(cudaSetDevice(devices[i]->device));
             CUDA_CHECK(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming));
@@ -61,6 +62,12 @@ public:
         }
     }
 
+    std::byte* data() const noexcept {
+        constexpr auto alignment=Reader::direct_io_alignment;
+        const auto address=reinterpret_cast<std::uintptr_t>(buffer.data());
+        return reinterpret_cast<std::byte*>((address+alignment-1)&~(alignment-1));
+    }
+
     PinnedHostBuffer buffer;
     std::array<cudaEvent_t, kMaximumDevices> events{};
     std::array<bool, kMaximumDevices> pending{};
@@ -71,6 +78,8 @@ struct CopyRange {
     std::uint64_t source_end   = 0;
     std::byte* destination     = nullptr;
     int device                 = 0;
+    std::uint64_t row_bytes = 0,rows = 1,source_stride = 0;
+    std::uint64_t destination_bytes()const{return row_bytes?row_bytes*rows:source_end-source_begin;}
 };
 
 struct ReadSpan {
@@ -307,11 +316,14 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
         auto& storage = out.objects_.at(placement.object.index);
         const PayloadSpan payload = reader.payload(reader.objects().at(placement.object.index));
         if (placement.device_readable) {
-            storage.mapped_host = std::make_unique<PinnedHostBuffer>(payload.data.size());
+            storage.mapped_host = std::make_unique<PinnedHostBuffer>(payload.data.size(), true);
             std::copy(payload.data.begin(), payload.data.end(),
                       static_cast<std::byte*>(storage.mapped_host->data()));
-            CUDA_CHECK(cudaHostGetDevicePointer(&storage.device[0], storage.mapped_host->data(), 0));
-            storage.device_bytes[0] = payload.data.size();
+            for (int rank=0;rank<device_count;++rank) {
+                CUDA_CHECK(cudaSetDevice(devices[rank]->device));
+                CUDA_CHECK(cudaHostGetDevicePointer(&storage.device[rank], storage.mapped_host->data(), 0));
+                storage.device_bytes[rank] = payload.data.size();
+            }
         } else {
             storage.resource.assign(payload.data.begin(), payload.data.end());
         }
@@ -411,21 +423,27 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                                         cudaMemcpyHostToDevice, devices[slot]->load_stream));
         }
         const auto add_range = [&](std::uint64_t source_offset, std::uint64_t dest_offset,
-                                   std::uint64_t bytes) {
+                                   std::uint64_t bytes,std::uint64_t repetitions=1,
+                                   std::uint64_t source_stride=0) {
+            const PlaneCopy copy{source_offset,dest_offset,bytes,repetitions,source_stride};
+            const auto source_span=copy.source_span(),destination_bytes=copy.destination_bytes();
             if (source_offset > payload.data.size() ||
-                payload.data.size() - source_offset < bytes || dest_offset > placement.bytes ||
-                placement.bytes - dest_offset < bytes) {
+                payload.data.size() - source_offset < source_span || dest_offset > placement.bytes ||
+                placement.bytes - dest_offset < destination_bytes) {
                 throw ArtifactError("materialization plan does not match artifact payload");
             }
             ranges.push_back(CopyRange{
                 .source_begin = checked_add(payload.absolute_offset, source_offset,
                                             "artifact tensor source range overflows u64"),
-                .source_end   = checked_add(payload.absolute_offset + source_offset, bytes,
+                .source_end   = checked_add(payload.absolute_offset + source_offset, source_span,
                                             "artifact tensor source range overflows u64"),
                 .destination  = base + dest_offset,
                 .device       = placement.device,
+                .row_bytes    = repetitions>1?bytes:0,
+                .rows         = repetitions,
+                .source_stride= source_stride,
             });
-            total = checked_add(total, bytes, "artifact tensor byte count overflows u64");
+            total = checked_add(total, destination_bytes, "artifact tensor byte count overflows u64");
         };
         if (placement.copies.empty()) {
             if (payload.data.size() != placement.bytes) {
@@ -434,7 +452,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
             add_range(0, 0, placement.bytes);
         } else {
             for (const PlaneCopy& copy : placement.copies) {
-                add_range(copy.source_offset, copy.dest_offset, copy.bytes);
+                add_range(copy.source_offset,copy.dest_offset,copy.bytes,copy.repetitions,copy.source_stride);
             }
         }
     }
@@ -451,7 +469,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
             written.clear();
             for (const CopyRange& range : ranges) {
                 if (range.device == index) {
-                    written.emplace_back(range.destination, range.source_end - range.source_begin);
+                    written.emplace_back(range.destination, range.destination_bytes());
                 }
             }
             std::sort(written.begin(), written.end());
@@ -498,7 +516,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
         slots.push_back(std::make_unique<Slot>(slot_bytes, devices.first(
                                                                static_cast<std::size_t>(device_count))));
     }
-    out.stats_.peak_staging_bytes = static_cast<std::uint64_t>(slot_bytes) * slot_count;
+    out.stats_.peak_staging_bytes = static_cast<std::uint64_t>(slot_bytes + alignment - 1) * slot_count;
 
     std::size_t next_slot        = 0;
     std::size_t first_unfinished = 0;
@@ -514,7 +532,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                 slot_bytes,
                 align_up(remaining, alignment, "artifact direct I/O request overflows u64")));
             auto destination =
-                std::span<std::byte>(static_cast<std::byte*>(slot.buffer.data()), request);
+                std::span<std::byte>(slot.data(), request);
             const std::size_t bytes_read = reader.read_direct(source, destination);
             const std::uint64_t required = std::min<std::uint64_t>(request, remaining);
             if (bytes_read < required) {
@@ -544,6 +562,32 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                      ++range_index) {
                     const CopyRange& range = ranges[range_index];
                     if (range.device != index) { continue; }
+                    if(range.row_bytes){
+                        const auto stride=range.source_stride,width=range.row_bytes;
+                        auto first=source>range.source_begin?std::min(range.rows,(source-range.source_begin)/stride):0;
+                        auto last=std::min(range.rows,1+(chunk_end-range.source_begin-1)/stride);
+                        const auto partial=[&](std::uint64_t row){
+                            const auto row_begin=range.source_begin+row*stride;
+                            const auto begin=std::max(source,row_begin),end=std::min(chunk_end,row_begin+width);
+                            if(begin>=end)return;
+                            const auto amount=end-begin;
+                            CUDA_CHECK(cudaMemcpyAsync(range.destination+row*width+(begin-row_begin),
+                                slot.data()+(begin-source),amount,cudaMemcpyHostToDevice,devices[device_slot]->load_stream));
+                            copied=checked_add(copied,amount,"artifact copied byte count overflows u64");
+                            out.stats_.per_device_h2d_bytes[device_slot]+=amount;fed=true;
+                        };
+                        if(first<last && range.source_begin+first*stride<source)partial(first++);
+                        if(first<last && range.source_begin+(last-1)*stride+width>chunk_end)partial(--last);
+                        if(first<last){
+                            const auto amount=(last-first)*width;
+                            CUDA_CHECK(cudaMemcpy2DAsync(range.destination+first*width,width,
+                                slot.data()+(range.source_begin+first*stride-source),stride,width,last-first,
+                                cudaMemcpyHostToDevice,devices[device_slot]->load_stream));
+                            copied=checked_add(copied,amount,"artifact copied byte count overflows u64");
+                            out.stats_.per_device_h2d_bytes[device_slot]+=amount;fed=true;
+                        }
+                        continue;
+                    }
                     const std::uint64_t copy_begin = std::max(source, range.source_begin);
                     const std::uint64_t copy_end   = std::min(chunk_end, range.source_end);
                     if (copy_begin >= copy_end) { continue; }
@@ -551,7 +595,7 @@ MaterializedArtifact materialize(const Reader& reader, const MaterializationPlan
                     CUDA_CHECK(cudaMemcpyAsync(
                         range.destination +
                             static_cast<std::size_t>(copy_begin - range.source_begin),
-                        static_cast<std::byte*>(slot.buffer.data()) +
+                        slot.data() +
                             static_cast<std::size_t>(copy_begin - source),
                         amount, cudaMemcpyHostToDevice, devices[device_slot]->load_stream));
                     copied =

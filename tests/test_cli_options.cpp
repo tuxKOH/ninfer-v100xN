@@ -104,6 +104,47 @@ void check_documented() {
           "--ignore-eos is missing from the CLI usage text");
     check(usage.find("--vision-max-tokens") != std::string::npos,
           "--vision-max-tokens is missing from the CLI usage text");
+    check(usage.find("--draft-selection fixed|acceptance|throughput") != std::string::npos &&
+              usage.find("--draft-selection-interval") != std::string::npos,
+          "adaptive proposer selection is missing from CLI help");
+}
+
+void check_draft_selection() {
+    check(!parse_cli(base()).qwen4_df2_long_context && !ninfer::EngineOptions{}.qwen4_df2_long_context,
+          "DF2 long context must be opt-in");
+    check(parse_cli(with({"--qwen4-df2-long-context"})).qwen4_df2_long_context,
+          "CLI lost DF2 long context flag");
+    check(ninfer::cli::usage_text("ninfer").find("--qwen4-df2-long-context") != std::string::npos,
+          "DF2 long context is missing from CLI help");
+    check(parse_cli(base()).speculative.selection_policy == ninfer::DraftSelectionPolicy::Fixed &&
+              parse_cli(base()).speculative.selection_interval == 512,
+          "proposer selection defaults changed");
+    for (const std::string policy : {"fixed", "acceptance", "throughput"}) {
+        const auto selected = parse_cli(with({"--spec", "dflash", "--draft-tokens", "7",
+                                             "--draft-selection", policy,
+                                             "--draft-selection-interval", "256", "--qwen4-hcx-w16", "--qwen4-df2-row-prefill"}));
+        const auto expected = policy == "fixed" ? ninfer::DraftSelectionPolicy::Fixed :
+            policy == "acceptance" ? ninfer::DraftSelectionPolicy::Acceptance : ninfer::DraftSelectionPolicy::Throughput;
+        check(selected.qwen4_df2_row_prefill && selected.qwen4_hcx_w16 && selected.speculative.selection_policy == expected && selected.speculative.selection_interval == 256,
+              "CLI lost draft selection policy or interval");
+    }
+    for (int drafts = 1; drafts <= 5; ++drafts) {
+        check(parse_cli(with({"--spec", "mtp", "--draft-tokens", std::to_string(drafts)}))
+                  .speculative.draft_tokens == static_cast<unsigned>(drafts),
+              "ordinary MTP draft lengths 1..5 changed");
+    }
+    for (const auto& flags : {
+            std::vector<std::string>{"--draft-selection", "throughput"},
+            {"--spec", "mtp", "--draft-tokens", "4", "--draft-selection", "throughput"},
+            {"--spec", "dflash", "--draft-tokens", "6", "--draft-selection", "acceptance"},
+            {"--spec", "dflash", "--draft-tokens", "7", "--draft-selection", "throughput", "--mtp-adaptive"},
+            {"--spec", "dflash", "--draft-tokens", "7", "--draft-selection", "invalid"},
+            {"--draft-selection-interval", "0"}, {"--draft-selection-interval", "-1"}}) {
+        bool rejected = false;
+        try { (void)parse_cli(with(flags)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "CLI accepted an unsupported adaptive proposer configuration");
+    }
 }
 
 void check_vision_budget() {
@@ -111,7 +152,9 @@ void check_vision_budget() {
           "CLI Vision token budget default changed");
     check(parse_cli(with({"--vision", "--vision-max-tokens", "2048"})).vision_max_tokens == 2048,
           "CLI Vision token budget was not parsed");
-    for (const std::string& invalid : {"0", "32769"}) {
+    check(parse_cli(with({"--vision-max-tokens", "65536"})).vision_max_tokens == 65536,
+          "CLI rejected the Qwen4 aggregate Vision budget");
+    for (const std::string& invalid : {"0", "65537"}) {
         bool rejected = false;
         try {
             (void)parse_cli(with({"--vision-max-tokens", invalid}));
@@ -146,6 +189,7 @@ int main() {
           "TP4 CLI lost the four-rank device order");
     check_ignore_eos();
     check_documented();
+    check_draft_selection();
     const auto ram = parse_cli(with({"--max-context", "262144", "--ram-kv-window", "98304",
                                     "--ram-kv-budget-bytes", "32000000000"}));
     check(ram.ram_kv.gpu_tokens == 98304 && ram.kv_capacity.explicit_tokens == 98304 &&

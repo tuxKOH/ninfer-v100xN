@@ -15,7 +15,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 template <class Geometry, int ActiveTokens>
-void launch_exact(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+void launch_exact(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena*, cudaStream_t stream) {
     using NarrowSchedule = Bf16SmallTInnerSchedule<4,
         Geometry::kOutputRows == 256 ? 4 : 1, 1, 8, 2, 4,
         Bf16SmallTActivationAccess::WarpPacked, Bf16WeightCache::Default,
@@ -57,20 +57,20 @@ constexpr auto kNarrow256Launchers = make_launchers<Bf16GemvGeometry<256, 5120>>
 
 } // namespace
 
-void launch_bf16_small_t(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+void launch_bf16_small_t(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena* workspace, cudaStream_t stream) {
     const std::size_t index = static_cast<std::size_t>(x.ne[1] - kBf16SmallTMinTokens);
 #ifdef NINFER_VOLTA_BUILD
     if (weight.k == 5120 && x.ne[1] >= 2 && x.ne[1] <= 16) {
-        if (weight.n == 1280) { kNarrow1280Launchers[index](x, weight, out, stream); return; }
-        if (weight.n == 256) { kNarrow256Launchers[index](x, weight, out, stream); return; }
+        if (weight.n == 1280) { kNarrow1280Launchers[index](x, weight, out, workspace, stream); return; }
+        if (weight.n == 256) { kNarrow256Launchers[index](x, weight, out, workspace, stream); return; }
     }
 #endif
     if (weight.n == ControlGeometry::kOutputRows && weight.k == ControlGeometry::kInputRows) {
-        kControlLaunchers[index](x, weight, out, stream);
+        kControlLaunchers[index](x, weight, out, workspace, stream);
         return;
     }
     if (weight.n == OutputGeometry::kOutputRows && weight.k == OutputGeometry::kInputRows) {
-        kOutputLaunchers[index](x, weight, out, stream);
+        kOutputLaunchers[index](x, weight, out, workspace, stream);
         return;
     }
     throw std::invalid_argument("bf16 linear small-T: unsupported exact problem");

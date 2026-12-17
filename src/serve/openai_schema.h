@@ -18,9 +18,9 @@ namespace ninfer::serve {
 // independent request/error types; they live in request.h and are shared by the
 // OpenAI and Anthropic schema layers.
 
-// Parse an already-decoded JSON body into a GenerationRequest. Throws ApiException
-// on malformed or unsupported requests (n>1, tools, non-text response_format, ...).
-GenerationRequest parse_chat_completion_request(const nlohmann::json& body,
+// Preserve the input order of function declarations sent to the model.
+// Throws ApiException on malformed or unsupported requests.
+GenerationRequest parse_chat_completion_request(const nlohmann::ordered_json& body,
                                                 const RequestLimits& limits);
 
 std::optional<bool> parse_openai_preserve_thinking(const nlohmann::json& body);

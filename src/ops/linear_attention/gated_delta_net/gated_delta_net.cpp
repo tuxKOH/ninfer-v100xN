@@ -1,3 +1,4 @@
+#include "ninfer/ops/gdn_record_batch.h"
 #include "ninfer/ops/gated_delta_net.h"
 
 #include "ninfer/ops/l2norm.h"
@@ -71,10 +72,12 @@ void require_scale(float scale) {
 Geometry validate_recurrent(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                             const Tensor& beta, float scale, const Tensor& ssm_state,
                             const Tensor& out) {
-    require_dtype(q, DType::BF16, "q must be BF16");
-    require_dtype(k, DType::BF16, "k must be BF16");
-    require_dtype(v, DType::BF16, "v must be BF16");
-    require_dtype(out, DType::BF16, "out must be BF16");
+    const bool half=q.dtype==DType::FP16 && q.ne[3]==1 &&
+        (q.ne[1]==4 || q.ne[1]==8 || q.ne[1]==16) && v.ne[1]==2*q.ne[1];
+    require_dtype(q, half?DType::FP16:DType::BF16, "q must use a registered A16 profile");
+    require_dtype(k, q.dtype, "k must match q dtype");
+    require_dtype(v, q.dtype, "v must match q dtype");
+    require_dtype(out, q.dtype, "out must match q dtype");
     require_dtype(g, DType::FP32, "g must be FP32");
     require_dtype(beta, DType::FP32, "beta must be FP32");
     require_dtype(ssm_state, DType::FP32, "ssm_state must be FP32");
@@ -113,10 +116,12 @@ Geometry validate_recurrent_snapshot(const Tensor& q, const Tensor& k, const Ten
     constexpr std::int32_t kMaximumBatch = 8;
     constexpr std::int32_t kMaximumWidth = 16;
     const bool masked                    = valid_columns.data != nullptr;
-    require_dtype(q, DType::BF16, "q must be BF16");
-    require_dtype(k, DType::BF16, "k must be BF16");
-    require_dtype(v, DType::BF16, "v must be BF16");
-    require_dtype(out, DType::BF16, "out must be BF16");
+    const bool half=q.dtype==DType::FP16 && q.ne[3]==1 &&
+        (q.ne[1]==4 || q.ne[1]==8 || q.ne[1]==16) && v.ne[1]==2*q.ne[1];
+    require_dtype(q, half?DType::FP16:DType::BF16, "q must use a registered A16 profile");
+    require_dtype(k, q.dtype, "k must match q dtype");
+    require_dtype(v, q.dtype, "v must match q dtype");
+    require_dtype(out, q.dtype, "out must match q dtype");
     require_dtype(g, DType::FP32, "g must be FP32");
     require_dtype(beta, DType::FP32, "beta must be FP32");
     require_dtype(ssm_states, DType::FP32, "ssm_states must be FP32");
@@ -175,11 +180,24 @@ void validate_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const T
     require_contiguous_nonnull(ssm_state_in, "ssm_state_in");
 }
 
+void require_short_replay_tensor(const Tensor& t,DType dtype,int n0,int n1,int n2,int n3,
+    const char* name,std::uintptr_t alignment){
+    require_dtype(t,dtype,name);
+    require_shape(t,n0,n1,n2,n3,name);
+    require_contiguous_nonnull(t,name);
+    if(reinterpret_cast<std::uintptr_t>(t.data)%alignment)
+        throw std::invalid_argument(std::string("gated_delta_net short replay: misaligned ")+name);
+}
+
 struct ChunkedWorkspace {
     Tensor normalized_q;
     Tensor normalized_k;
     DeviceSpan stage;
 };
+
+bool native_prefill(int qk_heads,int value_heads,int tokens,bool normalize_qk){
+    return normalize_qk && tokens>=64 && (qk_heads==4 || qk_heads==8 || qk_heads==16) && value_heads==2*qk_heads;
+}
 
 template <class Allocator>
 ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t qk_heads,
@@ -187,6 +205,10 @@ ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t q
                                             bool normalize_qk) {
     ChunkedWorkspace out;
 #ifdef NINFER_VOLTA_BUILD
+    if(native_prefill(qk_heads,value_heads,tokens,normalize_qk)){
+        out.stage=allocator.alloc_bytes(detail::gated_delta_net::native_prefill_workspace_bytes(qk_heads,value_heads,tokens));
+        return out;
+    }
     if (normalize_qk && tokens >= detail::gated_delta_net::kChunkSize) {
         out.normalized_q =
             allocator.alloc(DType::FP32, {detail::gated_delta_net::kStateDim, qk_heads, tokens});
@@ -253,6 +275,79 @@ void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v,
         snapshot_base_slots, out, stream);
 }
 
+static void validate_record(const Tensor& q,const Tensor& k,const Tensor& v,
+    const Tensor& g,const Tensor& beta,float scale,const Tensor& states,const Tensor& initial,
+    const Tensor& record,const Tensor& out){
+    constexpr int dim=detail::gated_delta_net::kStateDim;
+    if(q.dtype!=DType::FP16 || q.ne[1]*2!=v.ne[1] || (v.ne[1]!=8 && v.ne[1]!=16) ||
+        q.ne[2]<kGdnShortReplayMinTokens || q.ne[2]>kGdnShortReplayCapacity || states.ne[3]<1 ||
+        record.ne[2]<q.ne[2] || record.ne[2]>kGdnShortReplayCapacity ||
+        ((reinterpret_cast<std::uintptr_t>(q.data)|reinterpret_cast<std::uintptr_t>(k.data))&7U))
+        throw std::invalid_argument("gated_delta_net short recording requires aligned Hq4/Hv8 or Hq8/Hv16 FP16 at T4..8 and matching record capacity");
+    require_short_replay_tensor(states,DType::FP32,dim,dim,v.ne[1],states.ne[3],"state banks",16);
+    const Tensor state_view(states.data,states.dtype,{dim,dim,v.ne[1]});
+    validate_recurrent(q,k,v,g,beta,scale,state_view,out);
+    require_short_replay_tensor(initial,DType::I32,1,1,1,1,"initial slot",4);
+    require_short_replay_tensor(record,DType::FP32,kGdnShortReplayRowWords,v.ne[1],
+        record.ne[2],1,"record",16);
+}
+
+namespace detail {
+namespace gated_delta_net {
+void launch_record_batch(const GdnRecordBatch&,float,cudaStream_t);
+void launch_commit_batch(const GdnCommitBatch&,const Tensor&,cudaStream_t);
+}
+void launch_gdn_norm_batch(const GdnRecordBatch&,const Tensor&,float,cudaStream_t);
+}
+
+void gdn_commit_batch(const GdnCommitBatch& lanes,const Tensor& counts,cudaStream_t stream){
+    const int layers=lanes.front().records.ne[3];
+    if(layers<1 || layers>65535/8)throw std::invalid_argument("invalid GDN batch layer count");
+    require_short_replay_tensor(counts,DType::I32,8,1,1,1,"accepted counts",4);
+    for(const auto& a:lanes){
+        require_short_replay_tensor(a.state_table,DType::I64,layers,1,1,1,"layer pointer table",8);
+        require_short_replay_tensor(a.records,DType::FP32,kGdnShortReplayRowWords,8,8,layers,"records",16);
+        require_short_replay_tensor(a.initial,DType::I32,1,1,1,1,"initial slot",4);
+        require_short_replay_tensor(a.base,DType::I32,1,1,1,1,"destination base",4);
+    }
+    detail::gated_delta_net::launch_commit_batch(lanes,counts,stream);
+}
+
+void gdn_record_norm_batch(const GdnRecordBatch& lanes,float scale,const Tensor& gain,float eps,cudaStream_t stream){
+    require_short_replay_tensor(gain,DType::BF16,128,1,1,1,"gain",2);
+    if(!std::isfinite(eps) || eps<=0)throw std::invalid_argument("invalid GDN norm epsilon");
+    for(const auto& a:lanes){
+        validate_record(a.q,a.k,a.v,a.g,a.beta,scale,a.states,a.initial,a.record,a.out);
+        if(a.v.ne[1]!=8 || a.v.ne[2]!=8)throw std::invalid_argument("expected TP4 T8 GDN lanes");
+        require_short_replay_tensor(a.gate,DType::FP16,128,8,8,1,"gate",2);
+        require_short_replay_tensor(a.norm,DType::FP16,128,8,8,1,"norm",2);
+    }
+    detail::gated_delta_net::launch_record_batch(lanes,scale,stream);
+    detail::launch_gdn_norm_batch(lanes,gain,eps,stream);
+}
+
+void gated_delta_net_record_short_fp16(const Tensor& q,const Tensor& k,const Tensor& v,
+    const Tensor& g,const Tensor& beta,float scale,const Tensor& states,const Tensor& initial,
+    Tensor& record,Tensor& out,cudaStream_t stream){
+    validate_record(q,k,v,g,beta,scale,states,initial,record,out);
+    detail::gated_delta_net::launch_recurrent_record_short_fp16(q,k,v,g,beta,scale,states,initial,record,out,stream);
+}
+
+void gated_delta_net_commit_short_fp16(const Tensor& table,const Tensor& records,
+    const Tensor& initial,const Tensor& base,int recorded_tokens,int accepted,cudaStream_t stream){
+    const int layers=records.ne[3],heads=records.ne[1];
+    if(recorded_tokens<kGdnShortReplayMinTokens || recorded_tokens>kGdnShortReplayCapacity ||
+        records.ne[2]<recorded_tokens || records.ne[2]>kGdnShortReplayCapacity ||
+        accepted<0 || accepted>recorded_tokens || layers<1 || layers>65535 || (heads!=8 && heads!=16))
+        throw std::invalid_argument("gated_delta_net short replay: invalid recorded width, accepted width or layer count");
+    require_short_replay_tensor(table,DType::I64,layers,1,1,1,"layer pointer table",8);
+    require_short_replay_tensor(records,DType::FP32,kGdnShortReplayRowWords,heads,
+        records.ne[2],layers,"records",16);
+    require_short_replay_tensor(initial,DType::I32,1,1,1,1,"initial slot",4);
+    require_short_replay_tensor(base,DType::I32,1,1,1,1,"destination base",4);
+    if(accepted)detail::gated_delta_net::launch_recurrent_commit_short_fp16(table,records,initial,base,accepted,stream);
+}
+
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                      const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
@@ -262,6 +357,15 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     auto scratch_scope   = ws.scope();
     const std::int32_t T = q.ne[2];
 #ifdef NINFER_VOLTA_BUILD
+    if(native_prefill(q.ne[1],v.ne[1],T,normalize_qk)){
+        auto stage=ws.alloc_bytes(detail::gated_delta_net::native_prefill_workspace_bytes(q.ne[1],v.ne[1],T));
+        detail::gated_delta_net::launch_native_prefill(q,k,v,g,beta,scale,ssm_state_in,ssm_state_out,out,stage.data,stage.bytes,stream);
+        return;
+    }
+    if(q.dtype==DType::FP16){
+        detail::gated_delta_net::launch_recurrent_inout(q,k,v,g,beta,scale,normalize_qk,ssm_state_in,ssm_state_out,out,stream);
+        return;
+    }
     // The SM70 route retains the FP32 sequential state transition. For wide normalized
     // inputs, prepare Q/K once instead of repeating their norms for every state tile.
     ChunkedWorkspace scratch = allocate_chunked_workspace(ws, q.ne[1], v.ne[1], T, normalize_qk);

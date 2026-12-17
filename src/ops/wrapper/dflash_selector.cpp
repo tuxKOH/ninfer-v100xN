@@ -46,6 +46,21 @@ void dflash2_local_topk(const Tensor& logits, Tensor& partial, Tensor& keys,
     detail::dflash2_local_topk_launch(logits, partial, keys, global_id_offset, stream);
 }
 
+void dflash2_local_topk_mapped(const Tensor& logits,const Tensor& ids,
+                              Tensor& partial,Tensor& keys,cudaStream_t stream){
+    const int rows=logits.ne[0],columns=logits.ne[1];
+    if(logits.dtype!=DType::BF16 || partial.dtype!=DType::I64 || keys.dtype!=DType::I64 ||
+       rows<1 || columns<1 || logits.ne[2]!=1 || logits.ne[3]!=1 ||
+       partial.ne[0]!=kDFlashSelectorCandidates || partial.ne[1]!=(rows+kDFlashSelectorTile-1)/kDFlashSelectorTile ||
+       partial.ne[2]!=columns || partial.ne[3]!=1 || keys.ne[0]!=kDFlashSelectorCandidates ||
+       keys.ne[1]!=columns || keys.ne[2]!=1 || keys.ne[3]!=1 || ids.dtype!=DType::I32 ||
+       ids.ne[0]!=rows || ids.ne[1]!=1 || ids.ne[2]!=1 || ids.ne[3]!=1 ||
+       !logits.data || !partial.data || !keys.data || !ids.data || !logits.is_contiguous() ||
+       !partial.is_contiguous() || !keys.is_contiguous() || !ids.is_contiguous())
+        throw std::invalid_argument("dflash2_local_topk_mapped: invalid tensors");
+    detail::dflash2_local_topk_mapped_launch(logits,ids,partial,keys,stream);
+}
+
 bool try_dflash2_fp8_local_topk_column_parallel(const Tensor& rank0_hidden,
                                                 std::span<const Weight> heads,
                                                 std::span<const Tensor> local_keys,

@@ -86,11 +86,14 @@ struct Package {
     using Frontend        = detail::Frontend;
     using PreparedPrompt  = detail::PreparedPrompt;
     using OutputSession   = detail::OutputSession;
+    using PublishedOutput = qwen3_6::PublishedOutput;
     using SequencePlanner = qwen3_6::SequencePlanner<detail::Variant>;
     using SequencePlan    = qwen3_6::SequencePlan<detail::Variant>;
     using RequestBasePlan = qwen3_6::RequestBasePlan<detail::Variant>;
     using RequestPlan     = qwen3_6::RequestPlan<detail::Variant>;
     using Program         = qwen3_6::Program<detail::Variant>;
+
+    static constexpr auto media_context_limit=qwen3_6::media_context_limit;
 
     [[nodiscard]] static ModelSamplingDefaults sampling_defaults(std::string_view model);
     [[nodiscard]] static WeightsProfile resolve_weights(const artifact::ArtifactIdentity& identity);

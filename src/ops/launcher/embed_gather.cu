@@ -2,11 +2,13 @@
 #include "ops/launcher/embed_gather.h"
 
 #include "ops/common/math.h"
+#include "ops/common/a16.cuh"
 #include "ops/kernel/embed_gather.cuh"
 #include "core/device.h" // CUDA_CHECK
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -16,6 +18,42 @@ constexpr int kQ6GroupedBlock = kEmbedGatherQ6Group * kEmbedGatherQ6GroupsPerBlo
 constexpr int kW8GroupedBlock = 32;
 constexpr int kW8RowBlock     = 256;
 
+__global__ void embed_dense_fp16(const int* ids,const __nv_bfloat16* table,__half* out,int width,int tokens){
+    const auto at=static_cast<std::int64_t>(blockIdx.x)*256+threadIdx.x;
+    if(at>=static_cast<std::int64_t>(width)*tokens)return;
+    const int token=at/width,d=at%width;
+    out[at]=__float2half_rn(__bfloat162float(table[static_cast<std::int64_t>(ids[token])*width+d]));
+}
+
+__global__ void embed_dense_four_streams_fp16(const int* ids, const __nv_bfloat16* table, __half* out) {
+    constexpr int dimension = 2048, streams = 4;
+    const int column = blockIdx.x * blockDim.x + threadIdx.x;
+    const auto source = static_cast<std::int64_t>(ids[blockIdx.y]) * dimension + column;
+    const auto destination = static_cast<std::int64_t>(blockIdx.y) * dimension * streams + column;
+    const auto value = __float2half_rn(__bfloat162float(table[source]));
+#pragma unroll
+    for (int plane = 0; plane < streams; ++plane) out[destination + plane * dimension] = value;
+}
+
+template<class A16>
+__global__ void embed_multimodal_four_streams(const int* ids, const __nv_bfloat16* table,
+    const int* positions, const int* extent, const int* media_rows,
+    const __nv_bfloat16* media_embeddings, A16* out) {
+    constexpr int dimension = 2048, streams = 4;
+    const int column = blockIdx.x * blockDim.x + threadIdx.x;
+    const int token = blockIdx.y, position = positions[token];
+    const int media_row = position < extent[0] ? media_rows[position] : -1;
+    const auto row = static_cast<std::int64_t>(media_row >= 0 ? media_row : ids[token]);
+    const auto* source = media_row >= 0 ? media_embeddings : table;
+    const auto destination = static_cast<std::int64_t>(token) * dimension * streams + column;
+    const auto word = source[row * dimension + column];
+    const auto value = [&] {
+        if constexpr (std::is_same_v<A16, __half>) return __float2half_rn(__bfloat162float(word));
+        else return word;
+    }();
+#pragma unroll
+    for (int plane = 0; plane < streams; ++plane) out[destination + plane * dimension] = value;
+}
 template <int BlocksPerToken, int Threads>
 void launch_fp8(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     const int grid = ids.ne[0] * BlocksPerToken;
@@ -50,6 +88,29 @@ const char* w8_embed_route_name(W8EmbedRoute route) {
     return "unknown";
 }
 
+void embed_gather_four_streams_launch(const Tensor& ids, const Tensor& table, Tensor& out,
+                                      cudaStream_t stream) {
+    embed_dense_four_streams_fp16<<<dim3(8, ids.ne[0]), 256, 0, stream>>>(
+        static_cast<const int*>(ids.data), static_cast<const __nv_bfloat16*>(table.data),
+        static_cast<__half*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void embed_gather_multimodal_four_streams_launch(const Tensor& ids, const Tensor& table,
+    const Tensor& positions, const Tensor& extent, const Tensor& media_rows,
+    const Tensor& media_embeddings, Tensor& out, cudaStream_t stream) {
+    const auto launch = [&]<class A16> {
+        embed_multimodal_four_streams<<<dim3(8, ids.ne[0]), 256, 0, stream>>>(
+            static_cast<const int*>(ids.data), static_cast<const __nv_bfloat16*>(table.data),
+            static_cast<const int*>(positions.data), static_cast<const int*>(extent.data),
+            static_cast<const int*>(media_rows.data), static_cast<const __nv_bfloat16*>(media_embeddings.data),
+            static_cast<A16*>(out.data));
+    };
+    if (out.dtype == DType::FP16) launch.template operator()<__half>();
+    else launch.template operator()<__nv_bfloat16>();
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void embed_gather_w8_2048_launch(const Tensor& ids, const Weight& table, Tensor& out,
                                  W8EmbedRoute route, cudaStream_t stream) {
     const std::int32_t T = ids.ne[0];
@@ -74,6 +135,11 @@ void embed_gather_dense_launch(const Tensor& ids, const Tensor& table, Tensor& o
     const std::int32_t d = out.ne[0];
     const std::int32_t T = ids.ne[0];
     const std::int64_t n = static_cast<std::int64_t>(d) * T;
+    if(out.dtype==DType::FP16){
+        embed_dense_fp16<<<(n+255)/256,256,0,stream>>>(static_cast<const int*>(ids.data),
+            static_cast<const __nv_bfloat16*>(table.data),static_cast<__half*>(out.data),d,T);
+        CUDA_CHECK(cudaGetLastError());return;
+    }
     embed_gather_dense_kernel<<<grid_for(n), kBlock, 0, stream>>>(
         static_cast<const std::int32_t*>(ids.data), static_cast<const __nv_bfloat16*>(table.data),
         static_cast<__nv_bfloat16*>(out.data), d, T);

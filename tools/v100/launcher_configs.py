@@ -41,6 +41,7 @@ def hardware_configuration(profile: str, artifact: str) -> tuple[dict, str]:
         'max_context': CONTEXT_256K, 'max_concurrency': concurrency,
         'kv_capacity': capacity, 'kv_dtype': 'int8',
         'prefill_chunk': chunk, 'spec': 'mtp', 'draft_tokens': 4,
+        'draft_selection': 'fixed', 'draft_selection_interval': 512,
         'adaptive_mtp': False, 'lm_head_draft': True, 'cuda_graph': True,
         'volta_fast_decode': True, 'volta_long_attention': long_attention,
         'esp_strength_percent': 0,

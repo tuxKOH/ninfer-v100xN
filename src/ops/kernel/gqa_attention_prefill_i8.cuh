@@ -1,4 +1,5 @@
 #pragma once
+#include "ops/common/a16.cuh"
 
 // INT8-native GQA prompt kernel for the registered Qwen3.6 head geometries. QK stays INT8 through
 // m16n8k32.s8 Tensor Cores; V alone is dequantized with packed FP16 arithmetic while
@@ -79,10 +80,10 @@ __device__ __forceinline__ int4 gqa_prefill_i8_dequant_f16x8(const std::int8_t* 
 
 // Eight independent quantization units per CTA; one warp owns one
 // (token, kv_head, 64-d group), with two dimensions per lane.
-template <typename Geometry, typename Metadata>
+template <typename Geometry, typename Metadata,class A16=__nv_bfloat16>
 __launch_bounds__(256) __global__
-    void gqa_attention_prefill_fill_i8_kernel(const __nv_bfloat16* __restrict__ k,
-                                              const __nv_bfloat16* __restrict__ v,
+    void gqa_attention_prefill_fill_i8_kernel(const A16* __restrict__ k,
+                                              const A16* __restrict__ v,
                                               const std::int32_t* __restrict__ positions,
                                               Metadata metadata, std::int8_t* __restrict__ cache_k,
                                               std::int8_t* __restrict__ cache_v,
@@ -110,35 +111,26 @@ __launch_bounds__(256) __global__
 
     const std::int64_t src0 = gqa_kv_quant_src_index<Geometry>(kv_head, d0, token);
     const std::int64_t src1 = gqa_kv_quant_src_index<Geometry>(kv_head, d1, token);
-    const float k0          = __bfloat162float(k[src0]);
-    const float k1          = __bfloat162float(k[src1]);
-    const float v0          = __bfloat162float(v[src0]);
-    const float v1          = __bfloat162float(v[src1]);
+    const float k0          = detail::a16_value(k[src0]);
+    const float k1          = detail::a16_value(k[src1]);
+    const float v0          = detail::a16_value(v[src0]);
+    const float v1          = detail::a16_value(v[src1]);
 
-    float k_abs = fmaxf(fabsf(k0), fabsf(k1));
-    float v_abs = fmaxf(fabsf(v0), fabsf(v1));
-    k_abs       = warp_max(k_abs, FullMask);
-    v_abs       = warp_max(v_abs, FullMask);
-
-    const __half ksh = __float2half_rn(k_abs > 0.0f ? k_abs / 127.0f : 0.0f);
-    const __half vsh = __float2half_rn(v_abs > 0.0f ? v_abs / 127.0f : 0.0f);
-    const float ks   = __half2float(ksh);
-    const float vs   = __half2float(vsh);
-    const float kinv = ks > 0.0f ? 1.0f / ks : 0.0f;
-    const float vinv = vs > 0.0f ? 1.0f / vs : 0.0f;
-    page             = __shfl_sync(FullMask, page, 0);
+    const auto key = gqa_kv_quant_pair(k0, k1);
+    const auto value = gqa_kv_quant_pair(v0, v1);
+    page = __shfl_sync(FullMask, page, 0);
 
     const std::int64_t code_base =
         gqa_kv_quant_code_index<Geometry>(page, kv_head, group * kGqaKvQuantGroup, page_off);
-    cache_k[code_base + lane]      = gqa_kv_quant_code(k0, kinv);
-    cache_k[code_base + lane + 32] = gqa_kv_quant_code(k1, kinv);
-    cache_v[code_base + lane]      = gqa_kv_quant_code(v0, vinv);
-    cache_v[code_base + lane + 32] = gqa_kv_quant_code(v1, vinv);
+    cache_k[code_base + lane]      = key.low;
+    cache_k[code_base + lane + 32] = key.high;
+    cache_v[code_base + lane]      = value.low;
+    cache_v[code_base + lane + 32] = value.high;
     if (lane == 0) {
         const std::int64_t scale_off =
             gqa_kv_quant_scale_index<Geometry>(page, kv_head, group, page_off);
-        scale_k[scale_off] = ksh;
-        scale_v[scale_off] = vsh;
+        scale_k[scale_off] = key.scale;
+        scale_v[scale_off] = value.scale;
     }
 }
 

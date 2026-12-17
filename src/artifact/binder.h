@@ -31,6 +31,7 @@ enum class ShardAxis : std::uint8_t {
     Replicated,
     Rows,
     Columns,
+    ContiguousDimension,
     // The object is presented through one full logical virtual address range. Its row-split
     // base/high/scale planes are mapped at their original offsets, while the backing pages live
     // on both GPUs.
@@ -50,6 +51,7 @@ struct ObjectHandle {
 struct ShardPlacement {
     ShardAxis axis = ShardAxis::Replicated;
     std::array<std::vector<SliceRange>, kMaximumDevices> device_ranges;
+    std::size_t dimension = 0; // ContiguousDimension only.
 };
 
 struct DeviceMaterialization {
@@ -58,8 +60,8 @@ struct DeviceMaterialization {
     std::uint64_t offset    = 0;
     std::uint64_t bytes     = 0;
     std::uint64_t alignment = 0;
-    // Contiguous parent-payload ranges that fill this device's copy. Empty means the whole
-    // payload lands at `offset` verbatim -- the only case that exists at tp1.
+    // Parent-payload ranges, optionally repeated at a source stride, that fill this
+    // device's copy. Empty means the whole payload lands at `offset` verbatim.
     std::vector<PlaneCopy> copies;
     std::vector<std::byte> prefix;
 };

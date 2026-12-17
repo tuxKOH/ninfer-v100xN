@@ -11,7 +11,6 @@ import locale
 import os
 from pathlib import Path
 import queue
-import shlex
 import subprocess
 import sys
 import textwrap
@@ -22,14 +21,18 @@ from urllib.request import ProxyHandler, build_opener
 
 if __package__:
     from .gui_cache import CacheMonitor
-    from .launcher_command import esp_arguments, validate_esp
+    from .launcher_command import (QWEN4_DF2_PROFILES, build_command, display_command,
+                                   qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
+                                   runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from .launcher_configs import HARDWARE_PROFILES, hardware_configuration
     from .launcher_sampling import SAMPLING_LIMITS, validate_sampling
     from .launcher_model import ModelControl
     from .launcher_resources import DEFAULT_RAM_RATIO, QUASAR_V3_ID, ram_kv_cap
 else:
     from gui_cache import CacheMonitor
-    from launcher_command import esp_arguments, validate_esp
+    from launcher_command import (QWEN4_DF2_PROFILES, build_command, display_command,
+                                  qwen4_backend_settings, qwen4_configuration, qwen4_defaults,
+                                  runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
     from launcher_configs import HARDWARE_PROFILES, hardware_configuration
     from launcher_sampling import SAMPLING_LIMITS, validate_sampling
     from launcher_model import ModelControl
@@ -81,6 +84,20 @@ PROFILES = {
     'fp8-tp4': Profile('Native FP8 / TP4 / MTP3 / 180K', model='fp8', tp=4, drafts=3),
     'q4-mtp3': Profile('Q4_K_M / TP2 / MTP3 / 180K', model='q4', chunk=4096, drafts=3),
 }
+MODEL_PROFILES = {'27b': '27B Qwen3.6 / Qwen3.8', '35b': '35B Qwen4 A3B'}
+QWEN4_PROFILES = {'native': 'Native QSA', 'tp2-mtp4': 'Experimental TP2 W16 MTP4',
+                 'tp4-mtp4': 'Experimental TP4 MTP4',
+                 'tp4-mtp4-frozen': 'TP4 frozen numerical profile / MTP4',
+                 'tp4-adaptive-frozen': 'TP4 FC32 / adaptive MTP4 + DF2'}
+for name, (policy, lanes) in QWEN4_DF2_PROFILES.items():
+    mode = 'DF2-7' if policy == 'fixed' else 'MTP4 + DF2-7 adaptive'
+    QWEN4_PROFILES[name] = f'TP4 W16 / {mode} / {lanes} x {"4K" if lanes == 8 else "256K"}'
+COMMAND_FIELDS = {
+    'max_context': 'context', 'prefill_chunk': 'chunk', 'spec': 'backend',
+    'draft_tokens': 'drafts', 'lm_head_draft': 'optimized', 'cuda_graph': 'graphs',
+    'volta_fast_decode': 'fast_decode', 'volta_long_attention': 'long_attention',
+    'default_max_tokens': 'max_output',
+}
 
 
 @dataclass
@@ -97,6 +114,11 @@ class Settings:
     chunk: int = 2560
     backend: str = 'mtp'
     drafts: int = 4
+    draft_selection: str = 'fixed'
+    draft_selection_interval: int = 512
+    qwen4_short_dense_attention: bool = False
+    qwen4_df2_row_prefill: bool = False
+    qwen4_df2_long_context: bool = False
     adaptive_mtp: bool = False
     optimized: bool = True
     long_attention: bool = False
@@ -133,8 +155,15 @@ class Settings:
     ram_ratio: str = DEFAULT_RAM_RATIO
     ram_budget: int = 32000000000
     log: str = str(ROOT / 'profiles/tui-server.jsonl')
+    model_profile: str = '27b'
+    qwen4_profile: str = 'native'
 
     def apply_profile(self, name: str) -> None:
+        if self.model_profile == '35b':
+            if name not in QWEN4_PROFILES:
+                raise ValueError('This preset belongs to the 27B model')
+            self.apply_command_settings(qwen4_configuration(name))
+            return
         if name in HARDWARE_PROFILES:
             self.apply_hardware_profile(name)
             return
@@ -150,6 +179,7 @@ class Settings:
             setattr(self, name, '')
         self.devices = ','.join(map(str, range(preset.tp)))
         self.backend, self.drafts = preset.backend, preset.drafts
+        self.draft_selection, self.draft_selection_interval = 'fixed', 512
         self.adaptive_mtp = preset.adaptive_mtp
         self.optimized, self.long_attention = preset.optimized, preset.long_attention
         self.fast_decode, self.vision = preset.fast_decode, preset.vision
@@ -166,72 +196,31 @@ class Settings:
             if header[:8] == b'NINFER\0\3' and header[16:] == QUASAR_V3_ID:
                 artifact = local_path(self.artifact)
         values, _ = hardware_configuration(name, str(artifact))
-        aliases = {'max_context': 'context', 'prefill_chunk': 'chunk', 'spec': 'backend',
-                   'draft_tokens': 'drafts', 'lm_head_draft': 'optimized',
-                   'cuda_graph': 'graphs', 'volta_fast_decode': 'fast_decode',
-                   'volta_long_attention': 'long_attention'}
+        self.apply_command_settings(values)
+
+    def apply_command_settings(self, values: dict) -> None:
         for name, value in values.items():
-            field_name = aliases.get(name, name)
+            if name == 'no_thinking':
+                self.thinking = not value
+                continue
+            field_name = COMMAND_FIELDS.get(name, name)
             setattr(self, field_name, type(getattr(self, field_name))(value))
 
+    def command_settings(self) -> dict:
+        values = asdict(self)
+        del values['api_key'], values['vision_api_key']
+        for name, field_name in COMMAND_FIELDS.items():
+            values[name] = values.pop(field_name)
+        values['no_thinking'] = not values.pop('thinking')
+        values['ram_budget'] = str(values['ram_budget'])
+        return values
+
     def command(self) -> list[str]:
-        args = [str(local_path(self.binary)), str(local_path(self.artifact)),
-                '--host', self.host, '--port', str(self.port), '--tp', str(self.tp),
-                '--devices', self.devices, '--max-context', str(self.context),
-                '--kv-dtype', self.kv_dtype, '--prefill-chunk', str(self.chunk),
-                '--max-concurrency', str(self.max_concurrency),
-                '--prefix-cache-tokens', str(self.prefix_cache_tokens), '--default-max-tokens', str(self.max_output),
-                '--request-log-jsonl', str(local_path(self.log)),
-                '--log-stats-interval-ms', '1000']
-        if self.pp != 1:
-            args += ['--pp', str(self.pp), '--pipeline-chunks', str(self.pipeline_chunks)]
-        if self.ram_kv:
-            args += ['--ram-kv-window', str(self.ram_window or 'auto'),
-                     '--ram-kv-ratio', self.ram_ratio.strip(),
-                     '--ram-kv-budget-bytes', str(self.ram_budget)]
-        elif self.kv_capacity.strip():
-            args += ['--kv-capacity', self.kv_capacity.strip()]
-        if self.api_key:
-            args += ['--api-key', self.api_key]
-        for name in SAMPLING_LIMITS:
-            value = getattr(self, name).strip()
-            if value:
-                args += ['--' + name.replace('_', '-'), value]
-        if self.backend != 'none':
-            args += ['--spec', self.backend, '--draft-tokens', str(self.drafts)]
-            if self.backend == 'mtp' and self.adaptive_mtp:
-                args += ['--mtp-adaptive']
-            if self.optimized:
-                args += ['--lm-head-draft']
-        if self.vision:
-            args += ['--vision', '--vision-device', self.vision_device,
-                     '--vision-max-tokens', str(self.vision_max_tokens)]
-            if self.vision_device == 'cpu':
-                args += ['--pending-timeout-ms', '600000']
-        if self.vision_api_base_url.strip():
-            args += ['--vision-api-base-url', self.vision_api_base_url.strip(),
-                     '--vision-api-model', self.vision_api_model.strip()]
-            if self.vision_api_key:
-                args += ['--vision-api-key', self.vision_api_key]
-        if self.thinking_budget:
-            args += ['--thinking-budget', str(self.thinking_budget)]
-        args.extend(esp_arguments(self.esp_strength_percent))
-        for enabled, flag in ((self.long_attention, '--volta-long-attention'),
-                              (self.fast_decode, '--volta-fast-decode'),
-                              (not self.graphs, '--no-cuda-graph'),
-                              (not self.prefix_reuse, '--no-prefix-reuse'),
-                              (not self.thinking, '--no-thinking'), (self.greedy, '--greedy'),
-                              (self.preserve_thinking, '--preserve-thinking'), (self.cors, '--cors')):
-            if enabled:
-                args.append(flag)
-        return args
+        return build_command(ROOT, self.command_settings(), local_path(self.log),
+                             {'api_key': self.api_key, 'vision_api_key': self.vision_api_key})
 
     def display_command(self) -> str:
-        args = self.command()
-        for flag in ('--api-key', '--vision-api-key'):
-            if flag in args:
-                args[args.index(flag) + 1] = '<API_KEY>'
-        return shlex.join(args)
+        return display_command(self.command())
 
     def save(self, path: Path) -> None:
         data = asdict(self)
@@ -249,6 +238,8 @@ class Settings:
             return False
         if not isinstance(data, dict):
             raise ValueError('Saved settings must be a JSON object')
+        if data.get('model_profile', '27b') != self.model_profile:
+            raise ValueError('Saved settings belong to a different model')
         values = {}
         for item in fields(self):
             if item.name in ('api_key', 'vision_api_key') or item.name not in data:
@@ -272,6 +263,33 @@ class Settings:
                 any(not item.strip().isdecimal() for item in ids) or
                 len(set(map(int, ids))) != len(ids)):
             raise ValueError('Devices must contain TP * PP distinct logical CUDA IDs')
+        if self.model_profile == '35b':
+            validate_qwen4(self.command_settings(), artifact)
+        else:
+            self.validate_27b(artifact)
+        if bool(self.vision_api_base_url.strip()) != bool(self.vision_api_model.strip()):
+            raise ValueError('External Vision requires a base URL and model ID')
+        if self.vision and self.vision_api_base_url.strip():
+            raise ValueError('Choose built-in Vision or an external Vision API')
+        if not 0 <= self.thinking_budget <= 2147483647:
+            raise ValueError('Thinking budget must be 0..2147483647')
+        if not 1 <= self.vision_max_tokens <= 32768:
+            raise ValueError('Vision budget must be 1..32768')
+        capacity = self.kv_capacity.strip()
+        if not self.ram_kv and capacity and capacity != 'auto' and (
+                not capacity.isdecimal() or int(capacity) < self.context):
+            raise ValueError('KV capacity must be auto, empty, or at least context capacity')
+        for name in SAMPLING_LIMITS:
+            validate_sampling(name, getattr(self, name))
+        if not self.host.strip() or not 1 <= self.port <= 65535:
+            raise ValueError('Host must be nonempty; port must be 1..65535')
+        if self.max_output <= 0:
+            raise ValueError('Output limit must be positive; remaining context still limits output')
+        if not self.log.strip():
+            raise ValueError('Request log path is required')
+
+    def validate_27b(self, artifact: Path) -> None:
+        validate_draft_selection(self.command_settings())
         if self.pp == 2 and (self.tp != 1 or self.max_concurrency != 1 or self.vision or
                              self.backend == 'dflash' or self.fast_decode or self.long_attention):
             raise ValueError('PP2 requires TP1, concurrency 1, NVFP4/QUASAR Text None/MTP')
@@ -295,27 +313,15 @@ class Settings:
             raise ValueError('Experimental long attention requires TP2/TP4 with complete INT8 KV')
         if self.vision and (self.backend == 'dflash' or (self.tp == 1 and self.vision_device != 'cpu')):
             raise ValueError('Vision requires None/MTP; single-GPU QUASAR requires CPU Vision')
-        if self.vision and local_path(self.artifact).name in ('qwen3_8_27b_q4_k_m.ninfer', 'qwen3_8_27b_fp8.ninfer'):
+        if self.vision and artifact.name in ('qwen3_8_27b_q4_k_m.ninfer', 'qwen3_8_27b_fp8.ninfer'):
             raise ValueError('Q4_K_M and native FP8 do not support Vision')
         if self.vision_device not in ('gpu', 'cpu'):
             raise ValueError('Vision device must be gpu or cpu')
-        if bool(self.vision_api_base_url.strip()) != bool(self.vision_api_model.strip()):
-            raise ValueError('External Vision requires a base URL and model ID')
-        if self.vision and self.vision_api_base_url.strip():
-            raise ValueError('Choose built-in Vision or an external Vision API')
         validate_esp(self.esp_strength_percent, self.tp, self.pp, self.max_concurrency, self.backend,
                      vision=self.vision or bool(self.vision_api_base_url.strip()), ram_kv=self.ram_kv,
                      fast_decode=self.fast_decode, long_attention=self.long_attention)
-        if not 0 <= self.thinking_budget <= 2147483647:
-            raise ValueError('Thinking budget must be 0..2147483647')
-        if not 1 <= self.vision_max_tokens <= 32768:
-            raise ValueError('Vision budget must be 1..32768')
         if self.kv_dtype not in ('int8', 'bf16') or not 1 <= self.max_concurrency <= 8:
             raise ValueError('KV dtype must be int8/bf16; concurrency must be 1..8')
-        capacity = self.kv_capacity.strip()
-        if not self.ram_kv and capacity and capacity != 'auto' and (
-                not capacity.isdecimal() or int(capacity) < self.context):
-            raise ValueError('KV capacity must be auto, empty, or at least context capacity')
         if self.ram_kv:
             if ((self.vision and self.vision_device != 'cpu') or self.backend == 'dflash' or self.tp == 4 or
                     (self.max_concurrency > 1 and (self.tp, self.pp) != (2, 1))):
@@ -324,26 +330,8 @@ class Settings:
             ram_kv_cap(self.context, wave, self.ram_window, self.ram_ratio)
             if not 0 < self.ram_budget <= 18446744073709551615:
                 raise ValueError('RAM-KV archive budget must be a positive uint64 value')
-        for name in SAMPLING_LIMITS:
-            validate_sampling(name, getattr(self, name))
-        if local_path(self.artifact).name == 'qwen3_8_27b_fp8.ninfer' and self.tp != 4:
+        if artifact.name == 'qwen3_8_27b_fp8.ninfer' and self.tp != 4:
             raise ValueError('Native FP8 requires TP4')
-        if not self.host.strip() or not 1 <= self.port <= 65535:
-            raise ValueError('Host must be nonempty; port must be 1..65535')
-        if self.max_output <= 0:
-            raise ValueError('Output limit must be positive; remaining context still limits output')
-        if not self.log.strip():
-            raise ValueError('Request log path is required')
-
-
-def runtime_environment() -> dict[str, str]:
-    env = os.environ.copy()
-    libraries = [ROOT / 'build/_deps/install/lib', Path('/usr/local/cuda-12.8/lib64')]
-    parts = [str(path) for path in libraries if path.is_dir()]
-    if env.get('LD_LIBRARY_PATH'):
-        parts.append(env['LD_LIBRARY_PATH'])
-    env['LD_LIBRARY_PATH'] = ':'.join(parts)
-    return env
 
 
 class Server:
@@ -382,7 +370,8 @@ class Server:
         if ':' in host:
             host = '[' + host.strip('[]') + ']'
         self.model_control = ModelControl(f'http://{host}:{settings.port}', settings.api_key)
-        self.process = subprocess.Popen(settings.command(), cwd=ROOT, env=runtime_environment(),
+        command = settings.command()
+        self.process = subprocess.Popen(command, cwd=ROOT, env=runtime_environment(ROOT, Path(command[0])),
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                         text=True, encoding='utf-8', errors='replace')
         process = self.process
@@ -489,6 +478,11 @@ FIELDS = [
     ('context', 'Context capacity', None), ('kv_capacity', 'KV capacity / auto', None),
     ('kv_dtype', 'KV dtype', ('int8', 'bf16')), ('chunk', 'Prefill chunk', None),
     ('backend', 'Speculation', ('mtp', 'dflash', 'none')), ('drafts', 'Max drafts', None),
+    ('draft_selection', 'DF2/MTP4 selection', ('fixed', 'acceptance', 'throughput', 'phase', 'phase-probe')),
+    ('draft_selection_interval', 'Selection interval (committed tokens)', None),
+    ('qwen4_short_dense_attention', 'DF2 short dense attention (fixed only)', (False, True)),
+    ('qwen4_df2_row_prefill', 'DF2 W16 row prefill (chunk > 256)', (False, True)),
+    ('qwen4_df2_long_context', 'Experimental DF2 long decode (fixed TP4/C1)', (False, True)),
     ('adaptive_mtp', 'Adaptive MTP drafts', (False, True)),
     ('optimized', 'Optimized draft head', (False, True)),
     ('vision', 'Vision ON / OFF', (False, True)),
@@ -514,6 +508,29 @@ FIELDS = [
     ('cors', 'Allow CORS', (False, True)), ('log', 'Request JSONL log', None),
     *[(name, name.replace('_', ' ').title(), None) for name in SAMPLING_LIMITS],
 ]
+QWEN4_FIELDS = [
+    (key, 'FP16 fast decode' if key == 'fast_decode' else label,
+     choices)
+    for key, label, choices in FIELDS
+    if key not in {'pp', 'pipeline_chunks', 'kv_dtype', 'adaptive_mtp',
+                   'long_attention', 'esp_strength_percent', 'prefix_cache_tokens'}
+]
+FIELDS = [item for item in FIELDS if item[0] not in {'draft_selection', 'draft_selection_interval',
+                                                     'qwen4_short_dense_attention', 'qwen4_df2_row_prefill', 'qwen4_df2_long_context'}]
+
+
+def model_settings_path(path: Path, model: str) -> Path:
+    return path.with_suffix('.35b.json') if model == '35b' else path
+
+
+def default_settings(binary: Path, model: str) -> tuple[Settings, str]:
+    settings = Settings(binary=str(binary), artifact='', model_profile=model)
+    if model == '35b':
+        settings.apply_command_settings(qwen4_defaults(ROOT))
+        settings.log = str(ROOT / 'profiles/tui-server-35b.jsonl')
+        return settings, settings.qwen4_profile
+    settings.apply_profile('quasar-mtp4')
+    return settings, 'quasar-mtp4'
 
 
 def put(screen, y: int, x: int, text: str, style: int = 0) -> None:
@@ -526,8 +543,10 @@ def put(screen, y: int, x: int, text: str, style: int = 0) -> None:
 
 
 class Launcher:
-    def __init__(self, settings: Settings, profile: str, settings_path: Path | None = None) -> None:
+    def __init__(self, settings: Settings, profile: str, settings_path: Path | None = None,
+                 configurations: dict[str, tuple[Settings, str]] | None = None) -> None:
         self.settings, self.profile = settings, profile
+        self.configurations = configurations or {}
         self.server = Server()
         self.selected = 0
         self.logs: deque[str] = deque(maxlen=2000)
@@ -537,9 +556,25 @@ class Launcher:
     def save_settings(self) -> None:
         if self.settings_path is not None:
             try:
-                self.settings.save(self.settings_path)
+                self.settings.save(model_settings_path(self.settings_path, self.settings.model_profile))
             except OSError as error:
                 self.notice = f'Settings not saved: {error}'
+
+    @property
+    def visible_fields(self):
+        return QWEN4_FIELDS if self.settings.model_profile == '35b' else FIELDS
+
+    def switch_model(self, model: str) -> None:
+        current = self.settings.model_profile
+        if current == model or self.server.process is not None:
+            return
+        self.notice = ''
+        self.save_settings()
+        self.configurations[current] = self.settings, self.profile
+        self.settings, self.profile = self.configurations[model]
+        self.selected = 0
+        self.logs.clear()
+        self.server = Server()
 
     def edit(self, screen, key: str, label: str) -> None:
         value = str(getattr(self.settings, key))
@@ -623,6 +658,19 @@ class Launcher:
         self.show_lines(screen, 'Launch command (API key hidden)', [self.settings.display_command()])
 
     def show_experiments(self, screen) -> None:
+        if self.settings.model_profile == '35b':
+            self.show_lines(screen, 'Qwen4 experimental inference', [
+                'FP16 fast decode and the TP4 MTP4 preset can change output.',
+                'TP4 MTP4 requires a matching .ninfer artifact. Set the path with m.',
+                'The short-prompt early verification requires greedy sampling.',
+                'TP4 DF2-7 uses greedy text and GPU KV. Select W16 with embedded FP8 projections for packed drafts.',
+                'Indexed TP4 adaptive also offers phase (MTP then DF2) and phase-probe (test DF2 during reasoning).',
+                'The interval counts committed tokens. Probing and history upkeep are timed.',
+                'TP4 text supports 1–8 active requests. Each lane reserves its own KV capacity.',
+                'Eight-lane presets use 4096 tokens per lane and row prefill. Fixed DF2 also uses short dense attention.',
+                'Both experiments may change output. Switch them off to run the ordinary path.',
+            ])
+            return
         lines = [
             'EXPERIMENTAL INFERENCE - startup switches, default OFF',
             'ESP residual projection can change output. Try 25% with QUASAR v3 TP2/TP4 Text/None or MTP.',
@@ -706,16 +754,26 @@ class Launcher:
             screen.refresh()
             return
         divider = width // 2
-        put(screen, 0, 1, 'NInfer V100 / QUASAR NVFP4 / API launcher', curses.A_BOLD)
-        put(screen, 1, 1, 'Profile: ' + PROFILES[self.profile].label if self.profile in PROFILES
-            else 'Profile: custom')
+        model = self.settings.model_profile
+        selector = '[27B]  35B' if model == '27b' else ' 27B  [35B]'
+        switch = 'locked while running' if self.server.running else 'f select model'
+        put(screen, 0, 1, f'NInfer V100 API launcher / Model {selector} / {switch}', curses.A_BOLD)
+        if model == '35b':
+            profile = QWEN4_PROFILES.get(self.settings.qwen4_profile, self.settings.qwen4_profile)
+        elif self.profile in PROFILES:
+            profile = PROFILES[self.profile].label
+        elif self.profile in HARDWARE_PROFILES:
+            profile = HARDWARE_PROFILES[self.profile][0]
+        else:
+            profile = 'custom'
+        put(screen, 1, 1, 'Profile: ' + profile)
         put(screen, 2, 1, f'{self.server.status}   Prefill {self.server.prefill:.1f} tok/s'
             f'   Committed decode {self.server.decode:.1f} tok/s  [1s intervals]')
         put(screen, 3, 1, 'SETTINGS (locked while running)', curses.A_BOLD)
         put(screen, 3, divider + 1, 'LIVE SERVER LOG', curses.A_BOLD)
         visible = height - 9
         start = max(0, self.selected - visible + 1)
-        for row, (key, label, _) in enumerate(FIELDS[start:start + visible]):
+        for row, (key, label, _) in enumerate(self.visible_fields[start:start + visible]):
             value = getattr(self.settings, key)
             if key in ('api_key', 'vision_api_key'):
                 value = 'set (hidden)' if value else ''
@@ -746,7 +804,8 @@ class Launcher:
         put(screen, height - 4, 1, residency or self.notice)
         put(screen, height - 3, 1, 'u unload->RAM  g load->GPU  s start/stop  r restart  v metrics  l logs  q quit')
         persistence = 'settings autosaved' if self.settings_path else 'session settings only'
-        put(screen, height - 2, 1, 'Enter edit  c command  i impact  p preset  h hardware  m model  (' + persistence + ')')
+        hardware = '  h hardware' if model == '27b' else ''
+        put(screen, height - 2, 1, f'Enter edit  c command  i impact  p preset{hardware}  m artifact  ({persistence})')
         screen.refresh()
 
     def run(self, screen) -> None:
@@ -759,12 +818,13 @@ class Launcher:
                 self.logs.extend(self.server.drain())
                 self.draw(screen)
                 key = screen.getch()
+                available_fields = self.visible_fields
                 if key in (ord('q'), 27):
                     return
                 if key in (curses.KEY_DOWN, ord('j'), 9):
-                    self.selected = (self.selected + 1) % len(FIELDS)
+                    self.selected = (self.selected + 1) % len(available_fields)
                 elif key in (curses.KEY_UP, ord('k'), curses.KEY_BTAB):
-                    self.selected = (self.selected - 1) % len(FIELDS)
+                    self.selected = (self.selected - 1) % len(available_fields)
                 elif key == ord('c'):
                     self.show_command(screen)
                 elif key == ord('i'):
@@ -790,15 +850,21 @@ class Launcher:
                         except (OSError, ValueError) as error:
                             self.notice = str(error)
                 elif not self.server.running:
-                    if key == ord('p'):
-                        choice = self.choose(screen, 'Select profile',
-                                             [(name, preset.label) for name, preset in PROFILES.items()])
+                    qwen4 = self.settings.model_profile == '35b'
+                    if key == ord('f'):
+                        choice = self.choose(screen, 'Select model', list(MODEL_PROFILES.items()))
+                        if choice:
+                            self.switch_model(choice)
+                    elif key == ord('p'):
+                        presets = (list(QWEN4_PROFILES.items()) if qwen4 else
+                                   [(name, preset.label) for name, preset in PROFILES.items()])
+                        choice = self.choose(screen, 'Select profile', presets)
                         if choice:
                             self.settings.apply_profile(choice)
                             self.profile = choice
                             self.notice = 'Preset applied; edit paths before starting if needed'
                             self.save_settings()
-                    elif key == ord('h'):
+                    elif key == ord('h') and not qwen4:
                         choice = self.choose(screen, 'Generate V100 hardware configuration',
                                              [(name, profile[0]) for name, profile in HARDWARE_PROFILES.items()])
                         if choice:
@@ -807,8 +873,10 @@ class Launcher:
                             self.notice = 'Configuration generated. Edit device IDs or show command with c.'
                             self.save_settings()
                     elif key == ord('m'):
+                        models = ({'Qwen4 NVFP4': local_path(qwen4_defaults(ROOT)['artifact'])}
+                                  if qwen4 else MODELS)
                         choices = [(str(path), name + ' / ' + str(path))
-                                   for name, path in MODELS.items() if path.is_file()]
+                                   for name, path in models.items() if path.is_file()]
                         choices.append(('', 'Enter an explicit model path'))
                         choice = self.choose(screen, 'Model artifact', choices)
                         if choice:
@@ -818,15 +886,22 @@ class Launcher:
                         elif choice == '':
                             self.edit(screen, 'artifact', 'Model .ninfer')
                     elif key in (10, 13, curses.KEY_ENTER, ord(' ')):
-                        field, label, choices = FIELDS[self.selected]
+                        field, label, choices = available_fields[self.selected]
                         if choices:
                             value = getattr(self.settings, field)
-                            setattr(self.settings, field, choices[(choices.index(value) + 1) % len(choices)])
-                            if field == 'vision' and self.settings.vision:
+                            index = choices.index(value) if value in choices else -1
+                            setattr(self.settings, field, choices[(index + 1) % len(choices)])
+                            if qwen4 and field == 'ram_kv' and self.settings.ram_kv:
+                                self.settings.prefix_reuse = False
+                            if field == 'vision' and self.settings.vision and not qwen4:
                                 self.settings.prefix_reuse = False
                                 if self.settings.vision_device != 'cpu':
                                     self.settings.ram_kv = False
-                            if field == 'backend' and self.settings.backend in ('none', 'dflash'):
+                            if qwen4 and field == 'backend':
+                                self.settings.apply_command_settings(qwen4_backend_settings(self.settings.backend))
+                            elif qwen4 and field == 'draft_selection' and self.settings.draft_selection != 'fixed':
+                                self.settings.qwen4_short_dense_attention = False
+                            elif field == 'backend' and self.settings.backend in ('none', 'dflash'):
                                 self.settings.optimized = False
                             self.profile = 'custom'
                             self.save_settings()
@@ -839,7 +914,8 @@ class Launcher:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--profile', choices=(*PROFILES, *HARDWARE_PROFILES),
+    parser.add_argument('--model-profile', choices=MODEL_PROFILES, help='initial model family')
+    parser.add_argument('--profile', choices=(*PROFILES, *HARDWARE_PROFILES, *QWEN4_PROFILES),
                         help='apply a preset or generate a V100 hardware configuration')
     parser.add_argument('--settings', type=Path, default=Path(os.environ.get('XDG_CONFIG_HOME', str(Path.home() / '.config'))) / 'ninfer/tui.json')
     parser.add_argument('--no-settings', action='store_true', help='do not read or save preferences')
@@ -850,18 +926,27 @@ def main() -> int:
     parser.add_argument('--print-command', action='store_true', help='print command without loading a model')
     args = parser.parse_args()
     candidates = [ROOT / folder / 'apps/ninfer-serve'
-                  for folder in ('build-v100', 'build-v100-tp4', 'build-release', 'build')]
+                  for folder in ('build-v100', 'build-v100-tp4', 'build-release', 'build', 'build-v100-qwen4')]
     binary = args.binary or next((path for path in candidates if path.is_file()), candidates[0])
-    settings = Settings(binary=str(binary), artifact='')
-    settings.apply_profile('quasar-mtp4')
-    profile = 'quasar-mtp4'
+    preset_model = None
+    if args.profile:
+        preset_model = '35b' if args.profile in QWEN4_PROFILES else '27b'
+        if args.model_profile and args.model_profile != preset_model:
+            parser.error('Selected preset belongs to a different model family')
+    model = args.model_profile or preset_model or '27b'
     settings_path = None if args.no_settings else args.settings.expanduser().resolve()
-    if settings_path is not None:
-        try:
-            if settings.load(settings_path):
-                profile = 'custom'
-        except (OSError, ValueError) as error:
-            parser.error(f'Cannot load settings ({settings_path}): {error}; use --no-settings to reset for this run')
+    configurations = {}
+    for family in MODEL_PROFILES:
+        current, profile = default_settings(binary, family)
+        if settings_path is not None:
+            preferences = model_settings_path(settings_path, family)
+            try:
+                if current.load(preferences):
+                    profile = current.qwen4_profile if family == '35b' else 'custom'
+            except (OSError, ValueError) as error:
+                parser.error(f'Cannot load settings ({preferences}): {error}; use --no-settings to reset for this run')
+        configurations[family] = current, profile
+    settings, profile = configurations[model]
     if args.profile:
         settings.apply_profile(args.profile)
         profile = args.profile
@@ -880,7 +965,7 @@ def main() -> int:
         parser.error('TUI requires a terminal; use --print-command for command output')
     locale.setlocale(locale.LC_ALL, '')
     try:
-        curses.wrapper(Launcher(settings, profile, settings_path).run)
+        curses.wrapper(Launcher(settings, profile, settings_path, configurations).run)
     except KeyboardInterrupt:
         pass
     return 0

@@ -329,8 +329,9 @@ ChatTurn parse_function_call_output_item(const Json& item, Json& canonical) {
         item.at("call_id").get<std::string>().empty()) {
         bad_request("function_call_output must contain a non-empty call_id", "input");
     }
-    if (!item.contains("output") || !item.at("output").is_string()) {
-        bad_request("function_call_output output must be a string", "input");
+    if (!item.contains("output") ||
+        (!item.at("output").is_string() && !item.at("output").is_array())) {
+        bad_request("function_call_output output must be a string or array of content parts", "input");
     }
     if (item.contains("status") && !item.at("status").is_null() &&
         (!item.at("status").is_string() || item.at("status").get<std::string>() != "completed")) {
@@ -339,16 +340,26 @@ ChatTurn parse_function_call_output_item(const Json& item, Json& canonical) {
     ChatTurn turn;
     turn.role         = ChatRole::Tool;
     turn.tool_call_id = item.at("call_id").get<std::string>();
-    ContentPart content;
-    content.kind     = ContentKind::Text;
-    content.type_raw = "input_text";
-    content.text     = item.at("output").get<std::string>();
-    turn.content.push_back(std::move(content));
+    Json output = item.at("output");
+    if (output.is_string() || output.empty()) {
+        ContentPart content;
+        content.kind = ContentKind::Text;
+        content.type_raw = "input_text";
+        content.text = output.is_string() ? output.get<std::string>() : std::string{};
+        turn.content.push_back(std::move(content));
+    } else {
+        // Responses tool results use the same input content blocks as user
+        // messages. Reuse their validation/acquisition semantics, then retain
+        // the original tool role and call association for model rendering.
+        auto parsed = parse_message_item(Json{{"role", "user"}, {"content", output}}, 0);
+        turn.content = std::move(parsed.turn.content);
+        output = std::move(parsed.canonical.at("content"));
+    }
     canonical = {{"id", item_id(item, "fco", "input")},
                  {"type", "function_call_output"},
                  {"status", "completed"},
                  {"call_id", turn.tool_call_id},
-                 {"output", item.at("output")}};
+                 {"output", std::move(output)}};
     return turn;
 }
 

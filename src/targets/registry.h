@@ -4,6 +4,7 @@
 #include "runtime/engine/request_memory.h"
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_6_35b_a3b/package.h>
+#include "targets/qwen4_35b_a3b/package.h"
 
 #include <memory>
 #include <variant>
@@ -79,7 +80,8 @@ struct Qwen3_6_35BA3BInstance {
 };
 
 using ActiveTarget =
-    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>>;
+    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>,
+                 std::unique_ptr<qwen4_35b_a3b::Instance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;

@@ -1,0 +1,193 @@
+{
+  "hardware": "4 x V100-SXM2 16GB NVLink",
+  "tp": 4,
+  "capacity": 262144,
+  "chunk": 1024,
+  "speculation": "MTP4 full proposal head, W16/Fast, INT8-G64 KV",
+  "output_tokens": 4,
+  "repetitions": 20,
+  "warmup_repetitions": 2,
+  "computed_input": [
+    0,
+    100,
+    500,
+    1000
+  ],
+  "cache_input": "1043 tokens for full hit; 1024-token cached checkpoint for added input",
+  "rows": [
+    {
+      "version": "base",
+      "route": "engine",
+      "computed_input": 0,
+      "median_ms": 11.2493815,
+      "p95_ms": 12.666534
+    },
+    {
+      "version": "base",
+      "route": "engine",
+      "computed_input": 100,
+      "median_ms": 112.03706199999999,
+      "p95_ms": 129.440076
+    },
+    {
+      "version": "base",
+      "route": "engine",
+      "computed_input": 500,
+      "median_ms": 207.949319,
+      "p95_ms": 228.273094
+    },
+    {
+      "version": "base",
+      "route": "engine",
+      "computed_input": 1000,
+      "median_ms": 325.902494,
+      "p95_ms": 342.255412
+    },
+    {
+      "version": "base",
+      "route": "http-lan",
+      "computed_input": 0,
+      "median_ms": 26.8115,
+      "p95_ms": 28.865
+    },
+    {
+      "version": "base",
+      "route": "http-lan",
+      "computed_input": 100,
+      "median_ms": 129.587,
+      "p95_ms": 152.81
+    },
+    {
+      "version": "base",
+      "route": "http-lan",
+      "computed_input": 500,
+      "median_ms": 226.208,
+      "p95_ms": 280.798
+    },
+    {
+      "version": "base",
+      "route": "http-lan",
+      "computed_input": 1000,
+      "median_ms": 357.33,
+      "p95_ms": 450.659
+    },
+    {
+      "version": "base",
+      "route": "http-loop",
+      "computed_input": 0,
+      "median_ms": 13.367999999999999,
+      "p95_ms": 23.434
+    },
+    {
+      "version": "base",
+      "route": "http-loop",
+      "computed_input": 100,
+      "median_ms": 114.87299999999999,
+      "p95_ms": 158.679
+    },
+    {
+      "version": "base",
+      "route": "http-loop",
+      "computed_input": 500,
+      "median_ms": 206.45499999999998,
+      "p95_ms": 255.622
+    },
+    {
+      "version": "base",
+      "route": "http-loop",
+      "computed_input": 1000,
+      "median_ms": 324.767,
+      "p95_ms": 361.588
+    },
+    {
+      "version": "direct",
+      "route": "engine",
+      "computed_input": 0,
+      "median_ms": 0.675795,
+      "p95_ms": 0.697792
+    },
+    {
+      "version": "direct",
+      "route": "engine",
+      "computed_input": 100,
+      "median_ms": 105.4570945,
+      "p95_ms": 107.333562
+    },
+    {
+      "version": "direct",
+      "route": "engine",
+      "computed_input": 500,
+      "median_ms": 199.91172899999998,
+      "p95_ms": 209.018058
+    },
+    {
+      "version": "direct",
+      "route": "engine",
+      "computed_input": 1000,
+      "median_ms": 316.786036,
+      "p95_ms": 318.402505
+    },
+    {
+      "version": "direct",
+      "route": "http-lan",
+      "computed_input": 0,
+      "median_ms": 15.750499999999999,
+      "p95_ms": 20.53
+    },
+    {
+      "version": "direct",
+      "route": "http-lan",
+      "computed_input": 100,
+      "median_ms": 94.8775,
+      "p95_ms": 106.47
+    },
+    {
+      "version": "direct",
+      "route": "http-lan",
+      "computed_input": 500,
+      "median_ms": 193.286,
+      "p95_ms": 281.516
+    },
+    {
+      "version": "direct",
+      "route": "http-lan",
+      "computed_input": 1000,
+      "median_ms": 317.4165,
+      "p95_ms": 422.965
+    },
+    {
+      "version": "direct",
+      "route": "http-loop",
+      "computed_input": 0,
+      "median_ms": 1.9449999999999998,
+      "p95_ms": 3.567
+    },
+    {
+      "version": "direct",
+      "route": "http-loop",
+      "computed_input": 100,
+      "median_ms": 80.065,
+      "p95_ms": 102.791
+    },
+    {
+      "version": "direct",
+      "route": "http-loop",
+      "computed_input": 500,
+      "median_ms": 173.137,
+      "p95_ms": 202.281
+    },
+    {
+      "version": "direct",
+      "route": "http-loop",
+      "computed_input": 1000,
+      "median_ms": 291.52099999999996,
+      "p95_ms": 347.417
+    }
+  ],
+  "validation": {
+    "compared_outputs": 80,
+    "all_output_ids_equal": true,
+    "byte_oracle_images": 16,
+    "eager_graph_text_and_vision_state_gates": "pass"
+  }
+}

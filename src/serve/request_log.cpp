@@ -240,7 +240,13 @@ Json speculative_json(const GenerationMetrics& metrics) {
                 {"drafted_tokens", metrics.speculative_draft_tokens},
                 {"accepted_tokens", metrics.speculative_accepted_tokens},
                 {"fallback_steps", metrics.speculative_fallback_steps},
-                {"accepted_per_position", metrics.speculative_accepted_per_position}};
+                {"accepted_per_position", metrics.speculative_accepted_per_position},
+                {"proposer_order", {"mtp4", "dflash2-7"}},
+                {"proposer_rounds", metrics.speculative_proposer_rounds},
+                {"proposer_committed_tokens", metrics.speculative_proposer_committed_tokens},
+                {"proposer_wall_seconds", metrics.speculative_proposer_wall_seconds},
+                {"proposer_switches", metrics.speculative_proposer_switches},
+                {"selection_probe_rounds", metrics.speculative_selection_probe_rounds}};
 }
 
 // Tokens/second with fixed precision, or "n/a" when the interval is degenerate.
@@ -289,6 +295,12 @@ std::string speculative_str(const GenerationMetrics& metrics) {
         const double accept_pct = 100.0 * static_cast<double>(metrics.speculative_accepted_tokens) /
                                   static_cast<double>(metrics.speculative_draft_tokens);
         out << " (" << std::setprecision(1) << accept_pct << "%)";
+    }
+    if (metrics.speculative_proposer_rounds[0] || metrics.speculative_proposer_rounds[1]) {
+        out << " proposer_rounds[mtp4,dflash2-7]=" << metrics.speculative_proposer_rounds[0]
+            << ',' << metrics.speculative_proposer_rounds[1]
+            << " switches=" << metrics.speculative_proposer_switches
+            << " probes=" << metrics.speculative_selection_probe_rounds;
     }
     return out.str();
 }
@@ -494,6 +506,14 @@ std::string format_server_start_json(
           {"prefix_cache_tokens", options.prefix_cache_tokens},
           {"volta_long_attention", options.volta_long_attention},
           {"volta_fast_decode", options.volta_fast_decode},
+          {"qwen4_short_dense_attention", options.qwen4_short_dense_attention},
+          {"qwen4_mtp4_draft_dense_attention", options.qwen4_mtp4_draft_dense_attention},
+          {"qwen4_mtp4_target_dense_attention", options.qwen4_mtp4_target_dense_attention},
+          {"qwen4_mtp4_early_verify", options.qwen4_mtp4_early_verify},
+          {"qwen4_df2_row_prefill", options.qwen4_df2_row_prefill},
+          {"qwen4_df2_long_context", options.qwen4_df2_long_context},
+          {"qwen4_hcx_w16", options.qwen4_hcx_w16},
+          {"qwen4_mtp4_long_context", options.qwen4_mtp4_long_context},
           {"kv_capacity_page_groups", memory.kv_capacity_page_groups},
           {"kv_capacity_max_page_groups", memory.kv_capacity_max_page_groups},
           {"max_concurrency", options.max_concurrency},
@@ -512,6 +532,8 @@ std::string format_server_start_json(
           {"speculative_backend", product::speculative_backend_name(options.speculative.backend)},
           {"speculative_draft_window", options.speculative.draft_tokens},
           {"mtp_adaptive", options.speculative.adaptive_mtp},
+          {"draft_selection", product::draft_selection_policy_name(options.speculative.selection_policy)},
+          {"draft_selection_interval", options.speculative.selection_interval},
           {"proposal_head", proposal_head_name(options.speculative.proposal_head)}};
     record["sampling_defaults"] =
         Json{{"thinking", preset_json(sampling_defaults.thinking)},

@@ -4,6 +4,7 @@ import json
 import importlib.util
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import time
@@ -306,6 +307,191 @@ class GuiCacheDisplay(unittest.TestCase):
                 self.assertFalse(self.gui.kv_capacity_toggle.isChecked())
                 self.assertIsNone(self.gui._validate())
 
+    def test_model_tabs_restore_separate_startup_settings_and_commands(self):
+        self.gui.max_context.setValue(180128)
+        self.gui.vision.setChecked(True)
+        self.gui.vision_device.setCurrentText("cpu")
+        self.gui.api_key.setText('27b-session-secret')
+        self.gui.save_named_configuration('27B settings')
+        qwen3 = self.gui.configuration()
+
+        self.gui.model_tabs.setCurrentIndex(1)
+        self.assertEqual(self.gui.configuration()['model_profile'], '35b')
+        self.assertEqual(self.gui.qwen4_profile.currentText(), 'tp4-dflash7')
+        self.assertEqual(self.gui.max_context.maximum(), 1048576)
+        self.assertEqual(self.gui.vision_device.currentText(), 'cpu')
+        self.assertFalse(self.gui.ram_kv.isHidden())
+        self.assertEqual(self.gui.api_key.text(), '')
+        self.assertEqual(self.gui.config_selector.count(), 0)
+        self.gui.artifact.setText('qwen4-fc32.ninfer')
+        self.gui.max_context.setValue(524288)
+        self.gui.qwen4_profile.setCurrentText('tp4-mtp4')
+        self.gui.save_named_configuration('35B settings')
+        qwen4 = self.gui.configuration()
+        command = self.gui._command()
+        self.assertEqual(command[command.index('--devices') + 1], '0,1,2,3')
+        self.assertIn('--qwen4-mtp4-early-verify', command)
+        self.assertNotIn('--qwen4-mtp4-long-context', command)
+
+        self.gui.process = object()
+        try:
+            self.gui._set_runtime_lock(True)
+            self.assertFalse(self.gui.model_tabs.isEnabled())
+            self.gui.model_tabs.setCurrentIndex(0)
+            self.assertEqual(self.gui.model_tabs.currentIndex(), 1)
+            self.assertEqual(self.gui.configuration(), qwen4)
+        finally:
+            self.gui.process = None
+            self.gui._set_runtime_lock(False)
+
+        self.gui.model_tabs.setCurrentIndex(0)
+        self.assertEqual(self.gui.configuration(), qwen3)
+        self.assertEqual(self.gui.api_key.text(), '27b-session-secret')
+        self.assertEqual(self.gui.config_selector.currentText(), '27B settings')
+        self.assertNotIn('--qwen4-mtp4-early-verify', self.gui._command())
+
+        self.gui.model_tabs.setCurrentIndex(1)
+        self.assertEqual(self.gui.configuration(), qwen4)
+        self.gui._save_settings()
+        restored = self.Gui(self.gui.repo, settings=self.gui.settings)
+        try:
+            self.assertEqual(restored.model_tabs.currentIndex(), 1)
+            self.assertEqual(restored.configuration(), qwen4)
+            self.assertEqual(restored.config_selector.currentText(), '35B settings')
+            restored.model_tabs.setCurrentIndex(0)
+            self.assertEqual(restored.configuration(), qwen3)
+            self.assertEqual(restored.api_key.text(), '')
+        finally:
+            restored.close()
+
+    def test_qwen4_df2_preset_policy_controls_and_persistence(self):
+        from tools.v100.launcher_command import QWEN4_W16
+        artifact = self.gui.repo / 'df2.ninfer'
+        objects = [dict(name='dflash2/config.json', kind='resource', encoding='raw-bytes-v1')]
+        shapes = {'fc/weight': [2048, 10240],
+                  'candidate_selector/hidden_projection/weight': [256, 2048],
+                  'candidate_selector/predecessor_codebook': [248320, 256],
+                  'candidate_selector/successor_codebook': [248320, 256]}
+        shapes.update({f'fixture/{i}': [1] for i in range(77)})
+        objects.extend(dict(name='dflash2/' + name, kind='tensor', shape=shape,
+                            format='BF16', layout='contiguous-le-v1') for name, shape in shapes.items())
+        directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b', 'weights_id': QWEN4_W16},
+                                'objects': objects}).encode()
+        artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
+        self.gui.model_tabs.setCurrentIndex(1)
+        self.assertEqual(self.gui.draft_selection.currentText(), 'fixed')
+        self.assertFalse(self.gui.draft_selection.isEnabled())
+        self.gui.artifact.setText(str(artifact))
+        self.gui.qwen4_profile.setCurrentText('tp4-mtp4')
+        self.gui.qwen4_profile.setCurrentText('tp4-dflash7')
+        self.assertTrue(self.gui.qwen4_df2_long_context.isChecked())
+        self.assertTrue(self.gui.qwen4_df2_row_prefill.isChecked())
+        self.assertTrue(self.gui.qwen4_short_dense_attention.isChecked())
+        self.assertIsNone(self.gui._validate())
+        self.assertEqual(self.gui.spec.currentText(), 'dflash')
+        self.assertEqual(self.gui.draft_tokens.value(), 7)
+        self.assertTrue(self.gui.greedy.isChecked())
+        self.assertTrue(self.gui.draft_selection.isEnabled())
+        self.assertFalse(self.gui.draft_selection_interval.isEnabled())
+        for policy in ('acceptance', 'throughput'):
+            self.gui.draft_selection.setCurrentText(policy)
+            self.assertTrue(self.gui.draft_selection_interval.isEnabled())
+            self.gui.draft_selection_interval.setValue(256)
+            command = self.gui._command()
+            self.assertEqual(command[command.index('--draft-selection') + 1], policy)
+            self.assertEqual(command[command.index('--draft-selection-interval') + 1], '256')
+            self.assertIn('--qwen4-hcx-w16', command)
+            self.assertNotIn('--qwen4-mtp4-early-verify', command)
+            self.assertNotIn('--qwen4-short-dense-attention', command)
+        self.gui.save_named_configuration('DF2 adaptive')
+        self.gui.qwen4_profile.setCurrentText('tp4-mtp4')
+        self.assertEqual(self.gui.draft_selection.currentText(), 'fixed')
+        self.gui.load_named_configuration('DF2 adaptive')
+        self.assertEqual(self.gui.draft_selection.currentText(), 'throughput')
+        self.assertEqual(self.gui.draft_selection_interval.value(), 256)
+        self.assertIsNone(self.gui._validate())
+        self.gui.greedy.setChecked(False)
+        self.assertIn('greedy', self.gui._validate())
+        self.gui.greedy.setChecked(True)
+        self.gui._save_settings()
+        restored = self.Gui(self.gui.repo, settings=self.gui.settings)
+        try:
+            self.assertEqual(restored.draft_selection.currentText(), 'throughput')
+            self.assertEqual(restored.draft_selection_interval.value(), 256)
+            self.assertIsNone(restored._validate())
+            restored.model_tabs.setCurrentIndex(0)
+            self.assertTrue(restored.draft_selection.isHidden())
+            self.assertNotIn('--draft-selection', restored._command())
+        finally:
+            restored.close()
+
+    def test_qwen4_c8_profiles_and_experiment_controls(self):
+        gui = self.gui
+        gui.model_tabs.setCurrentIndex(1)
+        gui.max_context.setValue(1048576)
+        gui.kv_capacity.setText('1048576')
+        gui.temperature.setText('.')
+        gui.qwen4_profile.setCurrentText('tp4-dflash7-c8')
+        self.assertEqual(gui.temperature.text(), '.')
+        gui.temperature.clear()
+        self.assertEqual((gui.max_context.value(), gui.prefill_chunk.value(), gui.max_concurrency.value()),
+                         (4096, 2048, 8))
+        self.assertTrue(gui.max_concurrency.isEnabled())
+        self.assertTrue(gui.qwen4_short_dense_attention.isChecked())
+        self.assertTrue(gui.qwen4_df2_row_prefill.isChecked())
+        self.assertIn('--qwen4-short-dense-attention', gui._command())
+        self.assertIn('--qwen4-df2-row-prefill', gui._command())
+        self.assertFalse(gui.prefix_reuse.isEnabled())
+        gui.draft_selection.setCurrentText('acceptance')
+        self.assertFalse(gui.qwen4_short_dense_attention.isEnabled())
+        self.assertNotIn('--qwen4-short-dense-attention', gui._command())
+        self.assertIn('--qwen4-df2-row-prefill', gui._command())
+        gui.prefill_chunk.setValue(256)
+        self.assertFalse(gui.qwen4_df2_row_prefill.isEnabled())
+        self.assertNotIn('--qwen4-df2-row-prefill', gui._command())
+        gui.qwen4_profile.setCurrentText('tp4-adaptive-c8')
+        self.assertEqual(gui.draft_selection.currentText(), 'throughput')
+        self.assertEqual(gui.draft_selection_interval.value(), 512)
+        gui.save_named_configuration('Adaptive C8')
+        gui.qwen4_profile.setCurrentText('tp2-mtp4')
+        self.assertEqual(gui.max_concurrency.value(), 1)
+        self.assertFalse(gui.max_concurrency.isEnabled())
+        gui.load_named_configuration('Adaptive C8')
+        self.assertEqual(gui.max_concurrency.value(), 8)
+        self.assertTrue(gui.qwen4_df2_row_prefill.isChecked())
+        gui.spec.setCurrentText('mtp')
+        self.assertEqual(gui.draft_tokens.value(), 4)
+        self.assertNotIn('--qwen4-df2-row-prefill', gui._command())
+        self.assertNotIn('--draft-selection', gui._command())
+        gui.vision.setChecked(True)
+        self.assertEqual(gui.max_concurrency.value(), 1)
+        self.assertFalse(gui.max_concurrency.isEnabled())
+        gui.model_tabs.setCurrentIndex(0)
+        self.assertTrue(gui.qwen4_short_dense_attention.isHidden())
+        self.assertTrue(gui.qwen4_df2_row_prefill.isHidden())
+
+    def test_qwen4_long_df2_dependencies_and_saved_configuration(self):
+        gui = self.gui
+        gui.model_tabs.setCurrentIndex(1)
+        gui.qwen4_profile.setCurrentText('tp4-dflash7')
+        self.assertTrue(gui.qwen4_df2_long_context.isEnabled())
+        self.assertFalse(gui.qwen4_df2_long_context.isChecked())
+        gui.qwen4_df2_long_context.setChecked(True)
+        self.assertIn('--qwen4-df2-long-context', gui._command())
+        gui.save_named_configuration('Long DF2')
+        gui.max_concurrency.setValue(2)
+        self.assertFalse(gui.qwen4_df2_long_context.isEnabled())
+        self.assertFalse(gui.qwen4_df2_long_context.isChecked())
+        gui.load_named_configuration('Long DF2')
+        self.assertEqual(gui.max_concurrency.value(), 1)
+        self.assertTrue(gui.qwen4_df2_long_context.isChecked())
+        self.assertIn('--qwen4-df2-long-context', gui._command())
+        gui.draft_selection.setCurrentText('throughput')
+        self.assertFalse(gui.qwen4_df2_long_context.isChecked())
+        self.assertFalse(gui.qwen4_df2_long_context.isEnabled())
+        gui.model_tabs.setCurrentIndex(0)
+        self.assertTrue(gui.qwen4_df2_long_context.isHidden())
+
     def test_vision_manual_prefix_choice_survives_reload(self):
         self.gui.vision.setChecked(True)
         self.gui.prefix_reuse.setChecked(True)
@@ -429,6 +615,31 @@ class GuiCacheDisplay(unittest.TestCase):
         self.gui.artifact.setText('missing.ninfer')
         self.gui._refresh_memory_estimate()
         self.assertIn('不可用', self.gui.memory_note.text())
+
+    def test_qwen4_native_gpu_vision_and_live_memory(self):
+        from tools.v100.launcher_resources import GIB, GpuMemory
+        artifact = self.gui.repo / 'qwen3_8_27b_fp8.ninfer'
+        directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b', 'weights_id': 'nvfp4'}}).encode()
+        artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\2', len(directory)) + directory)
+        self.gui.model_tabs.setCurrentIndex(1)
+        self.gui.artifact.setText(str(artifact))
+        self.gui.tp.setCurrentText('1')
+        self.gui.devices.setText('0')
+        self.gui.vision_device.setCurrentText('gpu')
+        self.gui.vision.setChecked(True)
+        self.assertIsNone(self.gui._validate())
+        command = self.gui._command()
+        self.assertIn('--vision', command)
+        self.assertEqual(command[command.index('--vision-device') + 1], 'gpu')
+
+        self.gui.gpu_memory = {0: GpuMemory('0', 'GPU-test', 'V100', 16 * GIB, 4 * GIB, 12 * GIB)}
+        with patch('tools.v100.ninfer_gui.estimate_memory') as estimate:
+            self.gui._refresh_memory_estimate()
+        estimate.assert_not_called()
+        _, heading, detail, bar = self.gui.memory_rows[0]
+        self.assertEqual(heading.text(), 'GPU 0')
+        self.assertIn('4.00 / 16.00 GiB', detail.text())
+        self.assertEqual(bar.value(), 250)
 
     def test_pipeline_ram_kv_and_exact_integer_sampling(self):
         self.gui.tp.setCurrentText('1')

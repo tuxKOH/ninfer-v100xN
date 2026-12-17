@@ -100,7 +100,7 @@ ProgramImplCore::plan_request_base(const PreparedPromptData& prompt,
     if (resident_vision) {
         // Sparse retrieval currently inverts Text1D RoPE. Keep every multimodal
         // token in the dense resident set, including temporary MTP lookahead.
-        request_capacity = std::min(capacity, RamKvOptions::dense_vision_limit(prefill_chunk, draft_window));
+        request_capacity = ram_vision_context_limit(capacity,prefill_chunk,draft_window);
         if (base->summary.prompt_tokens > request_capacity) {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "multimodal prompt exceeds the RAM-KV dense window of " +

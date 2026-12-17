@@ -6,6 +6,8 @@
 
 namespace ninfer::ops {
 
+enum class GatedNormActivation { Silu, Sigmoid };
+
 /**
  * Applies RMS normalization over ne[0] and an elementwise SiLU gate. For each logical row r:
  *
@@ -24,5 +26,11 @@ namespace ninfer::ops {
  */
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
                    cudaStream_t stream);
+
+// The same complete RMS formula with the explicit gate activation. Sigmoid
+// selects weight[d]*x[d,r]*inv_r*sigmoid(z[d,r]), as used by native Qwen4.
+// The existing overload selects Silu. Output and precision contracts are shared.
+void gated_rmsnorm(const Tensor& x,const Tensor& weight,const Tensor& z,float eps,
+                   GatedNormActivation activation,Tensor& out,cudaStream_t stream);
 
 } // namespace ninfer::ops

@@ -90,7 +90,7 @@ class Fp8BlockGeometry:
 
 
 CONTIGUOUS_LE_V1 = Layout(
-    "contiguous-le-v1", 256, frozenset(("BF16", "FP32", "I32"))
+    "contiguous-le-v1", 256, frozenset(("BF16", "FP16", "FP32", "I32", "I64", "U8", "FP8_E4M3FN"))
 )
 ROW_SPLIT_K128_V1 = Layout(
     "row-split-k128-v1",
@@ -107,10 +107,16 @@ ROW_SCALE_V1 = Layout(
     256,
     frozenset(("FP8_E4M3FN_ROW_BF16S",)),
 )
+VOLTA_QPN_N32_K128_V1 = Layout(
+    "volta-qpn-n32-k128-v1", 256, frozenset(("FP8_E4M3FN_ROW_BF16S",))
+)
 GGML_K256_V1 = Layout("ggml-k256-v1", 256, frozenset(("GGML_K",)))
 BLOCKSCALE_M128_K128_V1 = Layout(
     "blockscale-m128-k128-v1", 256, frozenset(("FP8_E4M3FN_BLOCK128_BF16S",))
 )
+VOLTA_W8_N32K16_V1 = Layout("volta-w8-n32k16-v1", 256, frozenset(("W8G128_F16S",)))
+VOLTA_W8_ROW_K8_V1 = Layout("volta-w8-row-k8-v1", 256, frozenset(("W8G128_F16S",)))
+VOLTA_W8_N8_K16_V1 = Layout("volta-w8-n8-k16-v1", 256, frozenset(("W8G128_F16S",)))
 
 LAYOUTS = MappingProxyType(
     {
@@ -120,8 +126,12 @@ LAYOUTS = MappingProxyType(
             ROW_SPLIT_K128_V1,
             BLOCKSCALE_K16_M128X4_V1,
             ROW_SCALE_V1,
+            VOLTA_QPN_N32_K128_V1,
             GGML_K256_V1,
             BLOCKSCALE_M128_K128_V1,
+            VOLTA_W8_N32K16_V1,
+            VOLTA_W8_ROW_K8_V1,
+            VOLTA_W8_N8_K16_V1,
         )
     }
 )
@@ -324,8 +334,22 @@ def encoded_size(
         if not isinstance(numeric_spec, Fp8RowFormat):
             raise ValueError("row-scale-v1 requires a row-scaled FP8 format")
         return row_scale_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is VOLTA_QPN_N32_K128_V1:
+        geometry = row_scale_geometry(numeric_spec, shape)
+        if geometry.n % 32 or geometry.k % 128:
+            raise ValueError("volta-qpn-n32-k128-v1 requires complete N32 and K128 tiles")
+        return geometry.payload_bytes
     if layout_spec is BLOCKSCALE_M128_K128_V1:
         return fp8_block_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec in (VOLTA_W8_N32K16_V1, VOLTA_W8_ROW_K8_V1, VOLTA_W8_N8_K16_V1):
+        n, k = _shape(shape, rank=2)
+        if k % 128:
+            raise ValueError("Volta W8 layouts require complete K128 groups")
+        if layout_spec is VOLTA_W8_N32K16_V1 and n % 32:
+            raise ValueError("volta-w8-n32k16-v1 requires complete N32 tiles")
+        if layout_spec is VOLTA_W8_N8_K16_V1 and n % 8:
+            raise ValueError("volta-w8-n8-k16-v1 requires complete N8 tiles")
+        return n * k + n * (k // 128) * 2
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")
 
 

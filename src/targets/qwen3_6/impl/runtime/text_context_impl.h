@@ -1018,9 +1018,9 @@ void TextContext::gdn_mix(const GdnLayerW& w, Tensor& x, int gidx, Phase ph) {
         Tensor conv_state =
             state_.conv_slot(static_cast<std::uint32_t>(gidx), linear_state_current_slot_);
         ops::causal_conv1d_silu(qkv, *w.conv1d, conv_state, conv_state, qkv_c, s);
-        ops::extract_bf16_columns(qkv_c, 0, qc, s);
-        ops::extract_bf16_columns(qkv_c, kCfg.key_dim, kc, s);
-        ops::extract_bf16_columns(qkv_c, 2 * kCfg.key_dim, vc, s);
+        ops::extract_rows(qkv_c, 0, qc, s);
+        ops::extract_rows(qkv_c, kCfg.key_dim, kc, s);
+        ops::extract_rows(qkv_c, 2 * kCfg.key_dim, vc, s);
     }
 
     Tensor q_recurrent = qc.view({kCfg.gdn_k_dim, kCfg.gdn_k_heads, T});
@@ -1947,9 +1947,9 @@ void TextContext::gdn_mix_tp2(const std::array<const GdnLayerW*, kMaximumExecuti
             ops::causal_conv1d_silu(qkv[r], *w[r]->conv1d, conv_state, conv_state, qkv_c[r], s);
             // Shard-local section offsets: this device's convolved block is its own
             // q(1024) | k(1024) | v(3072), not the model's 2048 | 2048 | 6144.
-            ops::extract_bf16_columns(qkv_c[r], 0, qc[r], s);
-            ops::extract_bf16_columns(qkv_c[r], (kCfg.key_dim / ec().device_count), kc[r], s);
-            ops::extract_bf16_columns(qkv_c[r], 2 * (kCfg.key_dim / ec().device_count), vc[r], s);
+            ops::extract_rows(qkv_c[r], 0, qc[r], s);
+            ops::extract_rows(qkv_c[r], (kCfg.key_dim / ec().device_count), kc[r], s);
+            ops::extract_rows(qkv_c[r], 2 * (kCfg.key_dim / ec().device_count), vc[r], s);
         });
     }
 

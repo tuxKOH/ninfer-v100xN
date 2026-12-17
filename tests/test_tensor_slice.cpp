@@ -46,15 +46,16 @@ Bytes apply_slice(const Bytes& parent, const TensorSlice& slice) {
         out[i] = std::to_integer<std::uint8_t>(slice.prefix[i]);
     }
     for (const auto& copy : slice.copies) {
-        if (copy.source_offset + copy.bytes > parent.size() ||
-            copy.dest_offset + copy.bytes > out.size()) {
+        if (copy.source_offset + copy.source_span() > parent.size() ||
+            copy.dest_offset + copy.destination_bytes() > out.size()) {
             fail("slice copy range escapes its buffer");
             return out;
         }
-        for (std::uint64_t i = 0; i < copy.bytes; ++i) {
-            out[static_cast<std::size_t>(copy.dest_offset + i)] =
-                parent[static_cast<std::size_t>(copy.source_offset + i)];
-        }
+        for (std::uint64_t row = 0; row < copy.repetitions; ++row)
+            for (std::uint64_t i = 0; i < copy.bytes; ++i) {
+                out[static_cast<std::size_t>(copy.dest_offset + row*copy.bytes + i)] =
+                    parent[static_cast<std::size_t>(copy.source_offset + row*copy.source_stride + i)];
+            }
     }
     return out;
 }
@@ -180,9 +181,106 @@ template <typename Fn> void expect_throws(Fn&& fn, const std::string& label) {
 // is a temporary whose lifetime covers the full expression the span is used in.
 std::array<SliceRange, 1> one(SliceRange range) { return {range}; }
 
+Bytes build_w8_n8k16(std::span<const std::uint64_t> source_rows, std::uint64_t columns,
+                     std::uint64_t column_origin) {
+    constexpr std::array<std::uint64_t, 8> k8_order{0, 4, 1, 5, 2, 6, 3, 7};
+    Bytes bytes;
+    bytes.reserve(source_rows.size() * (columns + columns / 128 * 2));
+    for (std::size_t row_tile = 0; row_tile < source_rows.size(); row_tile += 8) {
+        for (std::uint64_t k16 = 0; k16 < columns; k16 += 16) {
+            for (std::size_t lane = 0; lane < 8; ++lane) {
+                const auto row = source_rows[row_tile + lane];
+                for (std::uint64_t k8 : {0U, 8U}) {
+                    for (const auto word : k8_order) {
+                        const auto col = column_origin + k16 + k8 + word;
+                        bytes.push_back(pattern(row, col, row / 8 * 11 + col / 128));
+                    }
+                }
+            }
+        }
+    }
+    for (const auto row : source_rows) {
+        for (std::uint64_t col = 0; col < columns; col += 128) {
+            const auto group = (column_origin + col) / 128;
+            bytes.push_back(pattern(row, group, 10));
+            bytes.push_back(pattern(row, group, 11));
+        }
+    }
+    return bytes;
+}
+
+void check_w8_n8k16_slices() {
+    constexpr auto layout = StorageLayout::VoltaW8N8K16V1;
+    constexpr auto format = NumericFormat::W8G128_F16S;
+    constexpr std::array<std::uint64_t, 2> shape{2048, 4096};
+    std::array<std::uint64_t, shape[0]> rows{};
+    for (std::size_t row = 0; row < rows.size(); ++row) { rows[row] = row; }
+    const auto parent = build_w8_n8k16(rows, shape[1], 0);
+    for (std::uint64_t rank = 0; rank < 4; ++rank) {
+        const auto slice = ninfer::artifact::tensor_column_slice(
+            layout, format, shape, one({rank * 1024, 1024}));
+        const auto label = "Volta N8/K16 column shard rank " + std::to_string(rank);
+        expect_equal(apply_slice(parent, slice), build_w8_n8k16(rows, 1024, rank * 1024), label);
+        if (slice.copies.size() != 2) {
+            fail(label + " should use two descriptors");
+            continue;
+        }
+        const auto& codes = slice.copies[0];
+        const auto& scales = slice.copies[1];
+        if (codes.source_offset != rank * 8192 || codes.dest_offset != 0 ||
+            codes.bytes != 8192 || codes.repetitions != 256 || codes.source_stride != 32768 ||
+            scales.source_offset != 8388608 + rank * 16 || scales.dest_offset != 2097152 ||
+            scales.bytes != 16 || scales.repetitions != 2048 || scales.source_stride != 64) {
+            fail(label + " has the wrong packed code or scale stride");
+        }
+    }
+
+    const std::array<SliceRange, 2> ranges{SliceRange{8, 8}, SliceRange{112, 16}};
+    std::vector<std::uint64_t> selected_rows;
+    for (const auto range : ranges) {
+        selected_rows.insert(selected_rows.end(), rows.begin() + range.begin,
+                             rows.begin() + range.begin + range.count);
+    }
+    const auto row_slice = ninfer::artifact::tensor_row_slice(layout, format, shape, ranges);
+    expect_equal(apply_slice(parent, row_slice), build_w8_n8k16(selected_rows, shape[1], 0),
+                 "Volta N8/K16 disjoint fused rows");
+    expect_throws([&] {
+        (void)ninfer::artifact::tensor_row_slice(layout, format, shape, one({4, 8}));
+    }, "Volta N8/K16 row slice on a partial N8 tile");
+    expect_throws([&] {
+        (void)ninfer::artifact::tensor_column_slice(layout, format, shape, one({16, 128}));
+    }, "Volta N8/K16 column slice on a partial K128 group");
+}
+
 } // namespace
 
 int main() {
+    check_w8_n8k16_slices();
+    // Expert gate/up banks select an interior dimension; MTP additionally
+    // concatenates two ranges inside each expert, never across experts.
+    for (std::size_t axis : {std::size_t(1), std::size_t(2)}) {
+        const std::array<std::uint64_t,3> shape{5,12,16};
+        Bytes parent(5*12*16*2);
+        for (std::size_t i=0;i<parent.size();++i) parent[i]=pattern(i/32,i%32,i/384);
+        for (bool fused : {false,true}) {
+            std::vector<SliceRange> ranges{{2,3}};
+            if(fused)ranges.push_back({8,2});
+            const auto slice=ninfer::artifact::tensor_dimension_slice(StorageLayout::ContiguousLeV1,
+                NumericFormat::BF16,shape,axis,ranges);
+            Bytes expected;
+            for(std::uint64_t e=0;e<shape[0];++e)for(std::uint64_t row=0;row<shape[1];++row)
+                for(std::uint64_t k=0;k<shape[2];++k){
+                    const auto coordinate=axis==1?row:k;
+                    bool selected=false;
+                    for(const auto range:ranges)selected|=coordinate>=range.begin && coordinate<range.begin+range.count;
+                    if(selected){const auto offset=((e*shape[1]+row)*shape[2]+k)*2;
+                        expected.push_back(parent[offset]);expected.push_back(parent[offset+1]);}
+                }
+            expect_equal(apply_slice(parent,slice),expected,"interior dimension coordinate selection");
+            if(!fused && slice.copies.size()!=1)fail("single interior selection expands its row count");
+        }
+    }
+
     // --- contiguous-le-v1 -----------------------------------------------------------------------
     {
         constexpr std::uint64_t kRows = 8;
@@ -390,6 +488,44 @@ int main() {
                                                             one(SliceRange{32, 64}));
             },
             "NVFP4 column slice off the 64-column tile boundary");
+    }
+
+    // QPN code blocks preserve exact logical words under both TP slice axes.
+    {
+        constexpr auto layout=StorageLayout::VoltaQpnN32K128V1;
+        constexpr auto format=NumericFormat::FP8_E4M3FN_ROW_BF16S;
+        const auto build=[](std::span<const std::uint64_t> selected,std::uint64_t k,
+                            std::uint64_t origin){
+            Bytes out(selected.size()*k+selected.size()*2,0);
+            for(std::size_t row=0;row<selected.size();++row){
+                const auto local=row%32;
+                const auto lane=(local&3)|((local/8)<<2)|((local&4)<<2);
+                for(std::uint64_t col=0;col<k;++col){
+                    const auto at=((row/32*(k/128)+col/128)*8+col%128/16)*512+lane*16+col%16;
+                    out[at]=pattern(selected[row],origin+col,1);
+                }
+                out[selected.size()*k+row*2]=pattern(selected[row],0,2);
+                out[selected.size()*k+row*2+1]=pattern(selected[row],0,3);
+            }
+            return out;
+        };
+        std::array<std::uint64_t,128> all{};
+        for(std::size_t i=0;i<all.size();++i)all[i]=i;
+        constexpr std::array<std::uint64_t,2> shape{128,512};
+        const auto parent=build(all,512,0);
+        for(std::uint64_t rank=0;rank<4;++rank){
+            const auto row_slice=ninfer::artifact::tensor_row_slice(layout,format,shape,one({rank*32,32}));
+            expect_equal(apply_slice(parent,row_slice),build(std::span(all).subspan(rank*32,32),512,0),"FP8 QPN row shard");
+            const auto column_slice=ninfer::artifact::tensor_column_slice(layout,format,shape,one({rank*128,128}));
+            expect_equal(apply_slice(parent,column_slice),build(all,128,rank*128),"FP8 QPN column shard");
+        }
+        const std::array<SliceRange,2> ranges{{{0,32},{96,32}}};
+        std::array<std::uint64_t,64> disjoint{};
+        for(std::size_t i=0;i<32;++i){disjoint[i]=i;disjoint[32+i]=96+i;}
+        expect_equal(apply_slice(parent,ninfer::artifact::tensor_row_slice(layout,format,shape,ranges)),
+                     build(disjoint,512,0),"FP8 QPN disjoint rows");
+        expect_throws([&]{(void)ninfer::artifact::tensor_row_slice(layout,format,shape,one({1,32}));},"FP8 QPN split N32");
+        expect_throws([&]{(void)ninfer::artifact::tensor_column_slice(layout,format,shape,one({1,128}));},"FP8 QPN split K128");
     }
 
     // --- row-scale-v1 (FP8) -----------------------------------------------------------------

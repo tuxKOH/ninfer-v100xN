@@ -4,6 +4,7 @@
 #include "ops/launcher/residual_add.h"
 
 #include "ops/common/math.h"
+#include "ops/common/a16.cuh"
 #include "ops/kernel/residual_add.cuh"
 #include "core/device.h" // CUDA_CHECK
 
@@ -12,7 +13,20 @@
 
 namespace ninfer::ops::detail {
 
+namespace {
+__global__ void residual_half(const __half* source,__half* output,std::int64_t count){
+    for(auto at=static_cast<std::int64_t>(blockIdx.x)*256+threadIdx.x;at<count;at+=static_cast<std::int64_t>(gridDim.x)*256)
+        output[at]=__float2half_rn(__half2float(output[at])+__half2float(source[at]));
+}
+}
+
 void residual_add_launch(const Tensor& y, Tensor& x, cudaStream_t stream) {
+    if(x.dtype==DType::FP16){
+        const auto count=x.numel();
+        residual_half<<<static_cast<unsigned>(std::min<std::int64_t>(4096,(count+255)/256)),256,0,stream>>>(
+            static_cast<const __half*>(y.data),static_cast<__half*>(x.data),count);
+        CUDA_CHECK(cudaGetLastError());return;
+    }
     const std::int64_t n   = x.numel();
     constexpr int kBlock   = 256;
     constexpr int kMaxGrid = 4096;

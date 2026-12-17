@@ -54,6 +54,27 @@ def _signed_word(word: int, bits: int) -> int:
             torch.int32,
         ),
         (
+            "I64",
+            torch.tensor((0, -1, -(1 << 63), (1 << 63) - 1), dtype=torch.int64),
+            (0, -1, -(1 << 63), (1 << 63) - 1),
+            "q",
+            torch.int64,
+        ),
+        (
+            "U8",
+            torch.tensor((0, 127, 128, 255), dtype=torch.uint8),
+            (0, 127, 128, 255),
+            "B",
+            torch.uint8,
+        ),
+        (
+            "FP8_E4M3FN",
+            torch.tensor(tuple(range(256)), dtype=torch.uint8).view(torch.float8_e4m3fn),
+            tuple(range(256)),
+            "B",
+            torch.uint8,
+        ),
+        (
             "I32",
             torch.tensor((0, -1, -(1 << 31), (1 << 31) - 1), dtype=torch.int32),
             (0, -1, -(1 << 31), (1 << 31) - 1),
@@ -298,3 +319,55 @@ def test_nvfp4_layout_rejects_out_of_contract_signatures(
 ):
     with pytest.raises(ValueError, match=message):
         encoded_size(layout, format_name, shape)
+
+
+def test_volta_qpn_fp8_exact_words_and_geometry():
+    from tools.artifact.layouts import encode_volta_qpn_fp8, decode_volta_qpn_fp8_words
+    n,k=64,256
+    words=torch.arange(n*k,dtype=torch.int64).remainder(256).to(torch.uint8).reshape(n,k)
+    words[(words&127)==127]=0
+    scales=torch.arange(1,n+1,dtype=torch.float32).to(torch.bfloat16)
+    payload=encode_volta_qpn_fp8(words,scales,(n,k))
+    # Independent logical-coordinate oracle, including both signs and E4M3 subnormals.
+    for row in range(n):
+        for col in range(k):
+            q,r=divmod(row%32,8)
+            lane=(r%4)+4*q+16*(r//4)
+            offset=((((row//32)*(k//128)+col//128)*8+(col%128)//16)*32+lane)*16+col%16
+            assert payload[offset]==int(words[row,col])
+    decoded,multipliers=decode_volta_qpn_fp8_words(payload,(n,k))
+    assert torch.equal(decoded,words)
+    assert torch.equal(multipliers.view(torch.int16),scales.view(torch.int16))
+    assert payload[n*k:]==scales.view(torch.uint8).numpy().tobytes()
+    for bad in ((33,256),(64,129)):
+        with pytest.raises(ValueError):encoded_size('volta-qpn-n32-k128-v1','FP8_E4M3FN_ROW_BF16S',bad)
+
+
+def test_dflash_projection_quantizer_rne_and_zero_rows():
+    from tools.convert.qwen4_35b_a3b.dflash2 import quantize_projection
+    from tools.artifact.layouts import decode_volta_qpn_fp8_words
+    values=torch.zeros((32,128),dtype=torch.bfloat16)
+    finite=torch.arange(127,dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    values[0,:127]=finite.to(torch.bfloat16)
+    values[1,:126]=((finite[:-1]+finite[1:])/2).to(torch.bfloat16)
+    values[1,127]=448
+    values[2]=-values[1]
+    payload,report=quantize_projection(values.view(torch.uint8).numpy().tobytes(),values.shape)
+    codes,scales=decode_volta_qpn_fp8_words(payload,values.shape)
+    assert torch.equal(codes[0,:127],torch.arange(127,dtype=torch.uint8))
+    assert float(scales[0])==1 and float(scales[1])==1
+    assert torch.equal(codes[1,:126],torch.tensor([i if i%2==0 else i+1 for i in range(126)],dtype=torch.uint8))
+    assert torch.equal(codes[2],codes[1]|128)
+    assert torch.equal(codes[3:],torch.zeros_like(codes[3:]))
+    assert report['zero_rows']==29 and report['saturated_values']==0
+
+
+def test_dflash_projection_profiles_select_only_declared_weights():
+    from tools.convert.qwen4_35b_a3b.dflash2 import fp8_projection
+    assert fp8_projection('fc.weight','fp8-projections-v1')
+    assert fp8_projection('layers.0.mlp.down_proj.weight','fp8-projections-v1')
+    assert fp8_projection('layers.4.mlp_conv.kernel_projection.weight','fp8-projections-v1')
+    assert not fp8_projection('candidate_selector.hidden_projection.weight','fp8-projections-v1')
+    assert not fp8_projection('layers.4.mlp_conv.base_kernel','fp8-projections-v1')
+    assert not fp8_projection('layers.0.mlp.down_proj.weight','fp8-qkvo-v1')
+    assert fp8_projection('layers.4.self_attn.v_proj.weight','fp8-qkvo-v1')

@@ -16,6 +16,11 @@ enum class W8EmbedRoute {
 
 void embed_gather_dense_launch(const Tensor& ids, const Tensor& table, Tensor& out,
                                cudaStream_t stream);
+void embed_gather_four_streams_launch(const Tensor& ids, const Tensor& table, Tensor& out,
+                                      cudaStream_t stream);
+void embed_gather_multimodal_four_streams_launch(const Tensor& ids, const Tensor& table,
+    const Tensor& positions, const Tensor& extent, const Tensor& media_rows,
+    const Tensor& media_embeddings, Tensor& out, cudaStream_t stream);
 void embed_gather_q6_launch(const Tensor& ids, const Weight& table, Tensor& out,
                             cudaStream_t stream);
 void embed_gather_w8_launch(const Tensor& ids, const Weight& table, Tensor& out,

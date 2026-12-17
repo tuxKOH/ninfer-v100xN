@@ -554,8 +554,9 @@ void validate_sum(std::span<const Tensor> buffer, std::span<const Tensor> stagin
     require(buffer.size() == static_cast<std::size_t>(ec.device_count) && staging.size() == buffer.size(),
             "allreduce_sum: tensor spans must have one entry per active rank");
     for (int rank = 0; rank < ec.device_count; ++rank) {
-        require(buffer[rank].dtype == DType::BF16 && staging[rank].dtype == DType::BF16,
-                "allreduce_sum: buffer/staging must be BF16");
+        require((buffer[0].dtype == DType::BF16 || buffer[0].dtype == DType::FP16) &&
+                buffer[rank].dtype == buffer[0].dtype && staging[rank].dtype == buffer[0].dtype,
+                "allreduce_sum: buffer/staging must share the BF16 or FP16 dtype");
         require(buffer[rank].data != nullptr && staging[rank].data != nullptr,
                 "allreduce_sum: buffer/staging data must be non-null");
         require(buffer[rank].is_contiguous() && staging[rank].is_contiguous(),
@@ -632,7 +633,7 @@ void allreduce_sum(std::span<const Tensor> buffer, std::span<const Tensor> stagi
     }
 
     // 1Cat's wide-message reduce-scatter/allgather schedule assigns each rank one
-    // quarter of the sum. Keep our canonical FP32 rank order and event-owned
+    // quarter of the sum. Keep our canonical rank order/precision and event-owned
     // lifetimes: all input reads retire before any original buffer is overwritten.
     // The next call's inputs-ready waits also retire this call's gathers before
     // a rank can overwrite the same staging storage.
@@ -657,9 +658,9 @@ void allreduce_sum(std::span<const Tensor> buffer, std::span<const Tensor> stagi
             std::array<Tensor, 4> inputs;
             for (int source = 0; source < 4; ++source) {
                 inputs[source] = Tensor(byte_offset(buffer[source].data, rank * part_bytes),
-                                        DType::BF16, {part_elements});
+                                        buffer[0].dtype, {part_elements});
             }
-            Tensor partial(staging[rank].data, DType::BF16, {part_elements});
+            Tensor partial(staging[rank].data, buffer[0].dtype, {part_elements});
             detail::allreduce_sum4_launch(inputs, partial, local.stream);
             CUDA_CHECK(cudaEventRecord(events.pull_done(rank), local.stream));
         }
@@ -1036,6 +1037,54 @@ void allreduce_sum_to(std::span<const Tensor> input, std::span<const Tensor> out
     }
 }
 
+void reduce_scatter_rows_tp2(std::span<const Tensor> input,std::span<const Tensor> output,
+                             const ExecutionContext& ec,const PeerEvents& events) {
+    require_collective_devices(ec,"reduce_scatter_rows_tp2: requires two distinct devices");
+    require(ec.device_count==2 && events.live() && events.ranks()==2 && events.direct_peer_access() &&
+            input.size()==2 && output.size()==2,"reduce_scatter_rows_tp2: requires a qualified direct-peer domain");
+    const int channels=input[0].ne[0], tokens=input[0].ne[1];
+    const auto matrix=[&](const Tensor& view,int rows){
+        return view.data && view.dtype==DType::FP16 && view.is_contiguous() && channels>0 && rows>0 &&
+            view.ne[0]==channels && view.ne[1]==rows && view.ne[2]==1 && view.ne[3]==1;
+    };
+    require(static_cast<std::int64_t>(output[0].ne[1])+output[1].ne[1]==tokens,
+            "reduce_scatter_rows_tp2: local ranges must cover the full input");
+    for(int rank=0;rank<2;++rank){
+        require(matrix(input[rank],tokens) && matrix(output[rank],output[rank].ne[1]),
+                "reduce_scatter_rows_tp2: invalid FP16 I/O geometry");
+#ifndef NDEBUG
+        require_resident_on(input[rank].data,ec.dev[rank]->device,"reduce_scatter_rows_tp2: wrong input device");
+        require_resident_on(output[rank].data,ec.dev[rank]->device,"reduce_scatter_rows_tp2: wrong output device");
+        require_disjoint(input[rank].data,input[rank].bytes(),output[rank].data,output[rank].bytes(),
+                         "reduce_scatter_rows_tp2: input/output must be disjoint");
+#endif
+    }
+    const CurrentDeviceGuard guard;
+    for(int rank=0;rank<2;++rank){
+        const auto& local=*ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        CUDA_CHECK(cudaEventRecord(events.inputs_ready(rank),local.stream));
+    }
+    for(int rank=0;rank<2;++rank){
+        const int peer=1-rank;
+        const int first=rank==0?0:output[0].ne[1];
+        const auto& local=*ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        CUDA_CHECK(cudaStreamWaitEvent(local.stream,events.inputs_ready(peer),0));
+        const auto offset=static_cast<std::size_t>(first)*channels*sizeof(std::uint16_t);
+        Tensor sum=output[rank];
+        const Tensor contribution(byte_offset(input[rank].data,offset),DType::FP16,{channels,sum.ne[1]});
+        CUDA_CHECK(pull_peer(sum.data,byte_offset(input[peer].data,offset),sum.bytes(),local.stream));
+        CUDA_CHECK(cudaEventRecord(events.pull_done(rank),local.stream));
+        detail::residual_add_launch(contribution,sum,local.stream);
+    }
+    for(int rank=0;rank<2;++rank){
+        const auto& local=*ec.dev[rank];
+        CurrentDeviceGuard::set(local.device);
+        CUDA_CHECK(cudaStreamWaitEvent(local.stream,events.pull_done(1-rank),0));
+    }
+}
+
 static void sum_rmsnorm_to(std::span<const Tensor> input, std::span<const Tensor> output,
                               const ReplicatedRmsNorm& norm, const ExecutionContext& ec,
                               const PeerEvents& events, bool published) {
@@ -1261,7 +1310,7 @@ void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> par
     // Small equal shards can be pulled together on the origin. The same event
     // edges protect producer completion and shard reuse in both transports.
     bool direct = (ec.device_count == 4 || ec.device_count == 2) && events.direct_peer_access() &&
-        columns <= 8 && destination.bytes() <= 576 * 1024 && block[0] % 16 == 0 &&
+        (columns <= 8 || (columns == 56 && dtype == DType::I64) || (columns <= 64 && dtype == DType::BF16 && full_width == 2048)) && destination.bytes() <= 576 * 1024 && block[0] % 16 == 0 &&
         (reinterpret_cast<std::uintptr_t>(destination.data) & 15U) == 0;
     for (int rank = 0; rank < ec.device_count; ++rank) {
         direct &= block[rank] == block[0] &&
@@ -1303,6 +1352,42 @@ void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> par
     }
 }
 
+void allgather_columns(std::span<const Tensor> destination,std::span<const Tensor> part,
+                       const ExecutionContext& ec,const PeerEvents& events){
+    require_collective_devices(ec,"allgather_columns: requires two or four distinct devices");
+    const int ranks=ec.device_count;
+    require(destination.size()==static_cast<std::size_t>(ranks) && part.size()==destination.size(),
+            "allgather_columns: one destination and shard per rank required");
+    require(events.live() && events.ranks()==ranks,"allgather_columns: live matching event domain required");
+    const auto dtype=destination[0].dtype;const int columns=destination[0].ne[1],width=destination[0].ne[0];
+    require(columns>0 && width>0,"allgather_columns: positive matrix dimensions required");
+    std::array<std::size_t,4> block{},offset{};std::size_t sum=0;
+    for(int rank=0;rank<ranks;++rank){
+        const auto& full=destination[rank];const auto& shard=part[rank];
+        require(full.data && full.dtype==dtype && full.ne[0]==width && full.ne[1]==columns && full.ne[2]==1 && full.ne[3]==1 && full.is_contiguous(),"allgather_columns: complete destinations must share contiguous geometry");
+        require(shard.data && shard.dtype==dtype && shard.ne[0]>0 && shard.ne[1]==columns && shard.ne[2]==1 && shard.ne[3]==1 && shard.is_contiguous(),"allgather_columns: positive contiguous channel shards required");
+        offset[rank]=sum;block[rank]=shard.ne[0]*dtype_size(dtype);sum+=block[rank];
+#ifndef NDEBUG
+        require_resident_on(full.data,ec.dev[rank]->device,"allgather_columns: destination owner mismatch");
+        require_resident_on(shard.data,ec.dev[rank]->device,"allgather_columns: source owner mismatch");
+        require_disjoint(full.data,full.bytes(),shard.data,shard.bytes(),"allgather_columns: source and destination must not overlap");
+#endif
+    }
+    require(sum==static_cast<std::size_t>(width)*dtype_size(dtype),"allgather_columns: shard rows must cover complete channels");
+    bool direct=events.direct_peer_access() && columns<=8 && destination[0].bytes()<=576*1024;
+    for(int rank=0;rank<ranks;++rank)direct &= block[rank]==block[0] && block[rank]%16==0 && (reinterpret_cast<std::uintptr_t>(part[rank].data)&15U)==0 && (reinterpret_cast<std::uintptr_t>(destination[rank].data)&15U)==0;
+    const CurrentDeviceGuard guard;
+    for(int rank=0;rank<ranks;++rank){CurrentDeviceGuard::set(ec.dev[rank]->device);CUDA_CHECK(cudaEventRecord(events.inputs_ready(rank),ec.dev[rank]->stream));}
+    for(int rank=0;rank<ranks;++rank){
+        CurrentDeviceGuard::set(ec.dev[rank]->device);const auto stream=ec.dev[rank]->stream;
+        for(int peer=0;peer<ranks;++peer)if(peer!=rank)CUDA_CHECK(cudaStreamWaitEvent(stream,events.inputs_ready(peer),0));
+        if(direct)detail::gather_equal_columns_rank0_launch(destination[rank],part,static_cast<int>(block[0]/16),stream);
+        else for(int peer=0;peer<ranks;++peer)CUDA_CHECK(cudaMemcpy2DAsync(byte_offset(destination[rank].data,offset[peer]),sum,part[peer].data,block[peer],block[peer],columns,cudaMemcpyDeviceToDevice,stream));
+        CUDA_CHECK(cudaEventRecord(events.pull_done(rank),stream));
+    }
+    for(int rank=0;rank<ranks;++rank){CurrentDeviceGuard::set(ec.dev[rank]->device);for(int peer=0;peer<ranks;++peer)if(peer!=rank)CUDA_CHECK(cudaStreamWaitEvent(ec.dev[rank]->stream,events.pull_done(peer),0));}
+}
+
 void allreduce_argmax(std::span<const Tensor> values, std::span<const Tensor> indices,
                        std::span<const Tensor> output, Tensor& gathered_values,
                        Tensor& gathered_indices, std::int32_t shard_rows,
@@ -1311,7 +1396,7 @@ void allreduce_argmax(std::span<const Tensor> values, std::span<const Tensor> in
     require_collective_devices(ec, "allreduce_argmax: requires two or four distinct devices");
     const auto ranks = static_cast<std::size_t>(ec.device_count);
     require(values.size() == ranks && indices.size() == ranks && output.size() == ranks &&
-                shard_rows > 0 && events.live() && events.ranks() == ec.device_count,
+                shard_rows >= 0 && (shard_rows!=0 || id_map==nullptr) && events.live() && events.ranks() == ec.device_count,
             "allreduce_argmax: invalid domain");
     const int columns = output[0].ne[0];
     const auto shape_ok = [](const Tensor& t, DType dtype, int width, int height) {
@@ -1387,8 +1472,12 @@ void broadcast_rank0(const Tensor& source, std::span<const Tensor> destinations,
     if (bytes == 0) { return; }
     const CurrentDeviceGuard guard;
     const DeviceContext& origin = *ec.dev[0];
+    bool vector_broadcast=source.dtype==DType::BF16 && (bytes<=224*1024 || (source.ne[0]==10240 && source.ne[1]<=64 && source.ne[2]==1 && source.ne[3]==1)) && bytes%16==0 &&
+        (reinterpret_cast<std::uintptr_t>(source.data)&15U)==0;
+    for(const auto& destination:destinations)
+        vector_broadcast &= (reinterpret_cast<std::uintptr_t>(destination.data)&15U)==0;
     if (ec.device_count == 4 && events.direct_peer_access() &&
-        source.dtype == DType::I32 && bytes <= 4096 &&
+        ((source.dtype == DType::I32 && bytes <= 4096) || vector_broadcast) &&
         ec.dev[0]->sm() == 70 && ec.dev[1]->sm() == 70 &&
         ec.dev[2]->sm() == 70 && ec.dev[3]->sm() == 70) {
         // The origin writes the destinations directly. Join their preceding consumers
@@ -1401,7 +1490,8 @@ void broadcast_rank0(const Tensor& source, std::span<const Tensor> destinations,
         for (int rank = 1; rank < 4; ++rank) {
             CUDA_CHECK(cudaStreamWaitEvent(origin.stream, events.inputs_ready(rank), 0));
         }
-        detail::broadcast_i32_tp4_launch(source, destinations, origin.stream);
+        if(vector_broadcast)detail::broadcast_vector_tp4_launch(source,destinations,origin.stream);
+        else detail::broadcast_i32_tp4_launch(source, destinations, origin.stream);
         CUDA_CHECK(cudaEventRecord(events.pull_done(0), origin.stream));
         for (int rank = 1; rank < 4; ++rank) {
             CurrentDeviceGuard::set(ec.dev[rank]->device);

@@ -197,7 +197,8 @@ void require_non_empty_tensors(const Tensor& ids, const Tensor& out) {
 
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
-    if (out.dtype != DType::BF16) { throw std::invalid_argument("embedding: out must be BF16"); }
+    if(out.dtype!=DType::BF16 && !(out.dtype==DType::FP16 && table.qtype==QType::BF16_CTRL))
+        throw std::invalid_argument("embedding: dtype is outside the registered table profile");
 
     (void)numel_allow_zero(ids, "ids");
     (void)numel_allow_zero(out, "out");
@@ -245,6 +246,44 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t
     default:
         throw std::invalid_argument("embedding: unsupported table qtype");
     }
+}
+
+void embedding_four_streams(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
+    require_ids_shape(ids);
+    if (ids.dtype != DType::I32 || ids.ne[0] < 0 || ids.ne[0] > 65535 ||
+        table.qtype != QType::BF16_CTRL || !table.qdata || out.dtype != DType::FP16 ||
+        out.ne[0] != 2048 || out.ne[1] != 4 || out.ne[2] != ids.ne[0] || out.ne[3] != 1) {
+        throw std::invalid_argument("four-stream embedding requires an original BF16 table, I32 [T] and FP16 [2048,4,T]");
+    }
+    require_dense_metadata(table, out);
+    if (ids.ne[0] == 0) return;
+    require_non_empty_tensors(ids, out);
+    detail::embed_gather_four_streams_launch(ids, as_dense(table), out, stream);
+}
+
+void embedding_four_streams(const Tensor& ids, const Weight& table, const Tensor& positions,
+                            const Tensor& extent, const Tensor& media_rows,
+                            const Tensor& media_embeddings, Tensor& out, cudaStream_t stream) {
+    const auto i32_vector = [](const Tensor& x, int count) {
+        return x.dtype == DType::I32 && x.data && x.is_contiguous() &&
+            x.ne[0] == count && x.ne[1] == 1 && x.ne[2] == 1 && x.ne[3] == 1;
+    };
+    const int tokens = ids.ne[0];
+    if (tokens <= 0 || tokens > 65535 || !i32_vector(ids, tokens) ||
+        !i32_vector(positions, tokens) || !i32_vector(extent, 2) ||
+        media_rows.ne[0] <= 0 || !i32_vector(media_rows, media_rows.ne[0]) ||
+        media_embeddings.dtype != DType::BF16 || !media_embeddings.data ||
+        !media_embeddings.is_contiguous() || media_embeddings.ne[0] != 2048 ||
+        media_embeddings.ne[1] <= 0 || media_embeddings.ne[2] != 1 || media_embeddings.ne[3] != 1 ||
+        table.qtype != QType::BF16_CTRL || !table.qdata ||
+        (out.dtype != DType::FP16 && out.dtype != DType::BF16) ||
+        out.ne[0] != 2048 || out.ne[1] != 4 || out.ne[2] != tokens || out.ne[3] != 1) {
+        throw std::invalid_argument("multimodal four-stream embedding requires original BF16 source tables");
+    }
+    require_dense_metadata(table, out);
+    require_non_empty_tensors(ids, out);
+    detail::embed_gather_multimodal_four_streams_launch(
+        ids, as_dense(table), positions, extent, media_rows, media_embeddings, out, stream);
 }
 
 } // namespace ninfer::ops

@@ -16,6 +16,7 @@
 #include <iostream>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -441,6 +442,56 @@ int test_parse_function_tools_and_choices() {
     return failures;
 }
 
+int test_tool_declarations_preserve_prompt_order() {
+    using RequestJson = nlohmann::ordered_json;
+    auto body = RequestJson::parse(R"({
+        "model": "m",
+        "messages": [{"role":"user","content":"Choose a function."}],
+        "tools": [
+            {"type":"function","function":{"name":"search","description":"Search the archive",
+                "parameters":{"type":"object","properties":{
+                    "query":{"description":"Search text","type":"string"},
+                    "limit":{"type":"integer","minimum":1}},"required":["query"]}}},
+            {"function":{"name":"status"},"type":"function"},
+            {"type":"function","function":{"name":"lookup","strict":false,"parameters":null}}
+        ]
+    })");
+    auto& tools = body.at("tools");
+    for (int i = 3; i < 30; ++i) {
+        auto tool = tools.at(0);
+        tool.at("function").at("name") = "search_" + std::to_string(i);
+        tools.push_back(std::move(tool));
+    }
+
+    const auto request = parse_chat_completion_request(body, default_limits());
+    std::vector<std::string> declarations;
+    for (const auto& tool : tools) { declarations.push_back(tool.dump()); }
+
+    int failures = 0;
+    failures += check(translate(request).options.tool_jsons == declarations,
+                      "every tool declaration reaches the prompt with exact fields and order");
+    for (std::size_t i : {1u, 2u}) {
+        const auto& tool = request.tools.at(i);
+        failures += check(!tool.strict &&
+                              Json::parse(tool.parameters_json) ==
+                                  Json{{"type", "object"}, {"properties", Json::object()}},
+                          "omitted or null tool parameters retain the metadata default");
+    }
+
+    body["tool_choice"] = RequestJson{{"type", "function"}, {"function", {{"name", "status"}}}};
+    const auto named = parse_chat_completion_request(body, default_limits());
+    failures += check(translate(named).options.tool_jsons == std::vector<std::string>{declarations[1]},
+                      "named selection carries the original declaration");
+
+    for (const auto* field : {"parameters", "strict"}) {
+        auto invalid = body;
+        invalid.at("tools").at(1).at("function")[field] = "invalid";
+        failures += check(throws_api([&] { (void)parse_chat_completion_request(invalid, default_limits()); }),
+                          std::string("invalid tool ") + field + " rejected");
+    }
+    return failures;
+}
+
 int test_parse_tool_history_messages() {
     int failures    = 0;
     const Json body = {
@@ -802,6 +853,7 @@ int main() {
     failures += test_parse_media_in_translate();
     failures += test_reject_unsupported();
     failures += test_parse_function_tools_and_choices();
+    failures += test_tool_declarations_preserve_prompt_order();
     failures += test_parse_tool_history_messages();
     failures += test_parse_stop_and_max_tokens();
     failures += test_parse_sampling_carried();

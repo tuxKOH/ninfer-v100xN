@@ -33,6 +33,11 @@ void dflash2_select(const Tensor& logits, const Tensor& gate, const Tensor& pred
 // global_keys=[16,K*B], and output=[K,B]. All scratch is caller-owned and contiguous.
 void dflash2_local_topk(const Tensor& logits, Tensor& partial, Tensor& keys,
                         std::int32_t global_id_offset, cudaStream_t stream);
+// Exact mapped form: original_ids is contiguous device I32 [Vshard], one
+// nonnegative original token ID per local row. Sorting keys carry those IDs
+// before every local/tile merge, so ties retain lowest original-ID semantics.
+void dflash2_local_topk_mapped(const Tensor& logits,const Tensor& original_ids,
+                              Tensor& partial,Tensor& keys,cudaStream_t stream);
 bool try_dflash2_fp8_local_topk_column_parallel(const Tensor& rank0_hidden,
                                                 std::span<const Weight> heads,
                                                 std::span<const Tensor> local_keys,

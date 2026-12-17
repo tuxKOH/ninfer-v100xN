@@ -93,7 +93,7 @@ void merge_argmax_shards(const Tensor& values, const Tensor& indices, Tensor& ou
         indices.ne[3] != 1 || out.ne[0] != values.ne[1] || out.ne[1] != 1 || out.ne[2] != 1 ||
         out.ne[3] != 1 || !values.is_contiguous() || !indices.is_contiguous() ||
         !out.is_contiguous() || values.data == nullptr || indices.data == nullptr ||
-        out.data == nullptr || first_shard_rows <= 0) {
+        out.data == nullptr || first_shard_rows < 0) {
         throw std::invalid_argument(std::string(op) + ": invalid tensor shape or dtype");
     }
     detail::merge_argmax_shards_launch(values, indices, out, first_shard_rows, stream);

@@ -324,6 +324,30 @@ int test_typed_items_and_tools() {
     const Json nested = Json::parse(request.generation.tools[0].definition_json);
     failures += check(nested.at("function").at("name") == "weather",
                       "Qwen prompt receives normalized nested function definition");
+    Json blocks = body;
+    const Json outputs = Json::array({Json{{"type", "input_text"}, {"text", "first\n"}},
+        Json{{"type", "input_image"}, {"image_url", "data:image/png;base64,AA=="}},
+        Json{{"type", "input_text"}, {"text", "last"}}});
+    blocks["input"][3]["output"] = outputs;
+    const auto multimodal = parse_responses_request(blocks, limits());
+    const auto& tool = multimodal.input_turns[1];
+    failures += check(tool.role == ninfer::ChatRole::Tool && tool.tool_call_id == "call_1" &&
+        tool.content.size() == 3 && tool.content[0].text == "first\n" &&
+        tool.content[1].kind == ContentKind::Image && tool.content[2].text == "last",
+        "Responses tool output blocks lost content, order or call association");
+    failures += check(multimodal.input_items[3].at("output")[1].at("image_url") ==
+        "data:image/png;base64,AA==", "Responses tool image was not retained for replay");
+    blocks["input"][3]["output"] = Json::array();
+    const auto empty = parse_responses_request(blocks, limits());
+    failures += check(empty.input_turns[1].content.size() == 1 &&
+        empty.input_turns[1].content[0].text.empty() && empty.input_items[3].at("output").empty(),
+        "empty structured tool result did not retain empty content");
+    for (const Json& bad : {Json(1), Json::object(), Json::array({Json{{"type", "input_text"}, {"text", 1}}})}) {
+        blocks["input"][3]["output"] = bad;
+        failures += check(throws_api([&] { (void)parse_responses_request(blocks, limits()); }),
+                          "Responses accepted malformed tool result blocks");
+    }
+
     return failures;
 }
 

@@ -18,6 +18,7 @@ add_library(ninfer_core STATIC
   core/arena.cu
   core/device.cu
   core/dtype.cpp
+  core/digest.cpp
   core/host_worker_pool.cpp
   core/gdn_replay_records.cpp
   core/cyclic_kv_cache.cpp
@@ -69,14 +70,20 @@ target_link_libraries(ninfer_host_ops PUBLIC ninfer_core PRIVATE BLAS::BLAS)
 add_library(ninfer_ops STATIC
   ops/linear/ggml_k/ggml_k.cu
   ops/common/allreduce.cu
+  ops/common/argmax_packet.cu
+  ops/common/device_collective4.cu
   ops/launcher/allreduce.cu
   ops/launcher/add_bias.cu
   ops/proposal_argmax/q4_sm70.cu
   ops/proposal_argmax/proposal_argmax.cpp
   ops/launcher/argmax.cu
   ops/launcher/cast.cu
+  ops/launcher/causal_proposal.cu
   ops/launcher/causal_conv1d.cu
+  ops/launcher/causal_conv1d_native.cu
   ops/launcher/dflash_conv.cu
+  ops/launcher/causal_swa.cu
+  ops/launcher/dflash2_state.cu
   ops/launcher/dflash_selector.cu
   ops/launcher/embed_gather.cu
   ops/launcher/gdn_gating.cu
@@ -84,6 +91,8 @@ add_library(ninfer_ops STATIC
   ops/launcher/bidirectional_gqa_attention.cu
   ops/launcher/swa.cu
   ops/launcher/gqa_attention_decode.cu
+  ops/launcher/gqa_attention_selected.cu
+  ops/launcher/gqa_attention_dense_head_local.cu
   ops/launcher/gqa_attention_qpn_volta.cu
   ops/launcher/gqa_attention_prefill.cu
   ops/launcher/kv_cache_append_prefix.cu
@@ -91,9 +100,18 @@ add_library(ninfer_ops STATIC
   ops/launcher/l2norm.cu
   ops/launcher/layer_norm.cu
   ops/launcher/mtp_pack.cu
+  ops/launcher/mtp_draft_input.cu
+  ops/launcher/mtp_hidden_fc_residual.cu
   ops/launcher/mtp_round.cu
   ops/launcher/speculative_round.cu
   ops/launcher/position.cu
+  ops/launcher/ngram_hash.cu
+  ops/launcher/lexical_features.cu
+  ops/launcher/grouped_sparse_index.cu
+  ops/launcher/grouped_key_cache.cu
+  ops/launcher/gated_residual.cu
+  ops/launcher/gated_residual_w16.cu
+  ops/launcher/gated_residual_w16_tp2.cu
   ops/launcher/prepare_ragged_prefix.cu
   ops/launcher/prepare_masked_block.cu
   ops/launcher/residual_add.cu
@@ -111,6 +129,7 @@ add_library(ninfer_ops STATIC
   ops/linear_attention/gated_delta_net/gated_delta_net.cpp
   ops/linear_attention/gated_delta_net/replay.cpp
   ops/linear_attention/gated_delta_net/recurrent.cu
+  ops/linear_attention/gated_delta_net/prefill_native.cu
   ops/linear_attention/gated_delta_net/chunked/launch.cu
   ops/linear_attention/gated_delta_net/chunked/prepare_wy_wu.cu
   ops/linear_attention/gated_delta_net/chunked/state_passing.cu
@@ -154,6 +173,8 @@ add_library(ninfer_ops STATIC
   ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_conv_snapshot.cu
   ops/gdn_input_proj/q4_q5/q4_q5_gdn_input_plan.cpp
   ops/gdn_input_proj/gdn_projected_conv.cu
+  ops/attn_input_proj/bf16/volta_bf16_qsa.cu
+  ops/gdn_input_proj/bf16_native.cu
   ops/gdn_input_proj/w8/w8_gdn_input_decode.cu
   ops/gdn_input_proj/w8/w8_gdn_input_gemm_mma.cu
   ops/gdn_input_proj/w8/w8_gdn_input_gemm_splitk.cu
@@ -164,6 +185,7 @@ add_library(ninfer_ops STATIC
   ops/linear/bf16/bf16_gemm_mma.cu
   ops/linear/bf16/bf16_small_t.cu
   ops/linear/bf16/bf16_dispatch.cpp
+  ops/linear/bf16/indexed_linear.cu
   ops/linear/fp8/fp8_format.cpp
   ops/linear/fp8/fp8_gemv.cu
   ops/linear/fp8/fp8_block.cu
@@ -229,6 +251,10 @@ add_library(ninfer_ops STATIC
   ops/linear/w8/w8_small_t.cu
   ops/linear/w8/w8_rowsplit_gemm_splitk.cu
   ops/linear/w8/w8_dispatch.cpp
+  ops/linear/w8/volta_w8_head.cu
+  ops/linear/w8/volta_w8_linear.cu
+  ops/linear/w8/volta_w8_qsa.cu
+  ops/gdn_input_proj/volta_w8_native.cu
   ops/linear_pair/w8/w8_pair_decode.cu
   ops/linear_pair/w8/w8_pair_gemm_concat.cu
   ops/linear_pair/w8/w8_pair_gemm_mma.cu
@@ -246,6 +272,7 @@ add_library(ninfer_ops STATIC
   ops/wrapper/cast.cpp
   ops/wrapper/causal_conv1d_silu.cpp
   ops/wrapper/dflash_conv.cpp
+  ops/wrapper/dflash2_linear.cpp
   ops/wrapper/dflash_selector.cpp
   ops/wrapper/embedding.cpp
   ops/wrapper/gdn_gating.cpp
@@ -277,12 +304,19 @@ add_library(ninfer_ops STATIC
   ops/wrapper/sigmoid_mul.cpp
   ops/wrapper/silu_mul.cpp
   ops/wrapper/sparse_moe.cpp
+  ops/sparse_moe/nvfp4.cu
   ops/wrapper/vision_attention.cpp
   ops/wrapper/vision_pos_embed.cpp)
 if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
   target_sources(ninfer_ops PRIVATE
     ops/linear/ggml_k/ggml_k_cutlass_sm70.cu
     ops/linear/bf16/bf16_cutlass_sm70.cu
+    ops/linear/bf16/bf16_head_bound_sm70.cu
+    ops/linear/bf16/bf16_small_exact_sm70.cu
+    ops/linear/bf16/bf16_prefill_sm70.cu
+    ops/linear/bf16/bf16_dflash_sm70.cu
+    ops/linear/fp8/fp8_dflash_sm70.cu
+    ops/linear/bf16/bf16_fp16_sm70.cu
     ops/linear/bf16/bf16_volta_qpn.cu
     ops/attn_input_proj/bf16/bf16_attn_input_cutlass_sm70.cu
     ops/linear_add/bf16/bf16_linear_add_volta.cu
@@ -347,6 +381,35 @@ if(CMAKE_CUDA_ARCHITECTURES MATCHES "^(70|86|89)$")
 endif()
 ninfer_internal_includes(ninfer_ops)
 ninfer_cuda_archive(ninfer_ops)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  # These native Ops have no cross-translation-unit device calls. Compile
+  # their complete CUDA units together with their device helpers, avoiding
+  # the register/scheduling constraints of relocatable device code.
+  set(ninfer_sm70_native_sources
+    ops/linear/bf16/bf16_head_bound_sm70.cu
+    ops/linear/bf16/bf16_fp16_sm70.cu
+    ops/attn_input_proj/bf16/volta_bf16_qsa.cu
+    ops/gdn_input_proj/bf16_native.cu
+    ops/gdn_input_proj/volta_w8_native.cu
+    ops/launcher/gqa_attention_selected.cu
+    ops/sparse_moe/nvfp4.cu
+    ops/launcher/gated_residual.cu
+    ops/launcher/gated_residual_w16.cu
+    ops/launcher/gated_residual_w16_tp2.cu
+    ops/linear_attention/gated_delta_net/recurrent.cu)
+  get_target_property(ninfer_ops_sources ninfer_ops SOURCES)
+  list(REMOVE_ITEM ninfer_ops_sources ${ninfer_sm70_native_sources})
+  set_property(TARGET ninfer_ops PROPERTY SOURCES ${ninfer_ops_sources})
+  add_library(ninfer_ops_sm70_native OBJECT ${ninfer_sm70_native_sources})
+  ninfer_internal_includes(ninfer_ops_sm70_native)
+  set_target_properties(ninfer_ops_sm70_native PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+    CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+  target_compile_options(ninfer_ops_sm70_native PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;--expt-relaxed-constexpr>)
+  target_link_libraries(ninfer_ops_sm70_native PRIVATE ninfer_core)
+  target_sources(ninfer_ops PRIVATE $<TARGET_OBJECTS:ninfer_ops_sm70_native>)
+endif()
 target_link_libraries(ninfer_ops PUBLIC ninfer_core)
 target_link_libraries(ninfer_ops PRIVATE ninfer_host_ops)
 target_link_libraries(ninfer_ops PRIVATE ${CMAKE_DL_LIBS})
@@ -356,12 +419,17 @@ endif()
 
 # Product-independent text and media mechanisms.
 add_library(ninfer_text STATIC
+  text/qwen_bpe.cpp
+  text/tiktoken_bpe.cpp
+  text/utf8_stream.cpp
   text/unicode.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
 ninfer_internal_includes(ninfer_text)
+target_link_libraries(ninfer_text PRIVATE ninfer_core)
 
 add_library(ninfer_media_decode STATIC
-  media/decode/decode.cpp)
+  media/decode/decode.cpp
+  media/decode/vision_patches.cpp)
 ninfer_internal_includes(ninfer_media_decode)
 target_link_libraries(ninfer_media_decode PRIVATE PkgConfig::FFMPEG)
 
@@ -391,6 +459,16 @@ endif()
 # directories contribute their sources directly to this single compile owner below.
 add_library(ninfer_engine STATIC
   targets/registry.cpp
+  targets/qwen4_35b_a3b/impl/model.cpp
+  targets/qwen4_35b_a3b/impl/model_view.cpp
+  targets/qwen4_35b_a3b/impl/vision.cpp
+  targets/qwen4_35b_a3b/impl/host_vision.cpp
+  targets/qwen4_35b_a3b/impl/protocol.cpp
+  targets/qwen4_35b_a3b/impl/frontend.cpp
+  targets/qwen4_35b_a3b/impl/program.cpp
+  targets/qwen4_35b_a3b/impl/dflash.cpp
+  targets/qwen4_35b_a3b/package.cpp
+  targets/qwen4_35b_a3b/impl/text_decoder.cpp
   runtime/contract/sampling.cpp
   runtime/engine/engine.cpp)
 ninfer_internal_includes(ninfer_engine)

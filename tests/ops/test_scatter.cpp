@@ -2,6 +2,7 @@
 #include "ninfer/ops/scatter.h"
 #include "ops/op_tester.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -64,6 +65,31 @@ int scatter_case(std::int32_t rows, const std::vector<std::int32_t>& indices,
     failures +=
         verify_exact((label + " preserves indices").c_str(),
                      from_device<std::int32_t>(device_indices.data(), indices.size()), indices);
+    if(rows==1){
+        cudaGraph_t graph;cudaGraphExec_t executable;cudaStream_t stream;
+        cuda_check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"element scatter stream");
+        cuda_check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal),"element scatter capture");
+        ops::scatter(source_tensor,indices_tensor,destination_tensor,stream);
+        cuda_check(cudaStreamEndCapture(stream,&graph),"element scatter end capture");
+        cuda_check(cudaGraphInstantiate(&executable,graph,nullptr,nullptr,0),"element scatter instantiate");
+        const auto changed_source=bit_pattern(source_columns,0x12345678U);
+        auto changed_indices=indices;
+        std::reverse(changed_indices.begin(),changed_indices.end());
+        auto changed_expected=destination;
+        for(int i=0;i<source_columns;++i)changed_expected[changed_indices[i]]=changed_source[i];
+        device_source.copy_from_host(changed_source.data(),changed_source.size()*2);
+        device_indices.copy_from_host(changed_indices.data(),changed_indices.size()*4);
+        device_destination.copy_from_host(destination.data(),destination.size()*2);
+        cuda_synchronize();
+        cuda_check(cudaGraphLaunch(executable,stream),"element scatter changed-input replay");
+        cuda_synchronize(stream);
+        failures+=verify_exact("element scatter changed-input Graph",from_device<std::uint16_t>(device_destination.data(),destination.size()),changed_expected);
+        failures+=verify_exact("element scatter preserves represented words",from_device<std::uint16_t>(device_source.data(),changed_source.size()),changed_source);
+        failures+=verify_exact("element scatter preserves changed indices",from_device<std::int32_t>(device_indices.data(),changed_indices.size()),changed_indices);
+        cuda_check(cudaGraphExecDestroy(executable),"element scatter executable destroy");
+        cuda_check(cudaGraphDestroy(graph),"element scatter definition destroy");
+        cuda_check(cudaStreamDestroy(stream),"element scatter stream destroy");
+    }
     failures += device_source.verify_guards((label + " source").c_str());
     failures += device_indices.verify_guards((label + " indices").c_str());
     failures += device_destination.verify_guards((label + " destination").c_str());
@@ -87,10 +113,10 @@ int extract_case(std::int32_t source_rows, std::int32_t destination_rows,
     device_destination.fill(0xcd);
     Tensor source_tensor(device_source.data(), DType::BF16, {source_rows, tokens});
     Tensor destination_tensor(device_destination.data(), DType::BF16, {destination_rows, tokens});
-    ops::extract_bf16_columns(source_tensor, source_offset, destination_tensor, nullptr);
+    ops::extract_rows(source_tensor, source_offset, destination_tensor, nullptr);
     cuda_synchronize();
 
-    const std::string label = "extract_bf16_columns source=" + std::to_string(source_rows) +
+    const std::string label = "extract_rows source=" + std::to_string(source_rows) +
                               " offset=" + std::to_string(source_offset) +
                               " rows=" + std::to_string(destination_rows) +
                               " T=" + std::to_string(tokens);
@@ -197,9 +223,12 @@ int main() {
     int failures = 0;
     failures += scatter_case(5120, {4, 0, 7, 2}, 9);
     failures += scatter_case(2048, {5, 1, 3}, 7);
+    std::vector<int> permutation(513);
+    for(int i=0;i<513;++i)permutation[i]=(i*17)%1025;
+    failures+=scatter_case(1,permutation,1025);
     failures += extract_case(10240, 6144, 4096, 6);
     failures += extract_case(8192, 2048, 2048, 1);
     failures += batch_prefix_case();
-    std::cout << (failures ? "FAIL" : "OK") << " scatter and extract_bf16_columns\n";
+    std::cout << (failures ? "FAIL" : "OK") << " scatter and extract_rows\n";
     return failures ? 1 : 0;
 }

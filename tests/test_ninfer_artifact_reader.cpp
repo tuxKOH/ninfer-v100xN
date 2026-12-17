@@ -88,6 +88,13 @@ Json normative_directory() {
                          {"layout", "row-scale-v1"},
                          {"offset", 3584},
                          {"bytes", 260}},
+                        {{"name", "w8_n8k16"},
+                         {"kind", "tensor"},
+                         {"shape", {8, 128}},
+                         {"format", "W8G128_F16S"},
+                         {"layout", "volta-w8-n8-k16-v1"},
+                         {"offset", 4096},
+                         {"bytes", 1040}},
                     })},
     };
 }
@@ -117,6 +124,9 @@ void test_registered_sizes() {
     if (tensor_encoded_size(direct, NumericFormat::BF16, shape_2x3) != 12 ||
         tensor_encoded_size(direct, NumericFormat::FP32, {}) != 4 ||
         tensor_encoded_size(direct, NumericFormat::I32, shape_2) != 8 ||
+        tensor_encoded_size(direct, NumericFormat::I64, shape_2) != 16 ||
+        tensor_encoded_size(direct, NumericFormat::U8, shape_2) != 2 ||
+        tensor_encoded_size(direct, NumericFormat::FP8_E4M3FN, shape_2) != 2 ||
         tensor_encoded_size(rows, NumericFormat::Q4G64_F16S, q4_shape) != 260 ||
         tensor_encoded_size(rows, NumericFormat::Q5G64_F16S, q5_shape) != 528 ||
         tensor_encoded_size(rows, NumericFormat::Q6G64_F16S, q6_shape) != 516 ||
@@ -129,19 +139,30 @@ void test_registered_sizes() {
     expect_artifact_error(
         [&] { tensor_encoded_size(fp8_rows, NumericFormat::FP8_E4M3FN_ROW_BF16S, shape_2); },
         "row-scale rank mismatch");
+    constexpr auto w8_tiles = StorageLayout::VoltaW8N8K16V1;
+    constexpr auto w8_format = NumericFormat::W8G128_F16S;
+    const std::array<std::uint64_t, 2> w8_partial_rows{12, 128};
+    const std::array<std::uint64_t, 2> w8_partial_columns{8, 144};
+    expect_artifact_error([&] { tensor_encoded_size(w8_tiles, w8_format, w8_partial_rows); },
+                          "Volta N8/K16 partial N8 tile");
+    expect_artifact_error([&] { tensor_encoded_size(w8_tiles, w8_format, w8_partial_columns); },
+                          "Volta N8/K16 partial K128 group");
+    const std::array<std::uint64_t, 2> valid_tiles{8, 128};
+    expect_artifact_error([&] { tensor_encoded_size(w8_tiles, NumericFormat::W8G32_F16S, valid_tiles); },
+                          "Volta N8/K16 numeric format mismatch");
 }
 
 void test_normative_fixture() {
     auto fixture = write_fixture(normative_directory(), "valid");
     Reader reader(fixture.path);
     if (reader.identity().model_id != "fixture-model" ||
-        reader.identity().weights_id != "fixture-weights" || reader.objects().size() != 9 ||
+        reader.identity().weights_id != "fixture-weights" || reader.objects().size() != 10 ||
         reader.payload_offset() != 4096) {
         throw std::runtime_error("fixture root descriptor mismatch");
     }
 
-    const std::array<std::string_view, 9> expected_names = {
-        "resource", "bf16", "fp32_scalar", "i32", "q4", "q5", "q6", "w8", "fp8_row",
+    const std::array<std::string_view, 10> expected_names = {
+        "resource", "bf16", "fp32_scalar", "i32", "q4", "q5", "q6", "w8", "fp8_row", "w8_n8k16",
     };
     for (std::size_t i = 0; i < expected_names.size(); ++i) {
         const auto& object = reader.objects()[i];
@@ -164,11 +185,15 @@ void test_normative_fixture() {
     const auto* resource = std::get_if<ResourceDescriptor>(&reader.objects().front());
     const auto* q5       = std::get_if<TensorDescriptor>(reader.find("q5"));
     const auto* fp8      = std::get_if<TensorDescriptor>(reader.find("fp8_row"));
+    const auto* w8       = std::get_if<TensorDescriptor>(reader.find("w8_n8k16"));
     if (resource == nullptr || q5 == nullptr || q5->shape != std::vector<std::uint64_t>({2, 130}) ||
         q5->format != NumericFormat::Q5G64_F16S || q5->layout != StorageLayout::RowSplitK128V1 ||
         fp8 == nullptr || fp8->shape != std::vector<std::uint64_t>({2, 4}) ||
         fp8->format != NumericFormat::FP8_E4M3FN_ROW_BF16S ||
-        fp8->layout != StorageLayout::RowScaleV1) {
+        fp8->layout != StorageLayout::RowScaleV1 ||
+        w8 == nullptr || w8->shape != std::vector<std::uint64_t>({8, 128}) ||
+        w8->format != NumericFormat::W8G128_F16S || w8->layout != StorageLayout::VoltaW8N8K16V1 ||
+        ninfer::artifact::layout_name(w8->layout) != "volta-w8-n8-k16-v1") {
         throw std::runtime_error("fixture object signature mismatch");
     }
 }

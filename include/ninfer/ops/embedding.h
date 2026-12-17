@@ -26,4 +26,16 @@ namespace ninfer::ops {
  */
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream);
 
+// Gather original BF16 rows and round each to FP16 once. Replicate the
+// same [2048] row into four contiguous streams of out [2048,4,T].
+void embedding_four_streams(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream);
+
+// Four-stream lookup with per-position overrides from a compact BF16 [2048,V]
+// media table. media_rows is I32 [P] with -1 for a text token and a valid
+// compact row otherwise. Positions at or beyond prompt_extent[0] use the
+// vocabulary table. Output is BF16 or FP16 [2048,4,T].
+void embedding_four_streams(const Tensor& ids, const Weight& table, const Tensor& logical_positions,
+                            const Tensor& prompt_extent, const Tensor& media_rows,
+                            const Tensor& media_embeddings, Tensor& out, cudaStream_t stream);
+
 } // namespace ninfer::ops

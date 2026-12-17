@@ -162,6 +162,9 @@ void Binder::materialize_on_device(ObjectHandle handle) {
         TensorSlice slice;
         if (placement.axis == ShardAxis::Rows) {
             slice = tensor_row_slice(tensor->layout, tensor->format, tensor->shape, ranges, payload(handle).data);
+        } else if (placement.axis == ShardAxis::ContiguousDimension) {
+            slice = tensor_dimension_slice(tensor->layout, tensor->format, tensor->shape,
+                                           placement.dimension, ranges);
         } else {
             // Multiple column ranges are legal only where the layout allows them
             // (contiguous-le-v1 and whole-block ggml-k256-v1);
@@ -171,13 +174,13 @@ void Binder::materialize_on_device(ObjectHandle handle) {
         std::uint64_t covered = 0;
         for (const PlaneCopy& copy : slice.copies) {
             if (copy.bytes == 0 || copy.source_offset > tensor->bytes ||
-                tensor->bytes - copy.source_offset < copy.bytes ||
+                tensor->bytes - copy.source_offset < copy.source_span() ||
                 copy.dest_offset > slice.encoded_bytes ||
-                slice.encoded_bytes - copy.dest_offset < copy.bytes) {
+                slice.encoded_bytes - copy.dest_offset < copy.destination_bytes()) {
                 throw ArtifactError("shard slice range is outside its tensor: " +
                                     std::string(tensor->name));
             }
-            covered += copy.bytes;
+            covered += copy.destination_bytes();
         }
         if (covered > slice.encoded_bytes) {
             throw ArtifactError("shard slice copies overlap: " + std::string(tensor->name));
@@ -196,7 +199,7 @@ void Binder::materialize_on_device(ObjectHandle handle) {
                       });
             for (std::size_t i = 1; i < ordered.size(); ++i) {
                 if (ordered[i]->dest_offset <
-                    ordered[i - 1]->dest_offset + ordered[i - 1]->bytes) {
+                    ordered[i - 1]->dest_offset + ordered[i - 1]->destination_bytes()) {
                     throw ArtifactError("shard slice writes the same byte twice: " +
                                         std::string(tensor->name));
                 }
@@ -337,9 +340,8 @@ void Binder::retain_on_host(ObjectHandle handle) {
 }
 
 void Binder::materialize_on_host(ObjectHandle handle, bool device_readable) {
-    if (device_readable && (device_count() != 1 ||
-                            !std::holds_alternative<TensorDescriptor>(descriptor(handle)))) {
-        throw ArtifactError("mapped host placement requires a tensor and one GPU");
+    if (device_readable && !std::holds_alternative<TensorDescriptor>(descriptor(handle))) {
+        throw ArtifactError("mapped host placement requires a tensor");
     }
     if (planned_[handle.index]) {
         throw ArtifactError("artifact object has more than one materialization placement: " +

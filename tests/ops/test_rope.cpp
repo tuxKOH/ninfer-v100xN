@@ -333,6 +333,88 @@ int run_single_case(const Geometry& geometry, int heads, int first_position, int
     return failures;
 }
 
+// Real Qwen4 companion geometry. Odd token strides exercise the generic
+// scalar fallback as a supplementary exact control; the FP64 oracle remains
+// independent of both implementations. Replay changes positions and operands.
+int run_qwen4_dflash_case(int tokens, int first_position, bool pair) {
+    const Geometry geometry{"Qwen4 DF2 split heads", 128, 128, 1, tokens, kTextTheta};
+    const int q_heads = pair ? 16 : 2, k_heads = pair ? 2 : 0;
+    const int q_width = 128 * q_heads, k_width = 128 * k_heads;
+    constexpr std::uint16_t padding = 0x3f81;
+    GuardedDeviceBuffer q(q_width * tokens * 2), k(std::max(1, k_width * tokens) * 2);
+    GuardedDeviceBuffer qr((q_width + 1) * tokens * 2), kr((k_width + 1) * tokens * 2);
+    GuardedDeviceBuffer positions(tokens * sizeof(int));
+    Tensor tq(q.data(), DType::BF16, {128, q_heads, tokens});
+    Tensor tk(k.data(), DType::BF16, {128, std::max(1, k_heads), tokens});
+    Tensor rq(qr.data(), DType::BF16, {128, q_heads, tokens});
+    Tensor rk(kr.data(), DType::BF16, {128, std::max(1, k_heads), tokens});
+    rq.nb[2] = (q_width + 1) * 2; rk.nb[2] = (k_width + 1) * 2;
+    Tensor tp(positions.data(), DType::I32, {tokens});
+    cudaStream_t stream; cudaGraph_t graph; cudaGraphExec_t executable;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "DF2 rope stream");
+    const auto invoke = [&] {
+        if (pair) ops::rope(tp, 128, kTextTheta, tq, tk, stream);
+        else ops::rope(tp, 128, kTextTheta, tq, stream);
+    };
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal), "DF2 rope capture");
+    invoke();
+    cuda_check(cudaStreamEndCapture(stream, &graph), "DF2 rope capture end");
+    cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "DF2 rope instantiate");
+    int failures = 0;
+    for (int replay = 0; replay < 2; ++replay) {
+        const auto q_input = make_bf16_input(q_width * tokens, 0x9101 + replay);
+        const auto k_input = make_bf16_input(k_width * tokens, 0x9201 + replay);
+        const auto qb = to_bf16_bits(q_input), kb = to_bf16_bits(k_input);
+        const auto pi = make_positions(1, tokens, first_position + 17 * replay);
+        const auto qs = make_strided_storage(qb, q_width, q_width + 1, tokens, padding);
+        const auto ks = make_strided_storage(kb, k_width, k_width + 1, tokens, padding);
+        q.copy_from_host(qb.data(), qb.size() * 2); qr.copy_from_host(qs.data(), qs.size() * 2);
+        if (pair) { k.copy_from_host(kb.data(), kb.size() * 2); kr.copy_from_host(ks.data(), ks.size() * 2); }
+        positions.copy_from_host(pi.data(), pi.size() * sizeof(int));
+        // Guarded uploads use the legacy stream; this capture uses a
+        // nonblocking stream and must explicitly retire those transfers.
+        cuda_synchronize();
+        cuda_check(cudaGraphLaunch(executable, stream), "DF2 rope replay");
+        if (pair) ops::rope(tp, 128, kTextTheta, rq, rk, stream);
+        else ops::rope(tp, 128, kTextTheta, rq, stream);
+        cuda_synchronize(stream);
+        const auto verify = [&](GuardedDeviceBuffer& actual, GuardedDeviceBuffer& reference,
+                                const std::vector<float>& input, int heads) {
+            const int width = heads * 128;
+            const auto output = from_device<std::uint16_t>(actual.data(), input.size());
+            const auto control = from_device<std::uint16_t>(reference.data(), (width + 1) * tokens);
+            std::vector<std::uint16_t> dense(input.size());
+            for (int t = 0; t < tokens; ++t)
+                std::copy_n(control.data() + t * (width + 1), width, dense.data() + t * width);
+            int count = verify_exact("DF2 scalar split/generic", output, dense);
+            count += verify_rope_profile(geometry.label,
+                gather_dense(output, width, width, tokens), rope_oracle(input, pi, geometry, heads),
+                input, geometry, heads);
+            count += verify_padding("DF2 scalar fallback", control, width, width + 1, tokens, padding);
+            return count;
+        };
+        failures += verify(q, qr, q_input, q_heads);
+        if (pair) failures += verify(k, kr, k_input, k_heads);
+        const auto q_graph = from_device<std::uint16_t>(q.data(), qb.size());
+        const auto k_graph = pair ? from_device<std::uint16_t>(k.data(), kb.size()) : kb;
+        q.copy_from_host(qb.data(), qb.size() * 2);
+        if (pair) k.copy_from_host(kb.data(), kb.size() * 2);
+        cuda_synchronize();
+        invoke(); cuda_synchronize(stream);
+        failures += verify_exact("DF2 rope changed Graph/eager Q",
+            from_device<std::uint16_t>(q.data(), qb.size()), q_graph);
+        if (pair) failures += verify_exact("DF2 rope changed Graph/eager K",
+            from_device<std::uint16_t>(k.data(), kb.size()), k_graph);
+    }
+    failures += q.verify_guards("DF2 query") + k.verify_guards("DF2 key") +
+                qr.verify_guards("DF2 generic query") + kr.verify_guards("DF2 generic key") +
+                positions.verify_guards("DF2 positions");
+    cuda_check(cudaGraphExecDestroy(executable), "DF2 rope executable destroy");
+    cuda_check(cudaGraphDestroy(graph), "DF2 rope graph destroy");
+    cuda_check(cudaStreamDestroy(stream), "DF2 rope stream destroy");
+    return failures;
+}
+
 int run_vision_packed_case() {
     constexpr int kHeadDim = 72;
     constexpr int kHeads   = 16;
@@ -538,6 +620,23 @@ int main() {
     failures += run_pair_case({"35b dflash proposal", 128, 128, 1, 16, kTextTheta}, 32, 8, 262'128);
     failures +=
         run_single_case({"35b dflash context k", 128, 128, 1, 128, kTextTheta}, 8, 131'072, 16);
+
+    for (int tokens : {1, 7, 8, 128, 2048}) {
+        for (int position : {2048, 85000, 262144, 1'046'000}) {
+            failures += run_qwen4_dflash_case(tokens, position, true);
+            failures += run_qwen4_dflash_case(tokens, position, false);
+        }
+    }
+
+    // Qwen4 index queries and compressed group keys use the main D256/R64
+    // frequency image in D128 storage, including the native 1M position tail.
+    failures += run_pair_case({"Qwen4 QSA verify", 128, 64, 1, 6, kTextTheta}, 4, 1, 84'997);
+    failures += run_single_case({"Qwen4 QSA compressed key", 128, 64, 1, 5, kTextTheta}, 1, 1'048'568);
+    failures += run_pair_case({"Qwen4 QSA MRoPE", 128, 64, 3, 6, kTextTheta}, 4, 1, 850);
+    failures += run_single_case({"Qwen4 QSA compressed key MRoPE", 128, 64, 3, 5, kTextTheta}, 1, 1'047'568);
+    failures += run_pair_case({"Qwen4 main native 1M",256,64,1,6,kTextTheta},16,2,1'048'568);
+    for(int position:{262143,262144,372000,524288,786432})
+        failures+=run_pair_case({"Qwen4 native long index/main boundary",256,64,1,6,kTextTheta},8,1,position);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " rope correctness\n";
     return failures == 0 ? 0 : 1;

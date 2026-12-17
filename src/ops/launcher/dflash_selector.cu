@@ -50,7 +50,7 @@ __global__ void dflash2_partial_topk(const __nv_bfloat16* logits, std::uint64_t*
 }
 
 __global__ void dflash2_local_partial_topk(const __nv_bfloat16* logits, std::uint64_t* partial,
-                                           int vocab, int parts, int id_offset) {
+                                           int vocab, int parts, int id_offset,const int* original_ids=nullptr) {
     const int part = static_cast<int>(blockIdx.x);
     const int col = static_cast<int>(blockIdx.y);
     const int first = part * kTile;
@@ -58,21 +58,60 @@ __global__ void dflash2_local_partial_topk(const __nv_bfloat16* logits, std::uin
 #pragma unroll
     for (int item = 0; item < kItems; ++item) {
         const int local_id = first + item * kThreads + static_cast<int>(threadIdx.x);
-        const int global_id = id_offset + local_id;
+        const int global_id = original_ids && local_id<vocab?original_ids[local_id]:id_offset+local_id;
         keys[item] = local_id < vocab
                          ? logit_key(__bfloat162float(logits[static_cast<std::size_t>(col) * vocab + local_id]),
                                      global_id)
                          : 0ULL;
     }
-    __shared__ Sort::TempStorage storage;
-    Sort(storage).SortDescending(keys);
+    // A discarded lane has at least 16 other lane maxima no smaller
+    // than any of its keys. Keep all eight keys of each winning lane,
+    // including duplicates, and sort just those 128 keys.
+    __shared__ std::uint64_t maxima[kThreads];
+    __shared__ std::uint64_t finalists[kItems*kTop];
+    const int tid=threadIdx.x;
+    auto high=keys[0];
 #pragma unroll
-    for (int item = 0; item < kItems; ++item) {
-        const int rank = static_cast<int>(threadIdx.x) * kItems + item;
-        if (rank < kTop) {
-            partial[(static_cast<std::size_t>(col) * parts + part) * kTop + rank] = keys[item];
+    for(int i=1;i<kItems;++i)if(keys[i]>high)high=keys[i];
+    maxima[tid]=high;
+    __syncthreads();
+    // Only the top sixteen owners need a rank. Exit uniformly once
+    // every lane of this warp is outside the surviving set.
+    int rank=0;
+    for(int base=0;base<kThreads;base+=32){
+#pragma unroll
+        for(int j=0;j<32;++j){
+            const auto other=maxima[base+j];
+            rank+=other>high || (other==high && base+j<tid);
+        }
+        if(!__any_sync(0xffffffffU,rank<kTop))break;
+    }
+    if(rank<kTop){
+#pragma unroll
+        for(int i=0;i<kItems;++i)finalists[i*kTop+rank]=keys[i];
+    }
+    __syncthreads();
+    // Each warp sorts 32 keys, then the block merges four sorted runs.
+    if(tid>=kItems*kTop)return;
+    auto value=finalists[tid];
+#pragma unroll
+    for(int width=2;width<=kItems*kTop;width*=2){
+#pragma unroll
+        for(int step=width/2;step;step/=2){
+            std::uint64_t other;
+            if(step>=32){
+                finalists[tid]=value;
+                __syncthreads();
+                other=finalists[tid^step];
+                __syncthreads();
+            }else{
+                other=__shfl_xor_sync(0xffffffffU,static_cast<unsigned long long>(value),step);
+            }
+            const bool take_max=((tid&width)==0)==((tid&step)==0);
+            if(take_max?(other>value):(other<value))value=other;
         }
     }
+    if(tid<kTop)partial[(static_cast<std::size_t>(col)*parts+part)*kTop+tid]=value;
 }
 
 __global__ void dflash2_finish_topk(const std::uint64_t* partial, int* topk, int parts) {
@@ -130,6 +169,22 @@ __global__ void dflash2_finish_topk_keys(const std::uint64_t* partial, std::uint
         const int rank = tid * kTop + i;
         if (rank < kTop) { topk[col * kTop + rank] = winners[i]; }
     }
+}
+
+// Up to32 parts contribute at most512 already selected candidates. Sort
+// precisely two keys per thread instead of filling the generic4096-key merge.
+__global__ void dflash2_finish_small_topk_keys(const std::uint64_t* partial,
+                                               std::uint64_t* topk,int parts){
+ const int col=blockIdx.x,tid=threadIdx.x;
+ std::uint64_t keys[2];
+#pragma unroll
+ for(int item=0;item<2;++item){const int at=tid+item*kThreads;
+  keys[item]=at<parts*kTop?partial[static_cast<std::size_t>(col)*parts*kTop+at]:0ULL;}
+ using SmallSort=cub::BlockRadixSort<std::uint64_t,kThreads,2>;
+ __shared__ SmallSort::TempStorage storage;
+ SmallSort(storage).SortDescending(keys);
+#pragma unroll
+ for(int item=0;item<2;++item)if(tid*2+item<kTop)topk[col*kTop+tid*2+item]=keys[item];
 }
 
 __device__ __forceinline__ float key_value(std::uint64_t key) {
@@ -325,6 +380,20 @@ void dflash2_local_topk_launch(const Tensor& logits, Tensor& partial, Tensor& ke
     dflash2_finish_topk_keys<<<columns, kThreads, 0, stream>>>(
         static_cast<const std::uint64_t*>(partial.data), static_cast<std::uint64_t*>(keys.data),
         parts);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dflash2_local_topk_mapped_launch(const Tensor& logits,const Tensor& ids,
+                                      Tensor& partial,Tensor& keys,cudaStream_t stream){
+    const int rows=logits.ne[0],columns=logits.ne[1],parts=(rows+kTile-1)/kTile;
+    dflash2_local_partial_topk<<<dim3(parts,columns),kThreads,0,stream>>>(
+        static_cast<const __nv_bfloat16*>(logits.data),static_cast<std::uint64_t*>(partial.data),
+        rows,parts,0,static_cast<const int*>(ids.data));
+    CUDA_CHECK(cudaGetLastError());
+    if(parts<=32)dflash2_finish_small_topk_keys<<<columns,kThreads,0,stream>>>(
+        static_cast<const std::uint64_t*>(partial.data),static_cast<std::uint64_t*>(keys.data),parts);
+    else dflash2_finish_topk_keys<<<columns,kThreads,0,stream>>>(
+        static_cast<const std::uint64_t*>(partial.data),static_cast<std::uint64_t*>(keys.data),parts);
     CUDA_CHECK(cudaGetLastError());
 }
 

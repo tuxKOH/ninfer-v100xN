@@ -12,6 +12,7 @@
 //   allgather_rows/gather_columns_rank0 - exact: the Ops only relocate bytes, so every destination
 //     byte is compared bit-for-bit against an independently constructed concatenation.
 #include "ninfer/ops/allreduce.h"
+#include "ops/a16_host.h"
 #include "ops/op_tester.h"
 
 #include "core/device.h"
@@ -78,6 +79,21 @@ void retire_staging(const ExecutionContext& ec) {
     }
 }
 
+struct RowScatterStorage {
+    RowScatterStorage(int columns, int rows, int local_rows)
+        : input_bytes(static_cast<std::size_t>(columns) * rows * sizeof(std::uint16_t)),
+          local_bytes(static_cast<std::size_t>(columns) * local_rows * sizeof(std::uint16_t)),
+          input(input_bytes), local_sum(local_bytes), gathered(input_bytes),
+          partial(input.data(), DType::FP16, {columns, rows}),
+          shard(local_sum.data(), DType::FP16, {columns, local_rows}),
+          replica(gathered.data(), DType::FP16, {columns, rows}) {}
+
+    const std::size_t input_bytes;
+    const std::size_t local_bytes;
+    GuardedDeviceBuffer input, local_sum, gathered;
+    const Tensor partial, shard, replica;
+};
+
 template<class Body>
 cudaGraph_t capture_both(const ExecutionContext& ec, Body&& body) {
     cudaEvent_t fork, join;
@@ -100,6 +116,76 @@ cudaGraph_t capture_both(const ExecutionContext& ec, Body&& body) {
     cuda_check(cudaEventDestroy(fork), "capture fork destroy");
     cuda_check(cudaEventDestroy(join), "capture join destroy");
     return graph;
+}
+
+int run_row_scatter_case(const ExecutionContext& ec, const ops::PeerEvents& events, int rows) {
+    constexpr int columns = 2048;
+    const std::array<int, 2> local_rows{rows / 2, rows - rows / 2};
+    const std::size_t elements = static_cast<std::size_t>(columns) * rows;
+    set_device(ec, 0);
+    RowScatterStorage first(columns, rows, local_rows[0]);
+    set_device(ec, 1);
+    RowScatterStorage second(columns, rows, local_rows[1]);
+    const std::array storage{&first, &second};
+    const std::array partial{first.partial, second.partial};
+    const std::array shards{first.shard, second.shard};
+    const std::array replicas{first.replica, second.replica};
+    const auto body = [&] {
+        ops::reduce_scatter_rows_tp2(partial, shards, ec, events);
+        ops::allgather_rows(replicas, shards, ec, events);
+    };
+    auto graph = capture_both(ec, body);
+    cudaGraphExec_t executable;
+    cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "row-scatter instantiate");
+
+    std::array<std::vector<std::uint16_t>, 2> inputs{
+        std::vector<std::uint16_t>(elements), std::vector<std::uint16_t>(elements)};
+    std::vector<std::uint16_t> expected(elements);
+    int failures = 0;
+    for (int replay = 0; replay < 3; ++replay) {
+        for (int rank = 0; rank < 2; ++rank) {
+            for (std::size_t i = 0; i < elements; ++i) {
+                const int sample = static_cast<int>((i * (rank + 2) + replay * 101) % 8191) - 4095;
+                inputs[rank][i] = a16_bits(sample / 512.F, true);
+            }
+            set_device(ec, rank);
+            storage[rank]->input.copy_from_host(inputs[rank].data(), storage[rank]->input_bytes);
+        }
+        for (std::size_t i = 0; i < elements; ++i) {
+            const double sum = static_cast<double>(a16_float(inputs[0][i], true)) +
+                static_cast<double>(a16_float(inputs[1][i], true));
+            expected[i] = std::bit_cast<std::uint16_t>(static_cast<_Float16>(sum));
+        }
+        retire_staging(ec);
+        if (replay == 0) {
+            body();
+        } else {
+            set_device(ec, 0);
+            cuda_check(cudaGraphLaunch(executable, ec.dev[0]->stream), "row-scatter replay");
+        }
+        synchronize_both(ec);
+
+        for (int rank = 0; rank < 2; ++rank) {
+            set_device(ec, rank);
+            const auto* local = storage[rank];
+            const int start = rank == 0 ? 0 : columns * local_rows[0];
+            const std::vector<std::uint16_t> owned(expected.begin() + start,
+                expected.begin() + start + columns * local_rows[rank]);
+            failures += verify_exact("FP16 reduce-scatter shard", from_device<std::uint16_t>(
+                local->shard.data, owned.size()), owned);
+            failures += verify_exact("FP16 reduce-scatter input", from_device<std::uint16_t>(
+                local->partial.data, elements), inputs[rank]);
+            failures += verify_exact("FP16 reduce-scatter and gather", from_device<std::uint16_t>(
+                local->replica.data, elements), expected);
+            failures += local->input.verify_guards("row-scatter input");
+            failures += local->local_sum.verify_guards("row-scatter sum");
+            failures += local->gathered.verify_guards("row-scatter gather");
+        }
+    }
+    set_device(ec, 0);
+    cuda_check(cudaGraphExecDestroy(executable), "row-scatter graph destroy");
+    cuda_check(cudaGraphDestroy(graph), "row-scatter definition destroy");
+    return failures;
 }
 
 // `ne0` is the contiguous dimension and `ne1` the outer one, so a 1-D buffer passes ne1 == 1 and
@@ -867,6 +953,9 @@ int main() {
         const ops::PeerEvents dma_events(ec, false, ops::PeerEvents::HostPackets::Disabled);
         failures += run_argmax_collective_case(columns, ec, dma_events);
         failures += run_argmax_collective_case(columns, ec, dma_events, true);
+    }
+    if (peer_access) {
+        for (int rows : {257, 7685}) failures += run_row_scatter_case(ec, events, rows);
     }
     // Real decode shape first: 5120 is the hidden dimension all-reduced 128 times per token.
     // Direct-read threshold, scalar tail, wide DMA fallback, graph replay and immutable inputs.

@@ -68,7 +68,10 @@ DecodeGraphDefinition capture(const ExecutionContext& ec, Body body) {
     return definition;
 }
 
-int reduce_case(const ExecutionContext& ec, const ops::PeerEvents& events, int count) {
+int reduce_case(const ExecutionContext& ec, const ops::PeerEvents& events, int count,bool fp16=false) {
+    const auto dtype=fp16?DType::FP16:DType::BF16;
+    const auto encode=[&](double value){return fp16?std::bit_cast<std::uint16_t>(static_cast<_Float16>(value)):bf16(value);};
+    const auto decode=[&](std::uint16_t value){return fp16?static_cast<double>(std::bit_cast<_Float16>(value)):represented(value);};
     constexpr int guard = 16;
     constexpr std::uint16_t sentinel = 0x5a5a;
     std::array<std::unique_ptr<Allocation>, 4> allocations, scratch;
@@ -79,20 +82,31 @@ int reduce_case(const ExecutionContext& ec, const ops::PeerEvents& events, int c
         allocations[r] = std::make_unique<Allocation>(ec.dev[r]->device, (count + 2 * guard) * 2);
         scratch[r] = std::make_unique<Allocation>(ec.dev[r]->device, (4 * count + 2 * guard) * 2);
         buffers[r] = Tensor(static_cast<std::uint16_t*>(allocations[r]->pointer) + guard,
-                            DType::BF16, {count});
+                            dtype, {count});
         staging[r] = Tensor(static_cast<std::uint16_t*>(scratch[r]->pointer) + guard,
-                            DType::BF16, {count, 4});
+                            dtype, {count, 4});
         inputs[r].assign(count + 2 * guard, sentinel);
         for (int i = 0; i < count; ++i) {
-            inputs[r][guard + i] = bf16((double((i * (r + 3) + r * 17) % 1021) - 510) / 64);
+            inputs[r][guard + i] = encode((double((i * (r + 3) + r * 17) % 1021) - 510) / 64);
+        }
+    }
+    if(fp16){
+        // A half midpoint plus a representable smaller contribution must
+        // round above the midpoint. An intermediate FP32 sum can erase it.
+        for(int i=0;i<std::min(count,14);++i){
+            const int exponent=i/2;const double sign=i&1?-1.:1.;
+            inputs[0][guard+i]=encode(sign*std::ldexp(1.,exponent));
+            inputs[1][guard+i]=encode(sign*std::ldexp(1.,exponent-11));
+            inputs[2][guard+i]=encode(sign*std::ldexp(1.,exponent-24));
+            inputs[3][guard+i]=encode(0.);
         }
     }
     for (int i = 0; i < count; ++i) {
         double ideal = 0;
-        for (int r = 0; r < 4; ++r) { ideal += represented(inputs[r][guard + i]); }
-        expected[i] = bf16(ideal);
+        for (int r = 0; r < 4; ++r) { ideal += decode(inputs[r][guard + i]); }
+        expected[i] = encode(ideal);
         // The first Op's BF16 output is a public storage boundary.
-        twice[i] = bf16(4 * represented(expected[i]));
+        twice[i] = encode(4 * decode(expected[i]));
     }
     const auto reset = [&] {
         for (int r = 0; r < 4; ++r) {
@@ -154,7 +168,7 @@ int reduce_case(const ExecutionContext& ec, const ops::PeerEvents& events, int c
                 for (int i = 0; i < size; ++i) {
                     double sum = 0;
                     for (int r = 0; r < 4; ++r) { sum += represented(logical[r][guard + i]); }
-                    for (int r = 0; r < 4; ++r) { logical[r][guard + i] = bf16(sum); }
+                    for (int r = 0; r < 4; ++r) { logical[r][guard + i] = encode(sum); }
                 }
             }
         }
@@ -411,16 +425,17 @@ int norm_case(const ExecutionContext& ec, const ops::PeerEvents& events, bool un
     return failures;
 }
 
+template<bool PackedKeys=false,int FeatureColumns=0>
 int gather_cases(const ExecutionContext& ec, const ops::PeerEvents& events) {
-    constexpr int columns = 5;
-    constexpr int total_rows = 30;
+    constexpr int columns = FeatureColumns ? FeatureColumns : PackedKeys ? 56 : 5;
+    constexpr int total_rows = FeatureColumns ? 1024 : PackedKeys ? 128 : 30;
     std::array<std::unique_ptr<Allocation>, 4> sources, destinations;
     std::array<Tensor, 4> row_parts, row_destinations, column_parts;
     std::array<std::vector<std::int32_t>, 4> inputs;
     std::vector<std::int32_t> row_oracle, column_oracle(columns * total_rows);
     int prefix = 0;
     for (int r = 0; r < 4; ++r) {
-        const int rows = 3 * (r + 1);
+        const int rows = FeatureColumns ? 256 : PackedKeys ? 32 : 3 * (r + 1);
         inputs[r].resize(rows * columns);
         for (int row = 0; row < rows; ++row) {
             for (int c = 0; c < columns; ++c) {
@@ -438,13 +453,16 @@ int gather_cases(const ExecutionContext& ec, const ops::PeerEvents& events) {
         sources[r] = std::make_unique<Allocation>(ec.dev[r]->device, inputs[r].size() * 4);
         destinations[r] = std::make_unique<Allocation>(ec.dev[r]->device, total_rows * columns * 4);
         row_parts[r] = Tensor(sources[r]->pointer, DType::I32, {columns, rows});
-        column_parts[r] = Tensor(sources[r]->pointer, DType::I32, {rows, columns});
+        column_parts[r] = FeatureColumns ? Tensor(sources[r]->pointer, DType::BF16, {512, columns})
+                                     : PackedKeys ? Tensor(sources[r]->pointer, DType::I64, {16, columns})
+                                     : Tensor(sources[r]->pointer, DType::I32, {rows, columns});
         row_destinations[r] = Tensor(destinations[r]->pointer, DType::I32, {columns, total_rows});
         CUDA_CHECK(cudaMemcpyAsync(sources[r]->pointer, inputs[r].data(), inputs[r].size() * 4,
                                    cudaMemcpyHostToDevice, ec.dev[r]->stream));
     }
     synchronize(ec);
-    Tensor column_destination(destinations[0]->pointer, DType::I32, {total_rows, columns});
+    Tensor column_destination(destinations[0]->pointer, FeatureColumns ? DType::BF16 : PackedKeys ? DType::I64 : DType::I32,
+                              {FeatureColumns ? 2048 : PackedKeys ? 64 : total_rows, columns});
     const auto verify = [&](bool column) {
         synchronize(ec);
         int failures = 0;
@@ -459,6 +477,7 @@ int gather_cases(const ExecutionContext& ec, const ops::PeerEvents& events) {
     };
     int failures = 0;
     for (bool column : {false, true}) {
+        if ((PackedKeys || FeatureColumns) && !column) continue;
         const auto body = [&] {
             for (int repetition = 0; repetition < 2; ++repetition) {
                 if (column) { ops::gather_columns_rank0(column_destination, column_parts, ec, events); }
@@ -476,11 +495,11 @@ int gather_cases(const ExecutionContext& ec, const ops::PeerEvents& events) {
             failures += verify(column);
         }
     }
-    std::cout << "TP4 uneven gathers failures=" << failures << '\n';
+    std::cout << (FeatureColumns ? "TP4 feature gather failures=" : PackedKeys ? "TP4 packed keys failures=" : "TP4 uneven gathers failures=") << failures << '\n';
     return failures;
 }
 
-int broadcast_case(const ExecutionContext& ec, const ops::PeerEvents& events, int count) {
+int broadcast_case(const ExecutionContext& ec, const ops::PeerEvents& events, int count, bool bf16=false, bool feature=false) {
     constexpr int guard = 16;
     constexpr std::uint32_t sentinel = 0x5a5aa5a5;
     std::array<std::unique_ptr<Allocation>, 4> storage, history;
@@ -491,7 +510,8 @@ int broadcast_case(const ExecutionContext& ec, const ops::PeerEvents& events, in
     for (int rank = 0; rank < 4; ++rank) {
         storage[rank] = std::make_unique<Allocation>(ec.dev[rank]->device, (count + 2 * guard) * 4);
         history[rank] = std::make_unique<Allocation>(ec.dev[rank]->device, (2 * count + 2 * guard) * 4);
-        views[rank] = Tensor(data(storage[rank]), DType::I32, {count});
+        views[rank] = Tensor(data(storage[rank]), bf16?DType::BF16:DType::I32, {bf16?count*2:count});
+        if(feature)views[rank]=views[rank].view({10240,count/5120});
         std::vector<std::uint32_t> initial(count + 2 * guard, sentinel);
         CUDA_CHECK(cudaMemcpy(storage[rank]->pointer, initial.data(), initial.size() * 4,
                                cudaMemcpyHostToDevice));
@@ -564,7 +584,7 @@ int broadcast_case(const ExecutionContext& ec, const ops::PeerEvents& events, in
     return failures;
 }
 
-int argmax_case(const ExecutionContext& ec, const ops::PeerEvents& events, int columns, bool mapped) {
+int argmax_case(const ExecutionContext& ec, const ops::PeerEvents& events, int columns, bool mapped,bool global_indices=false) {
     constexpr int rounds = 16, shard = 62080, guard = 16;
     constexpr std::uint32_t sentinel = 0x5a5aa5a5;
     const std::size_t bytes = columns * sizeof(std::uint32_t);
@@ -609,7 +629,7 @@ int argmax_case(const ExecutionContext& ec, const ops::PeerEvents& events, int c
                     bytes, cudaMemcpyDeviceToDevice, ec.dev[rank]->stream));
             }
             ops::allreduce_argmax(scores, indices, outputs, gathered_scores, gathered_indices,
-                shard, ec, events, mapped ? reinterpret_cast<const int*>(data(map_storage)) : nullptr);
+                global_indices?0:shard, ec, events, mapped ? reinterpret_cast<const int*>(data(map_storage)) : nullptr);
             for (int rank = 0; rank < 4; ++rank) {
                 CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
                 CUDA_CHECK(cudaMemcpyAsync(data(history[rank]) + round * columns, outputs[rank].data,
@@ -643,6 +663,8 @@ int argmax_case(const ExecutionContext& ec, const ops::PeerEvents& events, int c
                     }
                     host_seed[rank][i] = std::bit_cast<std::uint32_t>(v);
                     host_seed[rank][2 * columns + i] = (t * 11 + probe * 13 + mode * 17) % shard;
+                    if(global_indices)host_seed[rank][2*columns+i]=
+                        (host_seed[rank][2*columns+i]*97+(3-rank)*shard)%(4*shard);
                 }
             }
             CUDA_CHECK(cudaSetDevice(ec.dev[rank]->device));
@@ -663,7 +685,7 @@ int argmax_case(const ExecutionContext& ec, const ops::PeerEvents& events, int c
                 int winner = 4 * shard;
                 for (int rank = 0; rank < 4; ++rank) {
                     const double value = std::bit_cast<float>(host_seed[rank][i]);
-                    const int global = rank * shard + host_seed[rank][2 * columns + i];
+                    const int global = (global_indices?0:rank*shard) + host_seed[rank][2 * columns + i];
                     if (value > best || (value == best && global < winner)) {
                         best = value;
                         winner = global;
@@ -696,7 +718,7 @@ int argmax_case(const ExecutionContext& ec, const ops::PeerEvents& events, int c
     CUDA_CHECK(cudaMemcpy(actual_map.data(), data(map_storage), map.size() * 4, cudaMemcpyDeviceToHost));
     failures += actual_map != map;
     std::cout << "TP4 exact argmax T=" << columns << " mapped=" << mapped
-              << " direct=" << events.direct_peer_access() << " failures=" << failures << '\n';
+              << " global=" << global_indices << " direct=" << events.direct_peer_access() << " failures=" << failures << '\n';
     return failures;
 }
 
@@ -1029,8 +1051,9 @@ int fp8_top16_case(const ExecutionContext& ec, const ops::PeerEvents& events, in
 } // namespace
 
 int main(int argc, char** argv) {
+    const bool a16_sum=argc==2 && std::string_view(argv[1])=="--a16-sum";
     const bool tp2_packet = argc == 2 && std::string_view(argv[1]) == "--tp2-packet";
-    if (argc != 1 && !tp2_packet) return 2;
+    if (argc != 1 && !tp2_packet && !a16_sum) return 2;
     int count = 0;
     CUDA_CHECK(cudaGetDeviceCount(&count));
     if (count < (tp2_packet ? 2 : 4)) { std::cout << "SKIP: requires four CUDA devices\n"; return 77; }
@@ -1048,6 +1071,16 @@ int main(int argc, char** argv) {
     ExecutionContext ec({0, 1, 2, 3});
     const bool direct = ops::enable_peer_access(ec);
     int failures = 0;
+    if(a16_sum){
+        for(bool route:{false,true}){
+            if(route && !direct)continue;
+            ops::PeerEvents events(ec,route);
+            for(int size:{511,2048,2048*5,2048*65,2048*2048})
+                for(bool fp16:{false,true})failures+=reduce_case(ec,events,size,fp16);
+        }
+        std::cout<<"A16 TP4 exact sum/guards/back-to-back Graph failures="<<failures<<'\n';
+        return failures?1:0;
+    }
     for (bool route : {false, true}) {
         if (route && !direct) { continue; }
         ops::PeerEvents events(ec, route);
@@ -1068,12 +1101,19 @@ int main(int argc, char** argv) {
         failures += residual_norm_case(ec, events, true);
         failures += residual_norm_case(ec, events, false);
         failures += gather_cases(ec, events);
+        failures += gather_cases<true>(ec, events);
+        failures += gather_cases<false,37>(ec, events);
+        failures += gather_cases<false,64>(ec, events);
+        for(int tokens:{37,64})failures+=broadcast_case(ec,events,5120*tokens,true,true);
+        failures += broadcast_case(ec,events,88);
         for (int columns : {1, 5, 8, 129, 1024, 1025, 5120}) {
             failures += broadcast_case(ec, events, columns);
         }
+        for(int words:{4,8192,40960,40964,57344,57348})failures+=broadcast_case(ec,events,words,true);
         for (int columns : {1, 5, 8, 33, 129}) {
             failures += argmax_case(ec, events, columns, false);
             failures += argmax_case(ec, events, columns, true);
+            if(columns==5)failures+=argmax_case(ec,events,columns,false,true);
         }
     }
     return failures ? 1 : 0;

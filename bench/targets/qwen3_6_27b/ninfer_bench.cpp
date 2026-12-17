@@ -175,23 +175,42 @@ int main(int argc, char** argv) {
         engine_options.speculative.backend       = options.speculative_backend;
         engine_options.speculative.draft_tokens  = options.mtp_draft_tokens;
         engine_options.speculative.proposal_head = options.proposal_head;
+        engine_options.speculative.selection_policy = options.draft_selection;
+        engine_options.speculative.selection_interval = options.draft_selection_interval;
         engine_options.use_cuda_graph            = options.use_cuda_graph;
         engine_options.volta_long_attention      = options.volta_long_attention;
         engine_options.volta_fast_decode      = options.volta_fast_decode;
+        engine_options.qwen4_short_dense_attention = options.qwen4_short_dense_attention;
+        engine_options.qwen4_df2_row_prefill = options.qwen4_df2_row_prefill;
+        engine_options.qwen4_mtp4_draft_dense_attention = options.qwen4_mtp4_draft_dense_attention;
+        engine_options.qwen4_mtp4_target_dense_attention = options.qwen4_mtp4_target_dense_attention;
+        engine_options.qwen4_mtp4_early_verify = options.qwen4_mtp4_early_verify;
+        engine_options.qwen4_hcx_w16 = options.qwen4_hcx_w16;
+        engine_options.qwen4_mtp4_long_context = options.qwen4_mtp4_long_context;
 
         ninfer::bench::BenchEnvironment env;
         env.artifact_path            = options.artifact_path;
         env.artifact_file_size_bytes = ninfer::bench::file_size_or_zero(options.artifact_path);
         env.max_context              = max_context;
         env.prefill_chunk            = options.prefill_chunk;
+        env.ram_kv_context_per_gpu_token = options.ram_kv.context_per_gpu_token;
         env.pipeline_chunks         = options.pp == 2 ? options.pipeline_chunks : 1U;
         env.kv_cache                 = options.kv_cache;
         env.speculative_backend      = options.speculative_backend;
+        env.draft_selection = options.draft_selection;
+        env.draft_selection_interval = options.draft_selection_interval;
         env.mtp_draft_tokens         = options.mtp_draft_tokens;
         env.proposal_head            = options.proposal_head;
         env.use_cuda_graph           = options.use_cuda_graph;
         env.volta_long_attention     = options.volta_long_attention;
         env.volta_fast_decode     = options.volta_fast_decode;
+        env.qwen4_short_dense_attention = options.qwen4_short_dense_attention;
+        env.qwen4_df2_row_prefill = options.qwen4_df2_row_prefill;
+        env.qwen4_mtp4_draft_dense_attention = options.qwen4_mtp4_draft_dense_attention;
+        env.qwen4_mtp4_target_dense_attention = options.qwen4_mtp4_target_dense_attention;
+        env.qwen4_mtp4_early_verify = options.qwen4_mtp4_early_verify;
+        env.qwen4_hcx_w16 = options.qwen4_hcx_w16;
+        env.qwen4_mtp4_long_context = options.qwen4_mtp4_long_context;
         env.repetitions              = options.repetitions;
         env.warmup                   = options.warmup;
         env.corpus_path              = options.corpus_path;
@@ -239,7 +258,9 @@ int main(int argc, char** argv) {
                 require_cuda(cudaProfilerStop(), "cudaProfilerStop");
             }
             const ninfer::MemorySummary memory    = engine.memory_summary();
-            env.memory.ram_kv_transfer_bytes       = memory.ram_kv_transfer_bytes;
+            // Targets may capture graphs lazily at their actual input widths.
+            // Report the observed post-workload residency and workspace peaks.
+            env.memory                            = memory;
             result.workspace_peak_bytes           = memory.workspace_logical_peak_bytes;
             result.workspace_allocator_peak_bytes = memory.workspace.peak_used_bytes;
             results.push_back(std::move(result));

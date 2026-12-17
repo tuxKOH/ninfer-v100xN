@@ -24,6 +24,8 @@
 // startup-owned mailbox; it never reads the peer's input allocation. After every lane arrives,
 // it adds in FP32 and rounds once to BF16. Empty slots use a reserved NaN payload, preserving
 // all finite input bits. Two epochs prevent reuse until the peer consumes the older packet.
+// Admitted TP4 FP16 sums instead accumulate the four represented inputs in
+// FP64 and round directly to FP16, including the wide reduce-scatter route.
 // Source/output lifetime is local-stream ordered; mailbox lifetime is part of PeerEvents.
 // WSL2 SM70 TP2 without P2P instead owns 320 KiB of mapped pinned host mailboxes
 // and device-local epoch counters. Aligned reductions through 80 KiB use the same
@@ -35,6 +37,11 @@
 // reductions and all gathers retain the verified driver-staged transport.
 // Other small qualified SM70 payloads use direct peer reads into rank-local staging. Both
 // reads retire before either original operand is overwritten.
+// Rank0 broadcasts on direct SM70 TP4 additionally push I32 payloads through
+// 4 KiB and 16-byte-aligned BF16 payloads through 224 KiB, plus BF16 [10240,T] DF2
+// feature blocks through T64 from one origin kernel.
+// Prior destination consumers join before publication; a system fence and the
+// completion event protect destination reads and subsequent source reuse.
 //
 // The equivalent cudaMemcpyPeerAsync entry point is deliberately NOT used: it is rejected inside a
 // stream capture region (cudaErrorStreamCaptureUnsupported), which would make the whole
@@ -253,27 +260,28 @@ void allreduce_sum_residual_rmsnorm(std::span<const Tensor> partial,
  *
  * written back to all active buffers, which afterwards hold the identical sum.
  *
- * `buffer[r]` is a contiguous BF16 tensor resident on `ec.dev[r]`; both ranks carry the same
- * shape. `staging[r]` is BF16 scratch, also resident on `ec.dev[r]`, and
+ * `buffer[r]` is a contiguous BF16 or FP16 tensor resident on `ec.dev[r]`; all ranks carry the same
+ * shape and dtype. `staging[r]` has that same dtype, is also resident on `ec.dev[r]`, and
  * must not overlap `buffer[r]`; it holds either the peer contribution or the local sum, and
  * its contents after the call are unspecified. TP2 staging has the same shape as its buffer;
  * TP4 staging holds at least four full contributions. Rank r's stream is the only stream that ever
  * touches `staging[r]`.
  *
- * The oracle evaluates `ideal` in FP64 from the represented BF16 inputs; the observable BF16
- * output is that value rounded once to BF16 storage. Both DMA/local-combine and direct-peer
- * sum routes use FP32 accumulation and one round-to-nearest-even on
- * store. There is no per-call allocation; PeerEvents owns the protocol storage.
+ * The oracle evaluates `ideal` in FP64 from the represented inputs and rounds once to the
+ * output dtype. BF16 routes use FP32 accumulation. TP4 FP16 routes retain the exact sum of
+ * four finite half operands in FP64 before the final FP16 rounding, including contributions
+ * smaller than an FP32 midpoint. TP2 FP16 uses FP32 addition. There is no per-call allocation;
+ * PeerEvents owns the protocol storage.
  *
  * Requires `ec.device_count` in {2,4} and live events for the same rank count. Consecutive calls need no
  * host synchronization between them.
  */
-// Both spans have ec.device_count entries. TP4 staging is contiguous BF16 with at least
+// Both spans have ec.device_count entries. TP4 staging has the buffer dtype and at least
 // 4 * buffer[r].numel() elements: the DMA route retains all contributions until
 // every source read has retired, then reduces once in rank order 0,1,2,3.
-// The independent oracle is the FP64 sum of all represented BF16 operands;
-// TP4 accumulates in FP32 and rounds only the final sum to BF16. All ranks use
-// the same association, including the direct-P2P route.
+// The independent oracle is the FP64 sum of all represented operands. BF16 keeps its
+// FP32 accumulation profile; FP16 retains the exact four-operand sum. All ranks use
+// the same global rank order, including the direct-P2P route.
 void allreduce_sum(std::span<const Tensor> buffer, std::span<const Tensor> staging,
                    const ExecutionContext& ec, const PeerEvents& events);
 
@@ -293,6 +301,14 @@ void allreduce_sum_rmsnorm(std::span<const Tensor> buffer, std::span<const Tenso
 // so callers may immediately reuse input storage without host synchronization.
 void allreduce_sum_to(std::span<const Tensor> input, std::span<const Tensor> output,
                       const ExecutionContext& ec, const PeerEvents& events);
+
+// Direct-peer TP2 FP16 row reduce-scatter. Input contains both complete
+// [C,T] partials, and each destination holds one contiguous token range.
+// Ranges cover the inputs in rank order, with the split defined by the output
+// row counts. The original partials remain immutable until both reads retire.
+// Summation rounds once to the same FP16 words as the wide TP2 allreduce.
+void reduce_scatter_rows_tp2(std::span<const Tensor> input, std::span<const Tensor> output,
+                             const ExecutionContext& ec, const PeerEvents& events);
 
 // TP2 sum followed by RMSNorm of the represented BF16 sum. The sum is an
 // observable output and therefore a rounding boundary. Its exact oracle is the
@@ -343,6 +359,14 @@ void allgather_rows(std::span<const Tensor> destination, std::span<const Tensor>
 void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> part,
                           const ExecutionContext& ec, const PeerEvents& events);
 
+// Exact channel concatenation on every rank. Each part[r] is [C_r,T] on
+// rank r, and destination[r] is the disjoint complete [sum(C_r),T] image on
+// that rank. Concatenation is along dimension zero separately for each token;
+// dtype/column count agree. All producers and source reuse retire on every
+// participating stream. No arithmetic, state, allocation or host read occurs.
+void allgather_columns(std::span<const Tensor> destination,std::span<const Tensor> part,
+                       const ExecutionContext& ec,const PeerEvents& events);
+
 // Merge one FP32 score and local I32 index [1,T] per rank into replicated I32 [T].
 // The largest score wins; ties select the lowest global index (rank * shard_rows
 // + local index). Inputs must be non-NaN; +/-infinity and signed zero are valid.
@@ -351,6 +375,8 @@ void gather_columns_rank0(const Tensor& destination, std::span<const Tensor> par
 // Direct TP2/TP4 peer access fuses merge and publication; otherwise use UVA DMA.
 // Optional rank-zero I32 id_map[device_count * shard_rows] maps the winning global
 // index after tie-breaking. It is immutable until all participating streams retire.
+// shard_rows==0 instead admits already-global nonnegative input indices; no
+// rank offset is added. id_map must be null in that global-index form.
 void allreduce_argmax(std::span<const Tensor> values, std::span<const Tensor> indices,
                        std::span<const Tensor> output, Tensor& gathered_values,
                        Tensor& gathered_indices, std::int32_t shard_rows,

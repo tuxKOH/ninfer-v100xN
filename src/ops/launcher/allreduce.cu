@@ -38,6 +38,15 @@ void gather_equal_columns_rank0_launch(const Tensor& destination, std::span<cons
     CUDA_CHECK(cudaGetLastError());
 }
 
+void broadcast_vector_tp4_launch(const Tensor& source,std::span<const Tensor> destinations,
+                                 cudaStream_t stream){
+    const int packs=static_cast<int>(source.bytes()/sizeof(uint4));
+    broadcast_vector_tp4_kernel<<<div_up(packs,128),128,0,stream>>>(
+        static_cast<const uint4*>(source.data),static_cast<uint4*>(destinations[0].data),
+        static_cast<uint4*>(destinations[1].data),static_cast<uint4*>(destinations[2].data),packs);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void broadcast_i32_tp4_launch(const Tensor& source, std::span<const Tensor> destinations,
                               cudaStream_t stream) {
     const int count = static_cast<int>(source.numel());
@@ -76,10 +85,13 @@ void allreduce_packet_sum_launch(const Tensor& local, const Tensor& output,
     const int packs = static_cast<int>(local.numel() / 8);
     auto* epochs = reinterpret_cast<unsigned*>(static_cast<std::uint8_t*>(local_storage) +
                                                 2 * epoch_bytes);
-    allreduce_packet_sum_kernel<false><<<div_up(packs, 64), 64, 0, stream>>>(
+    const auto launch=[&]<bool Fp16>(){
+    allreduce_packet_sum_kernel<false,Fp16><<<div_up(packs, 64), 64, 0, stream>>>(
         static_cast<const Bf16x8Pack*>(local.data), static_cast<Bf16x8Pack*>(output.data),
         static_cast<Bf16x8Pack*>(local_storage), static_cast<Bf16x8Pack*>(peer_storage),
         epochs, packs, static_cast<int>(epoch_bytes / sizeof(Bf16x8Pack)));
+    };
+    if(local.dtype==DType::FP16)launch.template operator()<true>();else launch.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -87,10 +99,13 @@ void allreduce_host_packet_sum_launch(const Tensor& local, const Tensor& output,
     void* local_storage, void* peer_storage, unsigned* epochs,
     std::size_t epoch_bytes, cudaStream_t stream) {
     const int packs = static_cast<int>(local.numel() / 8);
-    allreduce_packet_sum_kernel<true><<<div_up(packs, 64), 64, 0, stream>>>(
+    const auto launch=[&]<bool Fp16>(){
+    allreduce_packet_sum_kernel<true,Fp16><<<div_up(packs, 64), 64, 0, stream>>>(
         static_cast<const Bf16x8Pack*>(local.data), static_cast<Bf16x8Pack*>(output.data),
         static_cast<Bf16x8Pack*>(local_storage), static_cast<Bf16x8Pack*>(peer_storage),
         epochs, packs, static_cast<int>(epoch_bytes / sizeof(Bf16x8Pack)));
+    };
+    if(local.dtype==DType::FP16)launch.template operator()<true>();else launch.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -100,8 +115,8 @@ void allreduce_packet_sum4_launch(const Tensor& buffer, const std::array<void*, 
     const int packs = static_cast<int>(buffer.numel() / 8);
     auto* epochs = reinterpret_cast<unsigned*>(static_cast<std::uint8_t*>(storage[rank]) +
                                               8 * channel_bytes);
-    const auto launch = [&]<int Rank, bool Published>() {
-        allreduce_packet_sum4_kernel<Rank, Published>
+    const auto launch = [&]<int Rank, bool Published,bool Fp16>() {
+        allreduce_packet_sum4_kernel<Rank, Published,Fp16>
             <<<div_up(packs, kAllreduceTp4PacketThreads), kAllreduceTp4PacketThreads, 0, stream>>>(
             static_cast<Bf16x8Pack*>(buffer.data),
             static_cast<Bf16x8Pack*>(storage[0]), static_cast<Bf16x8Pack*>(storage[1]),
@@ -109,8 +124,11 @@ void allreduce_packet_sum4_launch(const Tensor& buffer, const std::array<void*, 
             epochs, packs, static_cast<int>(channel_bytes / sizeof(Bf16x8Pack)));
     };
     const auto by_rank = [&]<int Rank>() {
-        if (published) launch.template operator()<Rank, true>();
-        else launch.template operator()<Rank, false>();
+        if(buffer.dtype==DType::FP16){
+            if(published)launch.template operator()<Rank,true,true>();else launch.template operator()<Rank,false,true>();
+        }else{
+            if(published)launch.template operator()<Rank,true,false>();else launch.template operator()<Rank,false,false>();
+        }
     };
     switch (rank) {
     case 0: by_rank.template operator()<0>(); break;
@@ -323,16 +341,19 @@ void allreduce_peer_sum_launch(const Tensor& local, const Tensor& peer, const Te
     const auto addresses = reinterpret_cast<std::uintptr_t>(local.data) |
                            reinterpret_cast<std::uintptr_t>(peer.data) |
                            reinterpret_cast<std::uintptr_t>(output.data);
+    const auto launch=[&]<bool Fp16>(){
     if ((addresses & (alignof(Bf16x8Pack) - 1)) == 0 && count % 8 == 0) {
         const auto packs = count / 8;
-        allreduce_peer_sum_packed_kernel<<<div_up(packs, std::int64_t{64}), 64, 0, stream>>>(
+        allreduce_peer_sum_packed_kernel<Fp16><<<div_up(packs, std::int64_t{64}), 64, 0, stream>>>(
             static_cast<const Bf16x8Pack*>(local.data), static_cast<const Bf16x8Pack*>(peer.data),
             static_cast<Bf16x8Pack*>(output.data), packs);
     } else {
-        allreduce_peer_sum_scalar_kernel<<<div_up(count, std::int64_t{128}), 128, 0, stream>>>(
+        allreduce_peer_sum_scalar_kernel<Fp16><<<div_up(count, std::int64_t{128}), 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(local.data), static_cast<const __nv_bfloat16*>(peer.data),
             static_cast<__nv_bfloat16*>(output.data), count);
     }
+    };
+    if(output.dtype==DType::FP16)launch.template operator()<true>();else launch.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -343,22 +364,25 @@ void allreduce_sum4_launch(const std::array<Tensor, 4>& inputs, const Tensor& ou
     for (const auto& input : inputs) {
         addresses |= reinterpret_cast<std::uintptr_t>(input.data);
     }
+    const auto launch=[&]<bool Fp16>(){
     if ((addresses & (alignof(Bf16x8Pack) - 1)) == 0 && count % 8 == 0) {
         const auto packs = count / 8;
-        allreduce_sum4_packed_kernel<<<div_up(packs, std::int64_t{64}), 64, 0, stream>>>(
+        allreduce_sum4_packed_kernel<Fp16><<<div_up(packs, std::int64_t{64}), 64, 0, stream>>>(
             static_cast<const Bf16x8Pack*>(inputs[0].data),
             static_cast<const Bf16x8Pack*>(inputs[1].data),
             static_cast<const Bf16x8Pack*>(inputs[2].data),
             static_cast<const Bf16x8Pack*>(inputs[3].data),
             static_cast<Bf16x8Pack*>(output.data), packs);
     } else {
-        allreduce_sum4_scalar_kernel<<<div_up(count, std::int64_t{128}), 128, 0, stream>>>(
+        allreduce_sum4_scalar_kernel<Fp16><<<div_up(count, std::int64_t{128}), 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(inputs[0].data),
             static_cast<const __nv_bfloat16*>(inputs[1].data),
             static_cast<const __nv_bfloat16*>(inputs[2].data),
             static_cast<const __nv_bfloat16*>(inputs[3].data),
             static_cast<__nv_bfloat16*>(output.data), count);
     }
+    };
+    if(output.dtype==DType::FP16)launch.template operator()<true>();else launch.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail

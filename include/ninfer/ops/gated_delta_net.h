@@ -46,6 +46,15 @@ namespace ninfer::ops {
  * gated_delta_net_workspace_capacity_bytes; scratch is scoped to the call. T may be any positive
  * value.
  *
+ * The registered native SM70 Hqk=4/8/16, Hv=2*Hqk profile additionally admits
+ * FP16 q/k/v/out. Wide normalized calls prepare private FP32 normalized images
+ * and retain FP32 contractions and a published FP32 state after each token.
+ * At Hv=8 and T=2..6, short calls prepare their immutable normalized Q/K and
+ * decay rows in parallel within each CTA, retaining the same FP64 preparation
+ * and chronological FP32 transitions with one initial block barrier.
+ * Its oracle remains the complete FP64 recurrence above; these private
+ * images do not redefine represented public inputs or publication frontiers.
+ *
  * This overload reads and writes the same `ssm_state`, publishing the state after all T tokens.
  */
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
@@ -80,6 +89,29 @@ void gated_delta_net_snapshot(const Tensor& q, const Tensor& k, const Tensor& v,
                               Tensor& ssm_states, const Tensor& valid_columns,
                               const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
                               Tensor& out, cudaStream_t stream);
+
+// Native FP16, Hq/Hv=4/8 or 8/16, T=4..8. The recorder evaluates the same
+// chronological recurrence as the matching snapshot kernel and leaves the
+// state banks intact. Record storage is contiguous FP32 [260,Hv,Capacity]. Each
+// token/head record contains 128 normalized keys, 128 deltas, decay and
+// padding. Storage has a caller-selected token capacity from T through eight;
+// inactive token rows remain untouched and every layer retains that stride.
+inline constexpr int kGdnShortReplayMinTokens=4;
+inline constexpr int kGdnShortReplayCapacity=8;
+inline constexpr int kGdnShortReplayRowWords=260;
+void gated_delta_net_record_short_fp16(const Tensor& q,const Tensor& k,const Tensor& v,
+    const Tensor& g,const Tensor& beta,float scale,const Tensor& state_banks,const Tensor& initial_slot,
+    Tensor& record,Tensor& out,cudaStream_t stream);
+
+// Fold a licensed prefix into slot base+accepted-1 using exactly the
+// recorded FP32 decay/mul/FMA transition. Zero accepted columns write no
+// slots. The device I64 table has one aligned FP32 [128,128,Hv,Slots] bank
+// pointer per layer, in the same order as the final axis of the record
+// [260,Hv,Capacity,Layers]. The caller owns the table, valid slot indices, disjoint
+// layer banks and event dependencies for the recorded data. The accepted
+// count must be at most the active recorded width even when storage is wider.
+void gated_delta_net_commit_short_fp16(const Tensor& state_table,const Tensor& records,
+    const Tensor& initial_slot,const Tensor& destination_base,int recorded_tokens,int accepted,cudaStream_t stream);
 
 /**
  * Op: gated_delta_net_replay_record

@@ -1,15 +1,17 @@
 # Linux V100 prebuilt package
 
-The v0.3.1 release provides Linux x86_64 / `sm_70` / CUDA 12.8 binaries for single-card
+The v0.4.0 release provides Linux x86_64 / `sm_70` / CUDA 12.8 binaries for single-card
 QUASAR text inference, V100 TP2 and QUASAR TP4 Text/MTP with 1–8 active requests.
 It includes the optional attention and decode profiles, QUASAR TP4 Vision and the
 WebUI, PyQt and terminal launchers, with the bundled ESP calibration for TP2/TP4 text.
+It additionally includes Qwen4 TP4 native DF2-7, adaptive MTP4/DF2 and eight-lane
+text execution. Fresh 35B settings select MTP4 for indexed FC32 artifacts with offline controls and fixed DF2 for W16 companion artifacts. [Artifact requirements and measurements](https://github.com/tuxKOH/ninfer-v100xN/blob/v0.4.0/docs/qwen4-release.md).
 Model weights, the NVIDIA driver, Python and Qt are separate downloads.
 [TP4 measurements and Vision validation](tp4.md)
 Concurrent requests share the configured KV capacity; 180000 tokens admit only two
 85000-input / 512-output requests at a time. Additional requests queue.
 
-The v0.3.1 archive is built on Pop!_OS 24.04 and qualified on Ubuntu 24.04.
+The v0.4.0 archive is built on Pop!_OS 24.04 for Ubuntu 24.04.
 Use Ubuntu 24.04 or newer, or a compatible Linux distribution whose glibc meets the exact
 `minimum_glibc` in `manifest.json`. A working NVIDIA driver is required; use driver 570 or newer
 for the CUDA 12.8 build. The separate native Linux TP4 host also passes real serving on
@@ -70,11 +72,11 @@ artifact rows. Target verification uses all 248,320 vocabulary rows. Generated I
 The two CUDA Graph runs produced the same 513 IDs as eager on the measured 85K input.
 GPQA and long-context retrieval quality remain unmeasured for this profile.
 
-To reproduce the v0.3.1 package after building with the private dependency prefix:
+To reproduce the v0.4.0 package after building with the private dependency prefix:
 
 ```bash
-.venv/bin/python3 tools/release/package_linux.py --build build-v100-tp4 \
-  --output dist --version 0.3.1 --dependency-prefix build/_deps/install
+.venv/bin/python3 tools/release/package_linux.py --build build-v100-qwen4 \
+  --output dist --version 0.4.0 --dependency-prefix build/_deps/install
 ```
 
 The packager checks transitive library resolution, glibc symbols, dependency license files and

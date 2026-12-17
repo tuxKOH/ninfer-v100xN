@@ -4,13 +4,53 @@
 `ninfer-serve` 子进程，不修改驱动、IOMMU、GRUB 或系统服务。窗口关闭时会询问是否
 停止它自己启动的 API；已经由其他终端启动的 API 不会被杀掉。
 
+WebUI 和 PyQt 在顶部切换 **27B** 与 **35B**。两页分别保存启动参数、具名配置和会话密钥。
+35B 对应 Qwen4 35B-A3B NVFP4，默认使用本地端口 6202 和 INT8 KV。图片与视频默认选择 CPU 视觉塔，可切换到 GPU。思考上限默认为 30000 tokens。
+选择实验性 **TP4 MTP4** 时需指定 W16 或 FC32
+模型文件。该配置使用 Fast Decode 和短输入优化，保留采样设置。早期验证适用于满足条件的 Greedy 请求，
+输出可能改变。长上下文实验需在 CLI 显式传入 `--qwen4-mtp4-long-context`。
+35B 实验页也提供双卡 Text/CPU Vision RAM-KV。GPU 窗口可小于逻辑上下文，原始 Q8 KV 暂存到内存；
+发生换页后只关注驻留历史，可能影响长上下文质量。启用后关闭前缀复用，图片需选择 CPU。
+CPU 图片与 RAM-KV 的组合仍待实机验证。
+双卡 W8/N8K16/W13/W2 模型需要 Fast Decode；实验 TP2 W16 MTP4 需 W16 草稿容器，
+仅支持纯文本并保留四草稿。FC32 和 TP4 短密集注意力、早期验证仍限四卡。
+35B 显存面板显示当前设备用量，启动后由引擎报告实际分配。PyQt 在本地子进程运行时锁定模型选择。
+
+### 35B 的 DF2-7 与 MTP4 自适应
+
+内嵌索引和离线控制的 FC32 默认用四卡 MTP4，W16 DF2 模型默认用固定 DF2-7。WebUI 在顶部选择 **35B 执行配置** 后点 **生成配置**，
+PyQt 在 **模型 → 执行配置** 中选择预设。选择含 DFlash2 草稿权重的 W16 `.ninfer`。
+支持原始 BF16、FP8 QKVO 和完整 FP8 投影。八路建议选完整 FP8 投影
+（`fp8-projections-v1`），以便在支持直接 P2P 的设备上合批执行草稿模型。
+
+| 预设 | 解码策略 | 最大并发 | 每路上下文与 KV | Prefill chunk | 启用的 DF2 实验 |
+| --- | --- | ---: | ---: | ---: | --- |
+| `tp4-dflash7` | 固定 DF2-7 | 1 | 262144 | 4096 | 无 |
+| `tp4-adaptive` | MTP4 + DF2-7 自适应 | 1 | 262144 | 4096 | 无 |
+| `tp4-dflash7-c8` | 固定 DF2-7 | 8 | 4096 | 2048 | 短稠密注意力、按行预填充 |
+| `tp4-adaptive-c8` | MTP4 + DF2-7 自适应 | 8 | 4096 | 2048 | 按行预填充 |
+
+上述预设均开启 Fast Decode、CUDA Graph 和 Greedy，使用 TP4 纯文本与完整 GPU INT8 KV。
+关闭前缀复用、Vision 和 RAM-KV，presence 和 frequency penalty 必须为 0。
+预设保留本机模型路径与 API 地址。每路独立保留 KV，增加并发或上下文都会增加显存需求。
+八路预设默认最多输出 1024 个 token，单路为 4096，实际可用长度受剩余上下文限制。
+
+在 **推理** 中修改 **DF2 / MTP4 选择**。`fixed` 仅用 DF2-7。
+`throughput` 按每个已提交 token 的实测耗时选择原生 MTP4 或 DF2-7，计入探测、验证和双方历史维护。
+`acceptance` 按草稿接受率切换。自适应间隔默认为 512 个已提交 token。
+在 **实验** 中可关闭两项额外优化。按行预填充作用于超过 256 token 的块。
+短稠密注意力只用于固定 DF2-7，输入至多 2051 token 时覆盖位置 2560 之前的部分，
+之后回到稀疏注意力。两项实验都可能改变输出。具名配置会保存策略、间隔、并发和实验开关。
+
 ## WebUI
 
 ```bash
 python3 tools/v100/ninfer_web.py --port 6201
 ```
 
-在浏览器打开 `http://127.0.0.1:6201`。可用 `--binary` 和 `--artifact` 指定默认路径。
+在浏览器打开 `http://127.0.0.1:6201`，或用 `/#35b` 直达 35B 页。
+`--binary` 和 `--artifact` 设置 27B 默认路径，`--binary-35b` 和 `--artifact-35b` 设置 35B 默认路径。
+PyQt、WebUI 和 TUI 也读取 `NINFER_35B_BINARY` 和 `NINFER_35B_ARTIFACT`。
 WebUI 只监听本机回环地址，远程主机可通过 SSH 端口转发访问。它包含下面的 PyQt 启动参数、
 具名配置和导入导出、显存预估、加载进度、统计、日志、连接检查和模型热加载。两者共享配置文件，
 API 密钥留在会话内。按 Ctrl+C 结束 Web 控制台会同时停止它启动的服务。
@@ -120,7 +160,8 @@ bash tools/v100/ninfer-gui.sh \
 选择配置后点击“加载”才应用，未选择时保留当前参数。
 
 配置库与 Qt 偏好文件放在同一目录，使用 `.profiles.json` 后缀。Linux 默认路径通常是
-`~/.config/NInfer/V100X2Server.profiles.json`；`XDG_CONFIG_HOME` 会改变其父目录。
+`~/.config/NInfer/V100X2Server.profiles.json`，对应的 35B 路径是
+`~/.config/NInfer/V100X2Server.35b.profiles.json`。`XDG_CONFIG_HOME` 会改变其父目录。
 导出的格式是 `ninfer-launcher-config`、版本1，包含名称和完整设置。API key 始终排除，
 导入/加载配置也不会替换当前会话中的 key。导入不下载模型，另一台机器可能需要修改文件路径。
 
@@ -312,3 +353,11 @@ KVMem 配置的 CPU 识图使用完整的显存窗口，图片请求的输入和
 **TODO** · 为 16 + 32 GB 增加 GPU KV 归档后端。每张卡保留本地活跃 KV，
 32 GB 卡剩余显存用于存放两张卡的历史页。验证 NVLink 和 PCIe 的回取延迟、
 并发页归属、显存峰值以及与 RAM 归档的吞吐差异。
+
+The 35B DF2 controls also expose the default-off experimental long-context
+option (`--qwen4-df2-long-context`). It requires fixed TP4/C1 DF2-7,
+W16 + Fast Decode and text with complete GPU KV; switching to adaptive,
+concurrent, Vision or RAM-KV configurations disables it. It changes numerical
+behavior. The retained profile scores19/20 on frozen GPQA20 and passes the
+reviewed real DSH60K workload; full1M model qualification remains open.
+See [serving](serving.md).

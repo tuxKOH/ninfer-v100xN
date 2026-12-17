@@ -122,6 +122,7 @@ std::string serve_usage_text(const char* argv0) {
            "[--request-log-jsonl FILE] "
            "[--response-store-max-records N] [--response-store-max-mib N] "
            "[--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] [--mtp-adaptive] "
+           "[--draft-selection fixed|acceptance|throughput|phase|phase-probe] [--draft-selection-interval N] "
            "[--ram-kv-window auto|N] [--ram-kv-ratio R] [--ram-kv-budget-bytes N] "
            "[--default-max-tokens N] [--max-output-tokens N] "
            "[--vision] [--vision-device gpu|cpu] [--vision-max-tokens N] [--no-cuda-graph] [--no-prefix-reuse] "
@@ -132,11 +133,21 @@ std::string serve_usage_text(const char* argv0) {
            "       serves OpenAI Responses/Chat Completions and Anthropic Messages endpoints\n"
            "       --prefill-decode-rounds N: experimental decode rounds between prefill steps (1..64, default 1); larger values delay the new request's first token\n"
            "       --volta-long-attention: experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ\n"
-           "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
+           "       --volta-fast-decode: experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8, or Qwen4 NVFP4 FP16 activations/FP32 compute; output may differ. With --lm-head-draft, QUASAR TP1 uses the first 65536 artifact proposal rows.\n"
+           "       --qwen4-short-dense-attention: experimental short dense attention on Qwen4 TP4 fixed DFlash2-7, TP4 MTP4 or text TP2 W16 MTP4 with --volta-fast-decode. Outputs may differ.\n"
+           "       --qwen4-mtp4-draft-dense-attention  Experimental Qwen4 TP4 MTP4 head-local draft attention. Requires short dense attention. Outputs may differ.\n"
+           "       --qwen4-mtp4-target-dense-attention  Experimental Qwen4 TP4 MTP4 head-local target attention with FP32 partial sums. Requires short dense attention. Outputs may differ.\n"
+           "       --qwen4-df2-row-prefill uses experimental TP4 DF2 row-sharded prefill above 256 tokens with W16 decode. Outputs can change.\n"
+           "       --qwen4-df2-long-context enables TP4/C1 fixed DF2 W16 decode after prefill with independent long-query plans. Outputs can change.\n"
+           "--qwen4-hcx-w16 enables experimental W16 hyper-connections for Qwen4 TP2/TP4 MTP4 prompts through 2051 tokens; TP2 is text-only.\n"
+           "       --qwen4-mtp4-long-context  Experimental Qwen4 TP4 long-context MTP4. Requires W16 and early verification. Outputs may differ.\n"
+           "       --qwen4-mtp4-early-verify enables experimental early verification and proposal reranking for Qwen4 N8/K16 TP4 MTP4 with short dense attention and --lm-head-draft. Greedy prompts up to 2051 tokens are eligible.\n"
            "       --esp-vectors FILE [--esp-strength F]: experimental QUASAR v3 TP2/TP4 Text residual projection (default off, strength 0.25 with FILE; range (0,1]).\n"
            "       --mtp-adaptive: adapt each MTP request's draft length within --draft-tokens\n"
-           "       --ram-kv-window: approximate history retrieval for SM70 27B None/MTP; TP2 PP1 supports concurrency 1..8\n"
-           "       TP1/TP2 PP1 CPU Vision uses the complete resident window for media requests\n"
+           "       --draft-selection: fixed keeps the selected backend; acceptance/throughput switch Qwen4 TP4 text between native MTP4 and DFlash2-7. Requires --spec dflash --draft-tokens 7. Indexed long-MTP C1 supports phase (MTP then DF2) and phase-probe (also sample DF2 during reasoning).\n"
+           "       --draft-selection-interval: positive committed-token decision interval (default 512); ordinary MTP retains draft lengths 1..5\n"
+           "       --ram-kv-window: approximate history retrieval for SM70 27B None/MTP (TP2 PP1 concurrency 1..8) or Qwen4 TP2 Text/CPU Vision None/MTP (one request)\n"
+           "       27B TP1/TP2 PP1 CPU Vision uses the complete resident window for media requests\n"
            "       --ram-kv-ratio: context tokens per GPU token (default 1.7); specify 1 with a cap for a fixed window\n"
            "       --pending-timeout-ms defaults to 600000 for concurrent RAM-KV, 30000 otherwise\n"
            "       RAM archive budget defaults to 32000000000 bytes (not process RSS); disabled without the window option\n"
@@ -155,7 +166,9 @@ std::string serve_usage_text(const char* argv0) {
            "       --log-stats-interval-ms defaults to 5000; 0 disables periodic throughput logs\n"
            "       --vision enables media; --vision-device gpu (default) or cpu selects the encoder\n"
            "       --vision-api-base-url and --vision-api-model use an external OpenAI-compatible image captioner\n"
-           "       --vision-max-tokens N bounds merged visual tokens per prompt (1..32768, default 32768)\n"
+           "       --qwen4-vision-max-item-tokens N bounds one image/video tower workspace (1..32768);\n"
+           "       its default is 32768. Larger aggregate budgets retain separate prompt embeddings.\n"
+           "       --vision-max-tokens N bounds merged visual tokens per prompt (1..65536, target dependent; default 32768)\n"
            "       independently of text context; smaller budgets reduce reserved Vision memory\n"
            "       --kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
@@ -256,6 +269,22 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--prefix-cache-tokens"), "prefix-cache-tokens"));
         } else if (arg == "--volta-fast-decode") {
             options.volta_fast_decode = true;
+        } else if (arg == "--qwen4-short-dense-attention") {
+            options.qwen4_short_dense_attention = true;
+        } else if (arg == "--qwen4-mtp4-draft-dense-attention") {
+            options.qwen4_mtp4_draft_dense_attention = true;
+        } else if (arg == "--qwen4-mtp4-target-dense-attention") {
+            options.qwen4_mtp4_target_dense_attention = true;
+        } else if (arg == "--qwen4-df2-row-prefill") {
+            options.qwen4_df2_row_prefill = true;
+        } else if (arg == "--qwen4-df2-long-context") {
+            options.qwen4_df2_long_context = true;
+        } else if (arg == "--qwen4-hcx-w16") {
+            options.qwen4_hcx_w16 = true;
+        } else if (arg == "--qwen4-mtp4-long-context") {
+            options.qwen4_mtp4_long_context = true;
+        } else if (arg == "--qwen4-mtp4-early-verify") {
+            options.qwen4_mtp4_early_verify = true;
         } else if (arg == "--volta-long-attention") {
             options.volta_long_attention = true;
         } else if (arg == "--esp-vectors") {
@@ -374,6 +403,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
         } else if (arg == "--mtp-adaptive") {
             options.speculative.adaptive_mtp = true;
+        } else if (arg == "--draft-selection") {
+            options.speculative.selection_policy=product::parse_draft_selection_policy(require_value("--draft-selection"));
+        } else if (arg == "--draft-selection-interval") {
+            options.speculative.selection_interval=static_cast<std::uint32_t>(parse_nonnegative_int(require_value("--draft-selection-interval"),"draft-selection-interval"));
         } else if (arg == "--max-output-tokens") {
             options.max_output_tokens =
                 parse_nonnegative_int(require_value("--max-output-tokens"), "max-output-tokens");
@@ -400,6 +433,9 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             if (selected == "gpu") { options.vision_device = VisionDevice::Gpu; }
             else if (selected == "cpu") { options.vision_device = VisionDevice::Cpu; }
             else { throw std::invalid_argument("--vision-device must be gpu or cpu"); }
+        } else if (arg == "--qwen4-vision-max-item-tokens") {
+            options.qwen4_vision_max_item_tokens = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--qwen4-vision-max-item-tokens"), "qwen4-vision-max-item-tokens"));
         } else if (arg == "--vision-max-tokens") {
             options.vision_max_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--vision-max-tokens"), "vision-max-tokens"));
@@ -516,8 +552,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     if (!options.enable_vision && options.vision_device == VisionDevice::Cpu) {
         throw std::invalid_argument("--vision-device cpu requires --vision");
     }
-    if (options.vision_max_tokens == 0 || options.vision_max_tokens > kMaximumVisionTokenBudget) {
-        throw std::invalid_argument("--vision-max-tokens must be in [1,32768]");
+    if (options.qwen4_vision_max_item_tokens == 0 || options.qwen4_vision_max_item_tokens > kMaximumVisionTokenBudget) {
+        throw std::invalid_argument("--qwen4-vision-max-item-tokens must be in [1,32768]");
+    }
+    if (options.vision_max_tokens == 0 || options.vision_max_tokens > kMaximumQwen4VisionTokenBudget) {
+        throw std::invalid_argument("--vision-max-tokens must be in [1,65536]; the selected target may impose a lower limit");
     }
     if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
         throw std::invalid_argument("--spec dflash cannot be combined with --vision");

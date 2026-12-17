@@ -58,6 +58,15 @@ struct ServeOptions {
     std::uint32_t prefix_cache_tokens = 384000;
     bool volta_long_attention = false;
     bool volta_fast_decode = false;
+    bool qwen4_short_dense_attention = false;
+    bool qwen4_mtp4_draft_dense_attention = false;
+    bool qwen4_mtp4_target_dense_attention = false;
+    bool qwen4_mtp4_early_verify = false;
+    bool qwen4_df2_row_prefill = false;
+    // Opt-in TP4/C1 fixed DF2: W16 after prefill and independent long-query plans.
+    bool qwen4_df2_long_context = false;
+    bool qwen4_hcx_w16 = false;
+    bool qwen4_mtp4_long_context = false;
     std::string esp_vectors_path;
     std::optional<float> esp_strength;
     SpeculativeOptions speculative;
@@ -67,6 +76,7 @@ struct ServeOptions {
     std::string vision_api_model;
     std::string vision_api_key;
     std::uint32_t vision_max_tokens = kMaximumVisionTokenBudget;
+    std::uint32_t qwen4_vision_max_item_tokens = kMaximumVisionTokenBudget;
     bool use_cuda_graph     = true;
     bool allow_prefix_reuse = true;
     bool enable_thinking =

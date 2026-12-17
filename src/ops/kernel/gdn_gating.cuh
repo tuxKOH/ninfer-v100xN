@@ -9,12 +9,13 @@
 
 #include <cmath>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
-template <class Input>
+template <class Input, class Control = float>
 __global__ void gdn_gating_kernel(const Input* a, const Input* b,
-                                  const float* A_log, const float* dt_bias, float* g, float* beta,
+                                  const Control* A_log, const Control* dt_bias, float* g, float* beta,
                                   std::int64_t n, int heads) {
     const std::int64_t start  = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x;
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
@@ -22,8 +23,15 @@ __global__ void gdn_gating_kernel(const Input* a, const Input* b,
         const int h    = static_cast<int>(i % heads);
         const float av = static_cast<float>(a[i]);
         const float bv = static_cast<float>(b[i]);
-        const float sp = softplus(av + dt_bias[h]);
-        g[i]           = -expf(A_log[h]) * sp;
+        if constexpr(std::is_same_v<Control,__nv_bfloat16>){
+            const double value=static_cast<double>(av)+static_cast<double>(static_cast<float>(dt_bias[h]));
+            const double sp=value>0?value+log1p(exp(-value)):log1p(exp(value));
+            g[i]=static_cast<float>(-exp(static_cast<double>(static_cast<float>(A_log[h])))*sp);
+            beta[i]=static_cast<float>(1./(1.+exp(-static_cast<double>(bv))));
+            continue;
+        }
+        const float sp = softplus(av + static_cast<float>(dt_bias[h]));
+        g[i]           = -expf(static_cast<float>(A_log[h])) * sp;
         beta[i]        = sigmoid(bv);
     }
 }

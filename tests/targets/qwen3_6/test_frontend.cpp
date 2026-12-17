@@ -17,6 +17,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -89,12 +91,17 @@ const fi::CompiledChatTemplate& reasoning_effort_template() {
 }
 
 const fi::Tokenizer& official_tokenizer() {
+    static const std::filesystem::path root=[] {
+        const char* directory=std::getenv("NINFER_QWEN3_6_TOKENIZER_DIR");
+        if(!directory)throw std::runtime_error("set NINFER_QWEN3_6_TOKENIZER_DIR to the registered Qwen tokenizer resources");
+        return std::filesystem::path(directory);
+    }();
     static const std::string tokenizer_json =
-        read_file("/home/neroued/models/llm/qwen/Qwen3.6-27B/base-hf-bf16/tokenizer.json");
+        read_file((root/"tokenizer.json").c_str());
     static const std::string tokenizer_config_json =
-        read_file("/home/neroued/models/llm/qwen/Qwen3.6-27B/base-hf-bf16/tokenizer_config.json");
+        read_file((root/"tokenizer_config.json").c_str());
     static const std::string generation_config_json =
-        read_file("/home/neroued/models/llm/qwen/Qwen3.6-27B/base-hf-bf16/generation_config.json");
+        read_file((root/"generation_config.json").c_str());
     static const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
                                           .tokenizer_config_json  = tokenizer_config_json,
                                           .generation_config_json = generation_config_json});
@@ -1451,17 +1458,18 @@ int main(int argc, char** argv) {
     failures += test_reasoning_effort_chat_template();
     failures += test_rewrite_checkpoint_trace();
     failures += test_official_resource_guards();
-    failures += test_text_and_image_prepare(frontend);
-    failures += test_media_admission_uses_aggregate_resources(frontend);
-    failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
-    failures += test_attention_pairs_are_diagnostic(frontend);
-    failures += test_video_prepare(frontend);
     failures += test_cross_round_stop(frontend);
     failures += test_same_token_stop_priority(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_reasoning_split(frontend);
     failures += test_utf8_and_hidden_eos(frontend);
     failures += test_invalid_utf8_is_replaced(frontend);
+    if(argc==2 && std::string_view(argv[1])=="--text")return failures==0?0:1;
+    failures += test_text_and_image_prepare(frontend);
+    failures += test_media_admission_uses_aggregate_resources(frontend);
+    failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
+    failures += test_attention_pairs_are_diagnostic(frontend);
+    failures += test_video_prepare(frontend);
     failures += test_media_cache_reuses_immutable_payload();
     failures += test_media_payload_outlives_frontend_cache();
     failures += test_media_live_bytes_follow_last_payload_reference();

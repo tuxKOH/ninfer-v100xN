@@ -16,6 +16,10 @@ StorageLayout storage_layout_for(NumericFormat format) {
     case NumericFormat::BF16:
     case NumericFormat::FP32:
     case NumericFormat::I32:
+    case NumericFormat::I64:
+    case NumericFormat::U8:
+    case NumericFormat::FP8_E4M3FN:
+    case NumericFormat::FP16:
         return StorageLayout::ContiguousLeV1;
     case NumericFormat::Q4G64_F16S:
     case NumericFormat::Q5G64_F16S:
@@ -28,6 +32,8 @@ StorageLayout storage_layout_for(NumericFormat format) {
         return StorageLayout::RowScaleV1;
     case NumericFormat::FP8_E4M3FN_BLOCK128_BF16S:
         return StorageLayout::BlockScaleM128K128V1;
+    case NumericFormat::W8G128_F16S:
+        throw std::invalid_argument("W8G128_F16S requires an explicit Volta packed layout");
     case NumericFormat::GGML_K:
         return StorageLayout::GgmlK256V1;
     }
@@ -42,6 +48,11 @@ QType qtype_for(NumericFormat format) {
         return QType::FP32_CTRL;
     case NumericFormat::I32:
         return QType::I32_CTRL;
+    case NumericFormat::I64:
+    case NumericFormat::U8:
+    case NumericFormat::FP8_E4M3FN:
+    case NumericFormat::FP16:
+        throw std::logic_error("direct tensor format is not a Linear weight");
     case NumericFormat::Q4G64_F16S:
         return QType::Q4G64_F16S;
     case NumericFormat::Q5G64_F16S:
@@ -56,6 +67,8 @@ QType qtype_for(NumericFormat format) {
         return QType::FP8_E4M3FN_ROW_BF16S;
     case NumericFormat::FP8_E4M3FN_BLOCK128_BF16S:
         return QType::FP8_E4M3FN_BLOCK128_BF16S;
+    case NumericFormat::W8G128_F16S:
+        return QType::W8G128_F16S;
     case NumericFormat::GGML_K:
         return QType::GGML_K;
     }
@@ -66,10 +79,18 @@ DType dtype_for(NumericFormat format) {
     switch (format) {
     case NumericFormat::BF16:
         return DType::BF16;
+    case NumericFormat::FP16:
+        return DType::FP16;
     case NumericFormat::FP32:
         return DType::FP32;
     case NumericFormat::I32:
         return DType::I32;
+    case NumericFormat::I64:
+        return DType::I64;
+    case NumericFormat::U8:
+        return DType::U8;
+    case NumericFormat::FP8_E4M3FN:
+        return DType::FP8_E4M3FN;
     default:
         throw std::logic_error("quantized format has no direct dtype");
     }
@@ -166,8 +187,14 @@ Weight row_scale_weight(const MaterializedArtifact& materialized, ObjectHandle h
 
 ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
                          std::initializer_list<std::uint64_t> shape, TensorPlacement placement) {
+    return bind_tensor(binder, name, format, storage_layout_for(format), shape, placement);
+}
+
+ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
+                         StorageLayout layout, std::initializer_list<std::uint64_t> shape,
+                         TensorPlacement placement) {
     const ObjectHandle handle =
-        binder.require_tensor(name, format, storage_layout_for(format),
+        binder.require_tensor(name, format, layout,
                               std::span<const std::uint64_t>(shape.begin(), shape.size()));
     if (placement == TensorPlacement::Device) {
         binder.materialize_on_device(handle);
@@ -217,6 +244,57 @@ Tensor materialized_tensor(const MaterializedArtifact& materialized, ObjectHandl
     }
     require_placement_bytes(materialized, handle, device, elements * dtype_size(dtype_for(format)));
     return Tensor(materialized.device_data(handle, device), dtype_for(format), internal_shape);
+}
+
+Weight materialized_w8g128_weight(const MaterializedArtifact& materialized,
+                                  ObjectHandle handle, StorageLayout layout,
+                                  std::int32_t rows, std::int32_t columns, int device) {
+    const std::array<std::uint64_t, 2> shape{
+        static_cast<std::uint64_t>(rows), static_cast<std::uint64_t>(columns)};
+    const auto format = NumericFormat::W8G128_F16S;
+    const auto geometry = w8g128_geometry(layout, format, shape);
+    require_placement_bytes(materialized, handle, device, geometry.encoded_bytes);
+    Weight out{};
+    out.payload = materialized.device_data(handle, device);
+    out.payload_bytes = geometry.encoded_bytes;
+    out.qdata = out.payload;
+    out.scales = static_cast<const std::byte*>(out.payload) + geometry.scale_plane_offset;
+    out.qtype = qtype_for(format);
+    switch (layout) {
+    case StorageLayout::VoltaW8N32K16V1:
+        out.layout = QuantLayout::VoltaW8N32K16;
+        break;
+    case StorageLayout::VoltaW8RowK8V1:
+        out.layout = QuantLayout::VoltaW8RowK8;
+        break;
+    case StorageLayout::VoltaW8N8K16V1:
+        out.layout = QuantLayout::VoltaW8N8K16;
+        break;
+    default:
+        throw std::logic_error("unhandled W8G128 storage layout");
+    }
+    out.group = out.group_size = 128;
+    out.ndim = 2;
+    out.n = out.shape[0] = out.padded_shape[0] = rows;
+    out.k = out.shape[1] = out.padded_shape[1] = columns;
+    out.scale_dtype = DType::FP16;
+    out.scale_ne[0] = columns / 128;
+    out.scale_ne[1] = rows;
+    out.scale_nb[0] = 2;
+    out.scale_nb[1] = (columns / 128) * 2;
+    out.scale_nb[2] = out.scale_nb[3] = geometry.scale_plane_bytes;
+    return out;
+}
+
+Weight materialized_volta_qpn_weight(const MaterializedArtifact& materialized, ObjectHandle handle,
+                                    std::int32_t rows, std::int32_t columns, int device) {
+    const std::array<std::uint64_t, 2> shape{static_cast<std::uint64_t>(rows),
+                                           static_cast<std::uint64_t>(columns)};
+    volta_qpn_geometry(NumericFormat::FP8_E4M3FN_ROW_BF16S, shape);
+    auto out = row_scale_weight(materialized, handle, NumericFormat::FP8_E4M3FN_ROW_BF16S,
+                                rows, columns, device);
+    out.layout = QuantLayout::VoltaQpnPrepacked;
+    return out;
 }
 
 Weight materialized_weight(const MaterializedArtifact& materialized, ObjectHandle handle,

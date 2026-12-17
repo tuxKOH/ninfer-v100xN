@@ -718,8 +718,8 @@ void gqa_attention_gated(const Tensor& q, const Tensor& k, const Tensor& v, cons
 void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                    PagedKVLayerView cache, cudaStream_t stream) {
     constexpr const char* op = "gqa_kv_append";
-    if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
-        throw std::invalid_argument("gqa_kv_append: k/v must be BF16");
+    if ((k.dtype != DType::BF16 && !(k.dtype==DType::FP16 && cache.dtype==DType::I8)) || v.dtype!=k.dtype) {
+        throw std::invalid_argument("gqa_kv_append: k/v must share a registered A16 dtype");
     }
     if (positions.dtype != DType::I32) {
         throw std::invalid_argument("gqa_kv_append: positions must be I32");

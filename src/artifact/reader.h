@@ -23,6 +23,9 @@ enum class NumericFormat {
     BF16,
     FP32,
     I32,
+    I64,
+    U8,
+    FP8_E4M3FN,
     Q4G64_F16S,
     Q5G64_F16S,
     Q6G64_F16S,
@@ -31,6 +34,8 @@ enum class NumericFormat {
     FP8_E4M3FN_ROW_BF16S,
     GGML_K,
     FP8_E4M3FN_BLOCK128_BF16S,
+    W8G128_F16S,
+    FP16,
 };
 
 enum class StorageLayout {
@@ -40,6 +45,10 @@ enum class StorageLayout {
     RowScaleV1,
     GgmlK256V1,
     BlockScaleM128K128V1,
+    VoltaW8N32K16V1,
+    VoltaW8RowK8V1,
+    VoltaW8N8K16V1,
+    VoltaQpnN32K128V1,
 };
 
 enum class ResourceEncoding {
@@ -101,6 +110,9 @@ struct RowScaleGeometry {
 };
 
 RowScaleGeometry row_scale_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
+RowScaleGeometry volta_qpn_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
+RowScaleGeometry w8g128_geometry(StorageLayout layout, NumericFormat format,
+                                 std::span<const std::uint64_t> shape);
 
 struct Fp8BlockGeometry {
     std::uint64_t rows;
@@ -113,7 +125,7 @@ struct Fp8BlockGeometry {
 };
 Fp8BlockGeometry fp8_block_geometry(NumericFormat format, std::span<const std::uint64_t> shape);
 
-// --- Tensor slicing (TP2 sharded materialization) ---------------------------------------------
+// --- Tensor slicing (sharded materialization) ---------------------------------------------
 //
 // A shard of a tensor is a *standalone tensor of the same layout and format* whose logical shape
 // is the parent's with one axis narrowed. Producing one is a pure byte operation: no layout of
@@ -122,11 +134,18 @@ Fp8BlockGeometry fp8_block_geometry(NumericFormat format, std::span<const std::u
 // ranges are what `TensorSlice` carries; the geometry that decides them is documented in
 // docs/maintainer/storage-layouts.md and re-derived per layout in storage_layouts.cpp.
 
-// One contiguous byte range copied from a parent payload into a shard.
+// One contiguous byte range, optionally repeated at a source stride and packed
+// consecutively at the destination, copied from a parent payload into a shard.
 struct PlaneCopy {
     std::uint64_t source_offset = 0; // relative to the parent object's payload begin
     std::uint64_t dest_offset   = 0; // relative to the shard's own payload begin
     std::uint64_t bytes         = 0;
+    // Repeated source rows are packed consecutively at the destination.
+    // Single contiguous copies retain repetitions=1 and source_stride=0.
+    std::uint64_t repetitions = 1;
+    std::uint64_t source_stride = 0;
+    [[nodiscard]] std::uint64_t source_span() const;
+    [[nodiscard]] std::uint64_t destination_bytes() const;
 };
 
 // A half-open [begin, begin + count) range along the sliced axis, in logical coordinates.
@@ -162,6 +181,14 @@ TensorSlice tensor_column_slice(StorageLayout layout, NumericFormat format,
                                 std::span<const std::uint64_t> shape,
                                 std::span<const SliceRange> columns,
                                 std::span<const std::byte> payload = {});
+
+// One dimension of a direct contiguous tensor, including interior dimensions
+// of expert banks. Ranges are ascending/disjoint and concatenate within each
+// outer row. Original words are selected without a numeric transform. A single
+// range uses one strided descriptor regardless of the number of outer rows.
+TensorSlice tensor_dimension_slice(StorageLayout layout, NumericFormat format,
+                                    std::span<const std::uint64_t> shape,
+                                    std::size_t dimension, std::span<const SliceRange> ranges);
 
 struct TensorDescriptor {
     std::string name;

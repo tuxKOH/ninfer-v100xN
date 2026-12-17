@@ -45,6 +45,13 @@ void launch_recurrent_snapshot(const Tensor& q, const Tensor& k, const Tensor& v
                                const Tensor& initial_state_slots, const Tensor& snapshot_base_slots,
                                Tensor& out, cudaStream_t stream);
 
+void launch_recurrent_record_short_fp16(const Tensor& q,const Tensor& k,const Tensor& v,
+    const Tensor& g,const Tensor& beta,float scale,const Tensor& states,const Tensor& initial,
+    Tensor& record,Tensor& out,cudaStream_t stream);
+
+void launch_recurrent_commit_short_fp16(const Tensor& table,const Tensor& records,
+    const Tensor& initial,const Tensor& base,int accepted,cudaStream_t stream);
+
 void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                              const Tensor& beta, float scale, const Tensor& ssm_states,
                              const Tensor& valid_columns, const Tensor& initial_state_slots,
@@ -67,6 +74,10 @@ void launch_replay_fold_candidate(const GdnReplayRecords& records,
     const Tensor& licensed_columns, std::int32_t alternate_slot, cudaStream_t stream);
 
 std::size_t chunked_workspace_bytes(std::int32_t value_heads, std::int32_t tokens);
+
+std::size_t native_prefill_workspace_bytes(int qk_heads,int value_heads,int tokens);
+void launch_native_prefill(const Tensor& q,const Tensor& k,const Tensor& v,const Tensor& g,const Tensor& beta,
+    float scale,const Tensor& state_in,Tensor& state_out,Tensor& out,void* workspace,std::size_t bytes,cudaStream_t stream);
 
 void launch_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                     const Tensor& beta, float scale, const Tensor& ssm_state_in,

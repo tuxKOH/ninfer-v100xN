@@ -97,13 +97,20 @@ std::uint64_t require_unsigned(const Json& value, std::string_view label, bool p
 }
 
 NumericFormat parse_format(std::string_view name) {
+    if (name == "FP16") {
+        return NumericFormat::FP16;
+    }
     if (name == "BF16") { return NumericFormat::BF16; }
     if (name == "FP32") { return NumericFormat::FP32; }
     if (name == "I32") { return NumericFormat::I32; }
+    if (name == "I64") { return NumericFormat::I64; }
+    if (name == "U8") { return NumericFormat::U8; }
+    if (name == "FP8_E4M3FN") { return NumericFormat::FP8_E4M3FN; }
     if (name == "Q4G64_F16S") { return NumericFormat::Q4G64_F16S; }
     if (name == "Q5G64_F16S") { return NumericFormat::Q5G64_F16S; }
     if (name == "Q6G64_F16S") { return NumericFormat::Q6G64_F16S; }
     if (name == "W8G32_F16S") { return NumericFormat::W8G32_F16S; }
+    if (name == "W8G128_F16S") { return NumericFormat::W8G128_F16S; }
     if (name == "NVFP4") { return NumericFormat::NVFP4; }
     if (name == "FP8_E4M3FN_ROW_BF16S") { return NumericFormat::FP8_E4M3FN_ROW_BF16S; }
     if (name == "FP8_E4M3FN_BLOCK128_BF16S") { return NumericFormat::FP8_E4M3FN_BLOCK128_BF16S; }
@@ -118,6 +125,10 @@ StorageLayout parse_layout(std::string_view name) {
     if (name == "row-scale-v1") { return StorageLayout::RowScaleV1; }
     if (name == "blockscale-m128-k128-v1") { return StorageLayout::BlockScaleM128K128V1; }
     if (name == "ggml-k256-v1") { return StorageLayout::GgmlK256V1; }
+    if (name == "volta-w8-n32k16-v1") { return StorageLayout::VoltaW8N32K16V1; }
+    if (name == "volta-w8-row-k8-v1") { return StorageLayout::VoltaW8RowK8V1; }
+    if (name == "volta-w8-n8-k16-v1") { return StorageLayout::VoltaW8N8K16V1; }
+    if (name == "volta-qpn-n32-k128-v1") { return StorageLayout::VoltaQpnN32K128V1; }
     throw ArtifactError("unknown tensor layout: " + std::string(name));
 }
 

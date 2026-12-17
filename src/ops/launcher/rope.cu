@@ -3,6 +3,7 @@
 
 #include "core/device.h" // CUDA_CHECK
 #include "ops/kernel/rope.cuh"
+#include "ops/common/a16.cuh"
 
 #include <cstdint>
 #include <stdexcept>
@@ -10,6 +11,18 @@
 namespace ninfer::ops::detail {
 namespace {
 
+__global__ void rope_fp16(const int* positions,__half* query,__half* key,int qh,int kh,
+    int dimension,int tokens,std::int64_t qs,std::int64_t ks,float theta,int axes){
+    const int row=blockIdx.x*4+threadIdx.x/32,lane=threadIdx.x&31,heads=qh+kh;
+    if(row>=tokens*heads)return;
+    const int token=row/heads,head=row%heads;
+    auto* image=head<qh?query+static_cast<std::int64_t>(token)*qs+head*dimension:
+        key+static_cast<std::int64_t>(token)*ks+(head-qh)*dimension;
+    const int axis = axes == 3 ? lane % 3 : 0;
+    rope_fp16_r64_pair(rope_r64_coefficients(positions[axis * tokens + token], lane, theta),
+                      image[lane], image[lane + 32],
+                      image[lane], image[lane + 32]);
+}
 constexpr int kLargeBlock               = 256;
 constexpr int kFullChunkBlock           = 192;
 constexpr int kSmallBlock               = 128;
@@ -61,12 +74,12 @@ void launch_fixed(const Tensor& positions, Tensor* q, Tensor* k, cudaStream_t st
     launch_fixed_block<Mode, QHeads, KHeads>(positions, q, k, block, stream);
 }
 
-template <int HeadsPerBlock, int QHeads, int KHeads>
+template <int HeadsPerBlock, int QHeads, int KHeads, bool ScalarPairs = false>
 void launch_dflash_split(const Tensor& positions, Tensor* q, Tensor* k, cudaStream_t stream) {
     constexpr int kGroups = (QHeads + KHeads + HeadsPerBlock - 1) / HeadsPerBlock;
     constexpr int kBlock  = HeadsPerBlock <= 2 ? 64 : HeadsPerBlock * 32;
     const int tokens      = positions.ne[0];
-    rope_fixed_split_kernel<RopeKernelMode::DflashText1D, QHeads, KHeads, HeadsPerBlock>
+    rope_fixed_split_kernel<RopeKernelMode::DflashText1D, QHeads, KHeads, HeadsPerBlock, ScalarPairs>
         <<<tokens * kGroups, kBlock, 0, stream>>>(
             static_cast<const std::int32_t*>(positions.data),
             q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
@@ -78,6 +91,11 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
                        cudaStream_t stream) {
     if (!bf16x2_aligned(q) || !bf16x2_aligned(k)) { return false; }
     const int axes = positions.ne[1];
+    if (axes == 1 && q.ne[0] == 128 && rotary_dim == 128 && theta == 1.0e7F &&
+        q.ne[1] == 16 && k.ne[1] == 2) {
+        launch_dflash_split<3, 16, 2, true>(positions, &q, &k, stream);
+        return true;
+    }
     if (axes == 1 && q.ne[0] == 128 && rotary_dim == 128 && theta == 1.0e7F && q.ne[1] == 32 &&
         k.ne[1] == 8) {
         const int tokens = positions.ne[0];
@@ -90,7 +108,7 @@ bool launch_fixed_pair(const Tensor& positions, int rotary_dim, float theta, Ten
         }
         return true;
     }
-    if (rotary_dim == 64 && theta == 1.0e7F) {
+    if (q.ne[0] == 256 && rotary_dim == 64 && theta == 1.0e7F) {
         if (q.ne[1] == 24 && k.ne[1] == 4) {
             if (axes == 1) {
                 launch_fixed<RopeKernelMode::Text1D, 24, 4>(positions, &q, &k, stream);
@@ -143,6 +161,10 @@ bool launch_fixed_single_dispatch(const Tensor& positions, int rotary_dim, float
     if (!bf16x2_aligned(x)) { return false; }
     const int axes = positions.ne[1];
     if (axes == 1 && x.ne[0] == 128 && rotary_dim == 128 && theta == 1.0e7F) {
+        if (x.ne[1] == 2) {
+            launch_dflash_split<2, 2, 0, true>(positions, &x, nullptr, stream);
+            return true;
+        }
         if (x.ne[1] == 32) {
             launch_fixed_single<RopeKernelMode::DflashText1D, 32>(positions, x, stream);
             return true;
@@ -152,7 +174,7 @@ bool launch_fixed_single_dispatch(const Tensor& positions, int rotary_dim, float
             return true;
         }
     }
-    if (rotary_dim == 64 && theta == 1.0e7F) {
+    if (x.ne[0] == 256 && rotary_dim == 64 && theta == 1.0e7F) {
         if (launch_text_single<24>(positions, axes, x, stream) ||
             launch_text_single<4>(positions, axes, x, stream) ||
             launch_text_single<16>(positions, axes, x, stream) ||
@@ -234,6 +256,13 @@ void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor
 
 void rope_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
                  const RopeFrequencyOverride& frequency, cudaStream_t stream) {
+    if(q.dtype==DType::FP16){
+        rope_fp16<<<(positions.ne[0]*(q.ne[1]+k.ne[1])+3)/4,128,0,stream>>>(
+            static_cast<const int*>(positions.data),static_cast<__half*>(q.data),static_cast<__half*>(k.data),
+            q.ne[1],k.ne[1],q.ne[0],positions.ne[0],q.nb[2]/2,k.nb[2]/2,theta,positions.ne[1]);
+        CUDA_CHECK(cudaGetLastError());return;
+    }
+
     if (frequency.inv_frequency != nullptr) {
         launch_yarn(positions, &q, &k, frequency, stream);
     } else if (!launch_fixed_pair(positions, rotary_dim, theta, q, k, stream)) {
@@ -244,6 +273,13 @@ void rope_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& q
 
 void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
                         const RopeFrequencyOverride& frequency, cudaStream_t stream) {
+    if(x.dtype==DType::FP16){
+        rope_fp16<<<(positions.ne[0]*x.ne[1]+3)/4,128,0,stream>>>(
+            static_cast<const int*>(positions.data),static_cast<__half*>(x.data),nullptr,x.ne[1],0,x.ne[0],
+            positions.ne[0],x.nb[2]/2,0,theta,positions.ne[1]);
+        CUDA_CHECK(cudaGetLastError());return;
+    }
+
     if (frequency.inv_frequency != nullptr) {
         launch_yarn(positions, &x, nullptr, frequency, stream);
     } else if (!launch_fixed_single_dispatch(positions, rotary_dim, theta, x, stream)) {

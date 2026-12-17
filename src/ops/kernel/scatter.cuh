@@ -6,6 +6,12 @@
 
 namespace ninfer::ops {
 
+__global__ void scatter_elements_kernel(const __nv_bfloat16* source,const std::int32_t* indices,
+                                        __nv_bfloat16* destination,std::int32_t count){
+    const int at=blockIdx.x*blockDim.x+threadIdx.x;
+    if(at<count)destination[indices[at]]=source[at];
+}
+
 __global__ void scatter_bf16x8_kernel(const uint4* src, const std::int32_t* indices, uint4* dst,
                                       std::int32_t vectors_per_column) {
     const std::int32_t src_col  = static_cast<std::int32_t>(blockIdx.x);

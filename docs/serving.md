@@ -1,5 +1,15 @@
 # HTTP serving
 
+Qwen4 additionally admits experimental TP2 Text/CPU Vision RAM-KV with one active None/native-MTP
+request. It uses the same RAM window, ratio and archive-budget options, with complete
+logical QSA keys and resident-only attention after eviction. Mapping is stable throughout
+a speculative round. Prefix reuse and GPU Vision are unavailable in this mode. This
+route's runtime and performance qualification is separate from the qualified TP4 600 profile.
+CPU Vision keeps the tower in host RAM and uses the same native multimodal QSA
+keys and committed queries for page ranking. Its logical context is not capped
+at the 27B dense Vision floor. The combined CPU Vision/RAM-KV implementation is
+awaiting real-model eager/Graph, eviction and image-quality qualification.
+
 Optional native RAM-KV uses the same public Engine and HTTP protocols, not a llama.cpp backend.
 Add `--ram-kv-window auto --ram-kv-budget-bytes 32000000000` to a 27B SM70 TP2 Text/MTP
 launch with `--max-context 180000` or `262144`. TP2 PP1 supports up to eight active requests and
@@ -77,6 +87,64 @@ cache. Restart the server to change profiles. [Calibration and output effects](a
 
 ## Start the server
 
+The startup flag `--qwen4-short-dense-attention` opts into complete causal
+attention for eligible short Qwen4 TP4 or text TP2 W16 MTP4 queries with
+`--volta-fast-decode`. TP2 uses FP32 numerator partials and admits RAM-KV;
+its short resident floor contains the complete dense history.
+TP2 retains the native H8 kernel through position 2050 and uses head-local
+split attention thereafter; crossing verification blocks keep that partition.
+Prompts up to 2051 tokens use it through position 2559. Native sparse QSA
+handles later positions and all positions of longer prompts. This profile can
+change outputs. [CLI and configuration](cli.md)
+
+`--qwen4-mtp4-draft-dense-attention` enables head-local attention for the
+native Qwen4 MTP4 drafter and its commit alignment within the short dense
+profile. It reads the full causal history from the INT8 group-64 cache's FP16
+mirror. FP16 partials can change proposal scores and acceptance.
+
+`--qwen4-mtp4-target-dense-attention` selects the head-local target
+attention with FP32 partial numerators for short dense main-model queries.
+It is a startup option and can change logits, acceptance and output IDs.
+
+`--qwen4-mtp4-early-verify` additionally enables an experimental verifier
+schedule on the TP4 NVLink N8/K16 artifact with CUDA Graphs and the optimized
+native MTP4 head. Greedy requests with up to 2051 prompt tokens can omit the
+extra bonus token after evaluating all four drafts. In rounds that start before
+position 2560, repeated suffixes in the prompt and committed output can raise
+the scores of native proposals. The target verifies against the full vocabulary.
+Draft acceptance and output may change. [CLI and configuration](cli.md)
+
+`--qwen4-hcx-w16` enables the experimental W16 hyper-connection profile on
+its registered Qwen4 draft artifact with SM70 TP4 full-mesh NVLink,
+`--volta-fast-decode` and native MTP4. Initial prompts through 2051 tokens use
+W16 for prefill, target verification and draft throughout the request. This
+profile can change output and draft acceptance.
+[Artifact and conversion](qwen4-release.md#model-acquisition-and-conversion)
+
+For TP4 text DFlash2-7 with W16, the optional startup flag
+`--qwen4-df2-row-prefill` requires a prefill chunk above 256. It assigns
+target prefill rows to ranks for chunks above 256 and preserves the decode
+profile. This experimental flag can change generated IDs and draft acceptance.
+
+The default-off `--qwen4-df2-long-context` admits fixed DF2-7 on SM70 TP4
+with one active text request, W16 + Fast Decode and complete GPU KV. It
+preserves ordinary long prefill, enables W16 afterward, and uses independent
+per-query selected histories and 16-split attention reductions. Vision,
+RAM-KV, adaptive proposer selection and concurrent requests are rejected.
+It can change logits, output and acceptance. Actual85K chronological-state
+and Graph gates pass. Frozen GPQA20 scores19/20; real DSH completes31 streams
+and47 tool calls through63687 input with independent source review. The flag does
+not itself establish 1M capacity or quality. [Measurements](qwen4-release.md)
+
+The default-off `--qwen4-mtp4-long-context` additionally admits the
+post-prefill W16 path on longer greedy prompts. It requires the draft dense
+attention and early-verifier startup options. Head-local sparse attention
+reuses selected groups at long occupied frontiers, with an exact target
+selection refresh every six eligible rounds and a causal tail at every
+query. The four native proposals still use full-vocabulary target
+verification. This changes attention arithmetic and selected groups and may
+change the continuation. [CLI and configuration](cli.md)
+
 ```bash
 ./build/apps/ninfer-serve models/qwen3_6_27b.ninfer \
   --host 127.0.0.1 \
@@ -88,7 +156,7 @@ cache. Restart the server to change profiles. [Calibration and output effects](a
   --lm-head-draft
 ```
 
-For the 35B-A3B artifact, select its artifact path; the public model ID follows the container
+For the Qwen3.6-35B-A3B artifact, select its artifact path. The public model ID follows the container
 identity automatically:
 
 ```bash
@@ -97,6 +165,23 @@ identity automatically:
   --spec mtp --draft-tokens 3 \
   --lm-head-draft
 ```
+
+Qwen4-35B-A3B uses the separate `qwen4-35b-a3b/nvfp4` identity. On SM70 it supports
+TP1, TP2 or TP4, native RoPE/QSA, INT8 KV and None or native MTP1–5.
+Experimental TP4 text accepts `--max-concurrency 1..8`, including greedy
+DFlash2-7 and adaptive MTP4/DF2. TP1, TP2 and Vision remain single-request.
+Each TP4 lane reserves the configured KV capacity independently. Start with
+`--max-concurrency 8 --kv-capacity 4096 --max-context 4096 --prefill-chunk 1024`
+for the short-text test. One scheduler round combines compatible TP4 DF2 rows through the expert and GDN paths, while attention and state updates remain lane-private.
+DFlash and hybrid requests do not reuse prefixes.
+`--kv-capacity auto` sizes the complete GPU KV pool after accounting for weights, runtime
+buffers and headroom. `--vision --vision-device gpu` enables native image and video encoding.
+Prefix reuse restores checkpoints along the most recent text or multimodal lineage.
+A media hit checks content digests, grids, token spans and all three position axes;
+only complete matching images/videos before the restored frontier skip tower execution.
+New or changed media and the remaining suffix compute normally. Qwen4 retains one
+lineage per eligible lane. An unrelated request on that lane replaces it. Historical branch restoration is not
+implemented for this target. See [Qwen4 adaptation](qwen4-release.md).
 
 When `--model-id` is omitted, the server advertises and accepts the loaded container's exact
 `identity.model_id`. An explicit `--model-id` remains a public HTTP alias override and does not
@@ -107,10 +192,36 @@ buffer are not allocated, and media
 requests and token-count requests fail with HTTP 400 `vision_disabled`. Add `--vision` for
 local image or video encoding, or configure the external captioner for images. Speculative residency is frozen by
 `--spec mtp|dflash` and `--draft-tokens`; omitting `--spec` loads neither backend.
-`--lm-head-draft` additionally loads the optimized proposal head. DFlash is text-only: 35B-A3B
+`--lm-head-draft` additionally loads the optimized proposal head. Text-only DFlash on Qwen3.6-35B-A3B
 supports up to fifteen drafts and Qwen3.8-27B artifacts with the optional DFlash2 package support
 up to seven. DFlash cannot be combined with `--vision`. A later request cannot enable a capability
 omitted at startup.
+
+Qwen4's experimental SM70 TP4 text route supports native DFlash2-7 when its
+original BF16 companion is embedded in the `.ninfer` model. Select
+`--spec dflash --draft-tokens 7 --greedy` with complete INT8 group-64 GPU KV;
+Vision, RAM-KV, stochastic sampling and repetition penalties are rejected. Prefix
+reuse is currently disabled for this route. Startup
+`--draft-selection acceptance|throughput` additionally retains native MTP4 and
+maintains both complete proposer histories. Four alternating committed probes
+run initially and after the configured token interval. Selection uses a 60%
+DF2 acceptance threshold or measured full-round time per committed token with
+3% switching hysteresis. Probe and state-maintenance costs remain part of
+request wall time. See the [CLI policy](cli.md#speculative-decoding).
+The indexed FC32 TP4 adaptive preset with a DF2 companion and one active
+request also supports `--draft-selection phase` and `--draft-selection phase-probe`.
+Use the long MTP flags and DFlash2-7. Phase uses MTP4 until the published
+thinking close marker, then uses DF2 without further MTP alignment. Prompts
+without reasoning start on DF2. Phase-probe additionally tries 12 DF2 rounds
+when a 32-round MTP block averages at least 2.9 committed tokens per round
+after the configured minimum interval (512 tokens by default). It excludes
+the first trial round from its cost comparison, requires a 3% advantage and
+can return to MTP during thinking. Both policies are experimental.
+[Measurements](qwen4-release.md#xhigh-code-matrix)
+
+Request logs expose MTP/DF2 round counts, committed tokens, wall seconds, switch
+counts and probe counts inside the speculative metrics. These counters describe
+execution efficiency and do not establish output quality.
 
 `--tp 2` splits one model across two GPUs and requires an explicit `--devices A,B` naming one
 distinct device per rank. The 27B package supports `--spec mtp` and optional Qwen3.8 DFlash2.
@@ -123,7 +234,7 @@ memory; lower the text-only context profile rather than simply appending `--visi
 near-capacity command. On the two 16 GB V100s, the qualified NVFP4 v3 DFlash2 profile uses
 `--max-context 98304 --prefill-chunk 1024 --kv-dtype int8 --spec dflash --draft-tokens 7`, without
 `--lm-head-draft`. Each vocabulary shard contributes its top 16 to the selector on rank 0,
-which also owns the TP2 draft weights. The 35B-A3B package has no TP2 path, but it can use two GPUs as a single-device compute
+which also owns the TP2 draft weights. Qwen3.6-35B-A3B can use two GPUs as a single-device compute
 path plus an expert-only storage device. Keep `--tp 1`, select the compute GPU with `--device`,
 and pass the other GPU with `--storage-device`; this requires peer access and leaves attention,
 KV, GDN, and scheduling on the primary GPU.
@@ -243,6 +354,15 @@ The endpoint supports:
 - the top-level `reasoning_effort` field;
 - the `enable_thinking` extension;
 - `chat_template_kwargs.preserve_thinking` and the top-level `preserve_thinking` alias.
+
+Qwen4-35B-A3B supports function tools through Chat Completions, Responses
+and Anthropic Messages. The client executes the function and returns its
+result using the response's call ID.
+
+Chat Completions preserves tool declaration order, field order within each
+declaration and nested schema, and supplied values when it prepares the
+model prompt. Omitted fields such as `strict` and `parameters` stay omitted
+in the prompt. The request parser retains its validation and metadata defaults.
 
 The request `model` must equal the public model ID: the artifact `identity.model_id` by default, or
 the explicit `--model-id` override. Reasoning is returned separately as `reasoning_content`; answer
@@ -460,7 +580,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `input_video` | NInfer extension with HTTP(S) or data-URI `video_url`; requires server `--vision` |
 | `reasoning` | raw replay Item with an empty `summary` and `reasoning_text` content parts |
 | `function_call` | completed assistant call with optional `id`, and required `call_id`, `name`, and JSON-object string `arguments` |
-| `function_call_output` | completed tool result with required `call_id` and string `output` |
+| `function_call_output` | completed tool result with required `call_id`; `output` is a string or an ordered array of `input_text` / `input_image` / `input_video` blocks. Empty arrays are valid; files/audio remain unsupported |
 
 Adjacent function-call Items are grouped into one assistant history turn. A reasoning Item attaches
 to the following assistant message or function call. Input Item IDs are preserved when supplied and
@@ -720,6 +840,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--volta-fast-decode` | experimental QUASAR SM70 packed NVFP4 FP32 epilogue and MTP W8 reductions. Supports Text and applicable Vision routes with None/MTP on TP1/TP2/TP4 and text-only DFlash on TP2/TP4. May change logits, acceptance and output | off |
 | `--spec mtp\|dflash` | speculative backend | off |
 | `--mtp-adaptive` | per-request MTP draft-length adjustment from 1 to `--draft-tokens`. See [CLI](cli.md#common-options) for the policy and numerical implications | off |
+| `--draft-selection fixed\|acceptance\|throughput` | experimental Qwen4 text TP4 DFlash2-7 / native MTP4 proposer selection | `fixed` |
+| `--draft-selection-interval N` | positive committed-token interval between proposer probes | `512` |
 | `--draft-tokens N` | MTP `1..5`; DFlash `1..7` on 27B, `1..15` on 35B-A3B | unset |
 | `--lm-head-draft` | optimized proposal head | off |
 | `--default-max-tokens N` | output limit when omitted by a request | `65536` |
@@ -729,7 +851,8 @@ curl http://127.0.0.1:8080/v1/models \
 | `--vision-api-base-url URL --vision-api-model ID` | use an OpenAI-compatible service to describe images before text inference | off |
 | `--vision-api-key KEY` | optional bearer key for the external Vision service | empty |
 | `--thinking-budget N` | optional default cap on generated reasoning tokens | unlimited |
-| `--vision-max-tokens N` | merged visual-token limit per prompt and reserved Vision workspace bound, independent of the text context ceiling; `1..32768` | `32768` |
+| `--vision-max-tokens N` | merged visual-token limit per prompt and reserved Vision workspace bound, independent of the text context ceiling; `1..32768` on 27B, `1..65536` on Qwen4 | `32768` |
+| `--qwen4-vision-max-item-tokens N` | Qwen4 GPU tower workspace for one image/video; independent of aggregate prompt embeddings; `1..32768` | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode | graphs on |
 | `--no-prefix-reuse` | disable compatible-prefix caching | prefix reuse on |
 | `--no-thinking` | disable thinking by default | thinking on |
@@ -793,6 +916,13 @@ memory rows remain a console load-summary table rather than structured-log field
 as full-precision JSON numbers. Its `speculative` object contains `backend`, `draft_window`, `rounds`,
 `drafted_tokens`, `accepted_tokens`, `fallback_steps`, and `accepted_per_position`. Rates can be
 derived downstream from raw token counts and seconds instead of rounded stderr strings.
+It also records `proposer_order: ["mtp4", "dflash2-7"]`, `proposer_rounds`,
+`proposer_committed_tokens`, `proposer_wall_seconds`, `proposer_switches`, and
+`selection_probe_rounds`. The three arrays share that named order; wall seconds
+include proposer probing, target verification and both histories' maintenance.
+They count committed round output, rather than speculative proposals. Ordinary
+routes without these measurements report zero arrays/counters. Startup records
+identify `engine.draft_selection` and `engine.draft_selection_interval`.
 `throughput.speculative` contains interval `drafted_tokens` and `accepted_tokens` deltas for
 live draft acceptance (`accepted / drafted`, undefined when drafted is zero). These count
 target-accepted drafts, excluding bonus tokens, not all committed output tokens.
@@ -989,7 +1119,7 @@ INT8 group-64 KV, None/MTP and experimental concurrency 1–8. It remains defaul
 floating-point association. QUASAR supports `--volta-fast-decode` with either Vision encoder
 on TP1/TP2/TP4, with CPU Vision on TP1.
 
-On TP1 and TP2 PP1 with CPU Vision and RAM-KV enabled, media requests use the dense
+On 27B TP1 and TP2 PP1 with CPU Vision and RAM-KV enabled, media requests use the dense
 GPU window up to `prefill_chunk + 8192 - draft_tokens` context tokens. Prompts beyond
 this limit return HTTP 400 with `context_length_exceeded`. The generation stops at the
 remaining context boundary. Text requests can use the full configured logical context

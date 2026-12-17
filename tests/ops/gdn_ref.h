@@ -28,6 +28,9 @@ struct Result {
     std::vector<double> final_state;
     // When requested, token t occupies the contiguous state slot t.
     std::vector<double> snapshots;
+    // Complete mathematical transition factors, independent of production
+    // record storage and its private reduction/rounding profile.
+    std::vector<double> normalized_keys, deltas, decays;
 };
 
 inline std::int64_t qk_head(std::int64_t value_head, std::int64_t qk_heads,
@@ -85,6 +88,9 @@ inline Result evaluate(const Inputs& in, double scale, bool normalize_qk,
     Result result;
     result.out.resize(value_size);
     result.final_state.resize(state_size);
+    result.normalized_keys=k_logical;
+    result.deltas.resize(value_size);
+    result.decays.resize(static_cast<std::size_t>(H_v*T));
     if (record_snapshots) { result.snapshots.resize(state_size * static_cast<std::size_t>(T)); }
 
     std::vector<double> state(static_cast<std::size_t>(S * S));
@@ -103,6 +109,7 @@ inline Result evaluate(const Inputs& in, double scale, bool normalize_qk,
             const std::size_t gb      = static_cast<std::size_t>(t * H_v + h);
             const double alpha        = std::exp(static_cast<double>(in.g[gb]));
             const double beta         = static_cast<double>(in.beta[gb]);
+            result.decays[gb]=alpha;
 
             for (std::int64_t row = 0; row < S; ++row) {
                 double state_dot_k         = 0.0;
@@ -114,6 +121,7 @@ inline Result evaluate(const Inputs& in, double scale, bool normalize_qk,
                 delta[static_cast<std::size_t>(row)] =
                     beta * (static_cast<double>(in.v[v_base + static_cast<std::size_t>(row)]) -
                             alpha * state_dot_k);
+                result.deltas[v_base+static_cast<std::size_t>(row)]=delta[static_cast<std::size_t>(row)];
             }
 
             for (std::int64_t row = 0; row < S; ++row) {

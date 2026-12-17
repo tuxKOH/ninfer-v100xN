@@ -39,6 +39,7 @@ enum class QType : std::uint16_t {
     FP8_E4M3FN_ROW_BF16S = 8,
     GGML_K               = 9,
     FP8_E4M3FN_BLOCK128_BF16S = 10,
+    W8G128_F16S          = 11,
 };
 
 enum class QuantLayout : std::uint16_t {
@@ -49,6 +50,10 @@ enum class QuantLayout : std::uint16_t {
     VoltaQpnPrepacked    = 4,
     GgmlK256            = 5,
     BlockScale128       = 6,
+    Bf16HcUp16         = 7,
+    VoltaW8N32K16      = 8,
+    VoltaW8RowK8       = 9,
+    VoltaW8N8K16       = 10,
 };
 
 struct Weight {

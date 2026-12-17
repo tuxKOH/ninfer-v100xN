@@ -186,6 +186,7 @@ int test_literal_tags() {
         "{\"tags\":[\"</parameter>\",\"</function>\",\"</tool_call>\"],\"ok\":true}",
         "\"quoted JSON value with </parameter> inside\"",
         "多字节内容 <tool_call>保留</tool_call> ✅",
+        "  def example():\n      return 1\n\n",
     };
     int failures = 0;
     for (const std::string& value : values) {

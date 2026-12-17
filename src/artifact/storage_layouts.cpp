@@ -59,13 +59,32 @@ QuantGeometry quant_geometry(NumericFormat format) {
 
 std::uint64_t direct_word_bytes(NumericFormat format) {
     switch (format) {
+    case NumericFormat::U8:
+    case NumericFormat::FP8_E4M3FN:
+        return 1;
+    case NumericFormat::I64:
+        return 8;
     case NumericFormat::BF16:
+    case NumericFormat::FP16:
         return 2;
     case NumericFormat::FP32:
     case NumericFormat::I32:
         return 4;
     default:
-        throw ArtifactError("contiguous-le-v1 requires BF16, FP32, or I32");
+        throw ArtifactError("contiguous-le-v1 requires a registered direct format");
+    }
+}
+
+std::uint64_t volta_w8_row_tile(StorageLayout layout) {
+    switch (layout) {
+    case StorageLayout::VoltaW8N32K16V1:
+        return 32;
+    case StorageLayout::VoltaW8RowK8V1:
+        return 1;
+    case StorageLayout::VoltaW8N8K16V1:
+        return 8;
+    default:
+        return 0;
     }
 }
 
@@ -115,10 +134,18 @@ std::string_view format_name(NumericFormat format) noexcept {
     switch (format) {
     case NumericFormat::BF16:
         return "BF16";
+    case NumericFormat::FP16:
+        return "FP16";
     case NumericFormat::FP32:
         return "FP32";
     case NumericFormat::I32:
         return "I32";
+    case NumericFormat::I64:
+        return "I64";
+    case NumericFormat::U8:
+        return "U8";
+    case NumericFormat::FP8_E4M3FN:
+        return "FP8_E4M3FN";
     case NumericFormat::Q4G64_F16S:
         return "Q4G64_F16S";
     case NumericFormat::Q5G64_F16S:
@@ -127,6 +154,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "Q6G64_F16S";
     case NumericFormat::W8G32_F16S:
         return "W8G32_F16S";
+    case NumericFormat::W8G128_F16S:
+        return "W8G128_F16S";
     case NumericFormat::NVFP4:
         return "NVFP4";
     case NumericFormat::FP8_E4M3FN_ROW_BF16S:
@@ -153,6 +182,14 @@ std::string_view layout_name(StorageLayout layout) noexcept {
         return "row-scale-v1";
     case StorageLayout::GgmlK256V1:
         return "ggml-k256-v1";
+    case StorageLayout::VoltaW8N32K16V1:
+        return "volta-w8-n32k16-v1";
+    case StorageLayout::VoltaW8RowK8V1:
+        return "volta-w8-row-k8-v1";
+    case StorageLayout::VoltaW8N8K16V1:
+        return "volta-w8-n8-k16-v1";
+    case StorageLayout::VoltaQpnN32K128V1:
+        return "volta-qpn-n32-k128-v1";
     }
     return {};
 }
@@ -211,10 +248,35 @@ std::uint64_t tensor_encoded_size(StorageLayout layout, NumericFormat format,
     if (layout == StorageLayout::RowScaleV1) {
         return row_scale_geometry(format, shape).encoded_bytes;
     }
+    if (layout == StorageLayout::VoltaQpnN32K128V1) {
+        return volta_qpn_geometry(format, shape).encoded_bytes;
+    }
     if (layout == StorageLayout::BlockScaleM128K128V1) {
         return fp8_block_geometry(format, shape).encoded_bytes;
     }
+    if (volta_w8_row_tile(layout) != 0) {
+        return w8g128_geometry(layout, format, shape).encoded_bytes;
+    }
     throw ArtifactError("unknown tensor layout");
+}
+
+RowScaleGeometry w8g128_geometry(StorageLayout layout, NumericFormat format,
+                                 std::span<const std::uint64_t> shape) {
+    const auto row_tile = volta_w8_row_tile(layout);
+    if (row_tile == 0) {
+        throw ArtifactError("unsupported W8G128_F16S layout");
+    }
+    if (format != NumericFormat::W8G128_F16S || shape.size() != 2 ||
+        shape[0] == 0 || shape[1] == 0 || shape[1] % 128) {
+        throw ArtifactError("Volta W8 layouts require positive W8G128_F16S [N,K] and complete K128 groups");
+    }
+    if (shape[0] % row_tile != 0) {
+        throw ArtifactError(std::string(layout_name(layout)) + " requires complete N" +
+                            std::to_string(row_tile) + " tiles");
+    }
+    const auto codes = checked_mul(shape[0], shape[1], "Volta W8 code bytes");
+    const auto scales = codes / 128 * 2;
+    return {shape[0], shape[1], codes, codes, scales, checked_add(codes, scales, "Volta W8 bytes")};
 }
 
 RowSplitGeometry row_split_geometry(NumericFormat format, std::span<const std::uint64_t> shape) {
@@ -403,6 +465,41 @@ std::uint64_t validate_column_ranges(std::span<const SliceRange> columns,
 
 } // namespace
 
+std::uint64_t PlaneCopy::source_span() const {
+    require_slice(repetitions>0 && bytes>0,"empty repeated plane copy");
+    if(repetitions==1)return bytes;
+    require_slice(source_stride>=bytes,"repeated plane source rows overlap");
+    return checked_add(checked_mul(repetitions-1,source_stride,"plane source span"),bytes,"plane source span");
+}
+std::uint64_t PlaneCopy::destination_bytes() const {
+    require_slice(repetitions>0 && bytes>0,"empty repeated plane copy");
+    return checked_mul(repetitions,bytes,"plane destination span");
+}
+TensorSlice tensor_dimension_slice(StorageLayout layout,NumericFormat format,
+    std::span<const std::uint64_t> shape,std::size_t dimension,std::span<const SliceRange> ranges){
+    require_slice(layout==StorageLayout::ContiguousLeV1 && dimension<shape.size(),
+                  "dimension slicing requires a direct contiguous tensor");
+    (void)tensor_encoded_size(layout,format,shape);
+    const auto selected=validate_column_ranges(ranges,shape[dimension]);
+    std::uint64_t outer=1,inner=direct_word_bytes(format);
+    for(std::size_t i=0;i<dimension;++i)outer=checked_mul(outer,shape[i],"dimension slice rows");
+    for(std::size_t i=dimension+1;i<shape.size();++i)inner=checked_mul(inner,shape[i],"dimension slice row bytes");
+    const auto bytes=checked_mul(selected,inner,"dimension slice selected bytes");
+    TensorSlice out;out.encoded_bytes=checked_mul(outer,bytes,"dimension slice encoded bytes");
+    const auto stride=checked_mul(shape[dimension],inner,"dimension slice source stride");
+    if(ranges.size()==1){
+        out.copies.push_back({checked_mul(ranges[0].begin,inner,"dimension slice offset"),0,bytes,outer,stride});
+    }else{
+        std::uint64_t destination=0;
+        for(std::uint64_t row=0;row<outer;++row)for(const auto& range:ranges){
+            const auto count=range.count*inner;
+            out.copies.push_back({row*stride+range.begin*inner,destination,count});
+            destination+=count;
+        }
+    }
+    return out;
+}
+
 TensorSlice tensor_row_slice(StorageLayout layout, NumericFormat format,
                              std::span<const std::uint64_t> shape,
                              std::span<const SliceRange> rows,
@@ -484,6 +581,19 @@ TensorSlice tensor_row_slice(StorageLayout layout, NumericFormat format,
         return out;
     }
 
+    if (layout == StorageLayout::VoltaQpnN32K128V1) {
+        const auto parent = volta_qpn_geometry(format, shape);
+        const auto count = validate_row_ranges(rows, parent.rows, 32);
+        const std::array<std::uint64_t, 2> shard_shape{count, parent.columns};
+        const auto shard = volta_qpn_geometry(format, shard_shape);
+        out.encoded_bytes = shard.encoded_bytes;
+        const std::array<SlicePlane, 1> code{SlicePlane{0, 0, parent.columns * 32}};
+        append_row_plane_copies(out, code, rows, 32);
+        const std::array<SlicePlane, 1> scales{
+            SlicePlane{parent.scale_plane_offset, shard.scale_plane_offset, 2}};
+        append_row_plane_copies(out, scales, rows, 1);
+        return out;
+    }
     if (layout == StorageLayout::RowScaleV1) {
         // Row-major code plane plus one BF16 scale word per row; both are row-addressable.
         require_slice(shape.size() == 2, "row-scale-v1 requires a rank-two shape");
@@ -497,6 +607,20 @@ TensorSlice tensor_row_slice(StorageLayout layout, NumericFormat format,
             SlicePlane{parent.scale_plane_offset, shard.scale_plane_offset, 2},
         };
         append_row_plane_copies(out, planes, rows, 1);
+        return out;
+    }
+    if (const auto row_tile = volta_w8_row_tile(layout); row_tile != 0) {
+        const auto parent = w8g128_geometry(layout, format, shape);
+        const auto count = validate_row_ranges(rows, parent.rows, row_tile);
+        const std::array<std::uint64_t, 2> shard_shape{count, parent.columns};
+        const auto shard = w8g128_geometry(layout, format, shard_shape);
+        out.encoded_bytes = shard.encoded_bytes;
+        const std::array planes{
+            SlicePlane{0, 0, parent.columns * row_tile},
+            SlicePlane{parent.scale_plane_offset, shard.scale_plane_offset,
+                       parent.columns / 128 * 2 * row_tile},
+        };
+        append_row_plane_copies(out, planes, rows, row_tile);
         return out;
     }
     if (layout == StorageLayout::BlockScaleM128K128V1) {
@@ -574,6 +698,24 @@ TensorSlice tensor_column_slice(StorageLayout layout, NumericFormat format,
                   "this storage layout requires one contiguous column range");
     const SliceRange columns = column_ranges.front();
 
+    if (layout == StorageLayout::VoltaW8RowK8V1 || layout == StorageLayout::VoltaW8N8K16V1) {
+        require_slice(columns.begin % 128 == 0 && columns.count % 128 == 0,
+                      "Volta W8 column slices require whole K128 groups");
+        const auto parent = w8g128_geometry(layout, format, shape);
+        const std::array<std::uint64_t, 2> shard_shape{rows, columns.count};
+        const auto shard = w8g128_geometry(layout, format, shard_shape);
+        const auto row_tile = volta_w8_row_tile(layout);
+        out.encoded_bytes = shard.encoded_bytes;
+        // The code plane advances by row tile, while the scales remain row-major.
+        out.copies = {
+            PlaneCopy{columns.begin * row_tile, 0, columns.count * row_tile,
+                      rows / row_tile, parent.columns * row_tile},
+            PlaneCopy{parent.scale_plane_offset + columns.begin / 128 * 2,
+                      shard.scale_plane_offset, columns.count / 128 * 2, rows, parent.columns / 128 * 2},
+        };
+        return out;
+    }
+
     if (layout == StorageLayout::RowSplitK128V1) {
         // Columns are grouped; a column range must therefore start and end on a group boundary.
         // Requiring the 128-column K-alignment unit (a multiple of every registered group size)
@@ -621,6 +763,21 @@ TensorSlice tensor_column_slice(StorageLayout layout, NumericFormat format,
         return out;
     }
 
+    if (layout == StorageLayout::VoltaQpnN32K128V1) {
+        require_slice(columns.begin % 128 == 0 && columns.count % 128 == 0,
+                      "volta-qpn-n32-k128-v1 column slices require whole K128 blocks");
+        const auto parent = volta_qpn_geometry(format, shape);
+        const std::array<std::uint64_t, 2> shard_shape{rows, columns.count};
+        const auto shard = volta_qpn_geometry(format, shard_shape);
+        out.encoded_bytes = shard.encoded_bytes;
+        const std::array<SlicePlane, 1> code{SlicePlane{0, 0, 32 * 128}};
+        append_column_plane_copies(out, code, rows / 32, columns.begin / 128,
+                                   parent.columns / 128, shard.columns / 128,
+                                   shard.columns / 128);
+        out.copies.push_back(PlaneCopy{parent.scale_plane_offset, shard.scale_plane_offset,
+                                       shard.scale_plane_bytes});
+        return out;
+    }
     if (layout == StorageLayout::RowScaleV1) {
         // The BF16 multiplier is per output row, and a column slice keeps every row, so the whole
         // scale plane is replicated: each shard scales its partial product by the same factor,
@@ -685,6 +842,14 @@ RowScaleGeometry row_scale_geometry(NumericFormat format, std::span<const std::u
     out.scale_plane_bytes = checked_mul(out.rows, 2, "FP8 scale plane bytes");
     out.encoded_bytes =
         checked_add(out.scale_plane_offset, out.scale_plane_bytes, "FP8 tensor encoded size");
+    return out;
+}
+
+RowScaleGeometry volta_qpn_geometry(NumericFormat format, std::span<const std::uint64_t> shape) {
+    const auto out = row_scale_geometry(format, shape);
+    if (out.rows % 32 != 0 || out.columns % 128 != 0) {
+        throw ArtifactError("volta-qpn-n32-k128-v1 requires complete N32 and K128 tiles");
+    }
     return out;
 }
 

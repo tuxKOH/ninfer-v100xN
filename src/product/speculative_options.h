@@ -26,7 +26,30 @@ namespace ninfer::product {
     return "unknown";
 }
 
+[[nodiscard]] inline DraftSelectionPolicy parse_draft_selection_policy(std::string_view value) {
+    if(value=="fixed")return DraftSelectionPolicy::Fixed;
+    if(value=="acceptance")return DraftSelectionPolicy::Acceptance;
+    if(value=="throughput")return DraftSelectionPolicy::Throughput;
+    if(value=="phase")return DraftSelectionPolicy::Phase;
+    if(value=="phase-probe")return DraftSelectionPolicy::PhaseProbe;
+    throw std::invalid_argument("invalid draft selection policy: "+std::string(value));
+}
+[[nodiscard]] inline const char* draft_selection_policy_name(DraftSelectionPolicy value) noexcept {
+    switch(value){
+        case DraftSelectionPolicy::Fixed:return "fixed";
+        case DraftSelectionPolicy::Acceptance:return "acceptance";
+        case DraftSelectionPolicy::Throughput:return "throughput";
+        case DraftSelectionPolicy::Phase:return "phase";
+        case DraftSelectionPolicy::PhaseProbe:return "phase-probe";
+    }
+    return "unknown";
+}
+
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
+    if(options.selection_interval==0 ||
+       (options.selection_policy!=DraftSelectionPolicy::Fixed &&
+        (options.backend!=SpeculativeBackend::DFlash || options.draft_tokens!=7 || options.adaptive_mtp)))
+        throw std::invalid_argument("adaptive proposer selection requires DFlash2-7, a positive interval and fixed native MTP4");
     switch (options.backend) {
     case SpeculativeBackend::None:
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {

@@ -307,6 +307,23 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
     artifact::Reader reader = image ? artifact::Reader(std::move(image))
                                    : artifact::Reader(options.artifact_path);
     const auto& identity = reader.identity();
+    if(options.speculative.selection_policy!=DraftSelectionPolicy::Fixed && identity.model_id!=qwen4_35b_a3b::Package::model_id)
+        throw std::invalid_argument("adaptive MTP4/DFlash2 selection is only qualified for the Qwen4 trial");
+    if ((options.qwen4_hcx_w16 || options.qwen4_df2_row_prefill || options.qwen4_df2_long_context) && identity.model_id != qwen4_35b_a3b::Package::model_id) {
+        throw std::invalid_argument("W16 hyper-connections require a registered Qwen4 artifact");
+    }
+    if (options.qwen4_mtp4_long_context && identity.model_id != qwen4_35b_a3b::Package::model_id) {
+        throw std::invalid_argument("Long-context MTP4 requires a registered Qwen4 artifact");
+    }
+    if (options.qwen4_mtp4_early_verify && identity.model_id != qwen4_35b_a3b::Package::model_id) {
+        throw std::invalid_argument("MTP4 early verification requires a registered Qwen4 artifact");
+    }
+    if(options.qwen4_short_dense_attention && identity.model_id!=qwen4_35b_a3b::Package::model_id)
+        throw std::invalid_argument("short dense attention requires a registered Qwen4 artifact");
+    if(options.qwen4_mtp4_draft_dense_attention && identity.model_id!=qwen4_35b_a3b::Package::model_id)
+        throw std::invalid_argument("MTP4 draft dense attention requires a registered Qwen4 artifact");
+    if(options.qwen4_mtp4_target_dense_attention && identity.model_id!=qwen4_35b_a3b::Package::model_id)
+        throw std::invalid_argument("MTP4 target dense attention requires a registered Qwen4 artifact");
     if (options.esp_projection &&
         (identity.model_id != Qwen3_6_27B::qwen3_8_model_id ||
          identity.weights_id != "quasar-nvfp4" || execution.primary().sm() != 70 ||
@@ -331,6 +348,11 @@ ConstructedTarget construct_target(const EngineOptions& options, ExecutionContex
     if (identity.model_id == Qwen3_6_35BA3B::model_id) {
         return construct_registered<Qwen3_6_35BA3B, LoadedQwen3_6_35BA3B, Qwen3_6_35BA3BInstance>(
             options, execution, reader, load_start, Qwen3_6_35BA3B::target_key);
+    }
+    if(identity.model_id==qwen4_35b_a3b::Package::model_id){
+        auto registered=qwen4_35b_a3b::construct(options,execution,reader);
+        return {.active=ActiveTarget(std::move(registered.instance)),.load=std::move(registered.load),
+                .sampling_defaults=registered.sampling_defaults};
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");

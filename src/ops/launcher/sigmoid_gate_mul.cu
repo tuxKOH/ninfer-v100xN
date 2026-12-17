@@ -4,6 +4,7 @@
 #include "ops/launcher/sigmoid_gate_mul.h"
 
 #include "ops/common/math.h"
+#include "ops/common/a16.cuh"
 #include "ops/kernel/sigmoid_gate_mul.cuh"
 #include "core/device.h" // CUDA_CHECK
 
@@ -11,6 +12,15 @@
 #include <cstdint>
 
 namespace ninfer::ops::detail {
+
+namespace {
+__global__ void sigmoid_half(const __half* gate,__half* output,std::int64_t count){
+    for(auto at=static_cast<std::int64_t>(blockIdx.x)*256+threadIdx.x;at<count;at+=static_cast<std::int64_t>(gridDim.x)*256){
+        const double z=__half2float(gate[at]),value=__half2float(output[at]);
+        output[at]=__double2half(value/(1.+exp(-z)));
+    }
+}
+}
 
 void sigmoid_gate_mul_bf16x8_launch(const Tensor& gate, Tensor& x, int block, cudaStream_t stream) {
     const std::int64_t packs = x.numel() / 8;
@@ -23,6 +33,12 @@ void sigmoid_gate_mul_bf16x8_launch(const Tensor& gate, Tensor& x, int block, cu
 }
 
 void sigmoid_gate_mul_launch(const Tensor& gate, Tensor& x, cudaStream_t stream) {
+    if(x.dtype==DType::FP16){
+        const auto count=x.numel();
+        sigmoid_half<<<static_cast<unsigned>(std::min<std::int64_t>(4096,(count+255)/256)),256,0,stream>>>(
+            static_cast<const __half*>(gate.data),static_cast<__half*>(x.data),count);
+        CUDA_CHECK(cudaGetLastError());return;
+    }
     const std::int64_t n   = x.numel();
     constexpr int kBlock   = 256;
     constexpr int kMaxGrid = 4096;

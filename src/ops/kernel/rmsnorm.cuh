@@ -13,11 +13,53 @@
 
 namespace ninfer::ops {
 
+// The native FP16 normalization profile uses a fixed 128-thread reduction
+// and rounds the weighted result directly from FP64 to FP16.
+__device__ __forceinline__ double rmsnorm_fp16_inverse(double sum, int dimension, float eps) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x / 32;
+    for (int step = 16; step; step /= 2) sum += __shfl_down_sync(0xffffffffU, sum, step);
+    __shared__ double partial[4], inverse;
+    if (lane == 0) partial[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        sum = lane < 4 ? partial[lane] : 0.;
+        for (int step = 16; step; step /= 2) sum += __shfl_down_sync(0xffffffffU, sum, step);
+        if (lane == 0) inverse = 1. / sqrt(sum / dimension + static_cast<double>(eps));
+    }
+    __syncthreads();
+    return inverse;
+}
+
 enum class RmsEpilogue {
     Offset,
     Plain,
     Gated,
+    SigmoidGated,
 };
+
+// The native sigmoid gate consumes BF16 readouts from a persistent FP32
+// recurrence. Keep the short D128 contraction accurate before its single BF16
+// output boundary; one warp owns each independent value head.
+template<bool Fp16Image>
+__global__ void rmsnorm_sigmoid_d128(const __nv_bfloat16* x,const __nv_bfloat16* weight,
+    const __nv_bfloat16* gate,void* output,std::int64_t rows,float eps){
+    const int lane=threadIdx.x&31;
+    const auto row=static_cast<std::int64_t>(blockIdx.x)*4+threadIdx.x/32;
+    if(row>=rows)return;
+    double values[4],sum=0;
+    for(int i=0;i<4;++i){values[i]=__bfloat162float(x[row*128+lane+i*32]);sum+=values[i]*values[i];}
+    for(int delta=16;delta;delta/=2)sum+=__shfl_xor_sync(0xffffffffU,sum,delta);
+    const double inverse=1./sqrt(sum/128.+static_cast<double>(eps));
+    for(int i=0;i<4;++i){
+        const int d=lane+i*32;const auto at=row*128+d;
+        const double z=__bfloat162float(gate[at]);
+        const auto rounded=__float2bfloat16_rn(static_cast<float>(values[i]*inverse*
+            static_cast<double>(__bfloat162float(weight[d]))/(1.+exp(-z))));
+        if constexpr(Fp16Image)static_cast<__half*>(output)[at]=__float2half_rn(__bfloat162float(rounded));
+        else static_cast<__nv_bfloat16*>(output)[at]=rounded;
+    }
+}
 
 template <bool Fp16Image>
 using RmsOutput = std::conditional_t<Fp16Image, __half, __nv_bfloat16>;
@@ -40,6 +82,7 @@ __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weig
     if constexpr (Epilogue == RmsEpilogue::Offset) { weight += 1.0f; }
     float value = x * inv * weight;
     if constexpr (Epilogue == RmsEpilogue::Gated) { value *= silu(z); }
+    if constexpr (Epilogue == RmsEpilogue::SigmoidGated) { value *= sigmoid(z); }
     return value;
 }
 
@@ -85,7 +128,7 @@ __launch_bounds__(Block) __global__
             const float2 xf = __bfloat1622float2(values[k]);
             const float2 wf = __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
-            if constexpr (Epilogue == RmsEpilogue::Gated) {
+            if constexpr (Epilogue == RmsEpilogue::Gated || Epilogue == RmsEpilogue::SigmoidGated) {
                 zf = __bfloat1622float2(z[row_base + pair]);
             }
             out[row_base + pair] =
@@ -127,7 +170,7 @@ __launch_bounds__(Block) __global__
     const float2 w1 = __bfloat1622float2(weight[pair1]);
     float2 z0{0.0f, 0.0f};
     float2 z1{0.0f, 0.0f};
-    if constexpr (Epilogue == RmsEpilogue::Gated) {
+    if constexpr (Epilogue == RmsEpilogue::Gated || Epilogue == RmsEpilogue::SigmoidGated) {
         z0 = __bfloat1622float2(z[row_base + pair0]);
         z1 = __bfloat1622float2(z[row_base + pair1]);
     }
@@ -180,7 +223,7 @@ __launch_bounds__(Block) __global__
             const float2 xf = __bfloat1622float2(values[k]);
             const float2 wf = __bfloat1622float2(weight[pair]);
             float2 zf{0.0f, 0.0f};
-            if constexpr (Epilogue == RmsEpilogue::Gated) {
+            if constexpr (Epilogue == RmsEpilogue::Gated || Epilogue == RmsEpilogue::SigmoidGated) {
                 zf = __bfloat1622float2(z[row_base + pair]);
             }
             out[row_base + pair] =
@@ -223,7 +266,7 @@ __launch_bounds__(512) __global__
     const float2 w1 = __bfloat1622float2(weight[pair1]);
     float2 z0{0.0f, 0.0f};
     float2 z1{0.0f, 0.0f};
-    if constexpr (Epilogue == RmsEpilogue::Gated) {
+    if constexpr (Epilogue == RmsEpilogue::Gated || Epilogue == RmsEpilogue::SigmoidGated) {
         z0 = __bfloat1622float2(z[row_base + pair0]);
         z1 = __bfloat1622float2(z[row_base + pair1]);
     }
@@ -266,7 +309,7 @@ __launch_bounds__(256) __global__
         const float xv           = __bfloat162float(x[index]);
         const float wv           = __bfloat162float(weight[i]);
         float zv                 = 0.0f;
-        if constexpr (Epilogue == RmsEpilogue::Gated) { zv = __bfloat162float(z[index]); }
+        if constexpr (Epilogue == RmsEpilogue::Gated || Epilogue == RmsEpilogue::SigmoidGated) { zv = __bfloat162float(z[index]); }
         const auto rounded = __float2bfloat16_rn(rmsnorm_epilogue<Epilogue>(xv, inv, wv, zv));
         if constexpr (Fp16Image) {
             out[index] = __float2half_rn(__bfloat162float(rounded));

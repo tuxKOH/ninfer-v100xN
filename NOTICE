@@ -80,6 +80,51 @@ The QPN layout and MMA mapping originate in dnv2003/v100-skinny (MIT), as
 credited by that source. Its retained notice is in
 third_party/licenses/v100-skinny.txt.
 
+The Qwen4 native-row grouped MoE QPN dataflow in
+src/ops/sparse_moe/nvfp4_qpn.cuh adapts 1Cat-vLLM v1.6.0's
+csrc/sm70_turbomind/ops/skinny_moe_qpn_sm70.cu (Apache-2.0,
+Copyright contributors to the vLLM project), derived from dnv2003/v100-skinny
+(MIT; third_party/licenses/v100-skinny.txt). This implementation consumes
+NInfer's original parent codes/scales in lossless offline QPN order, uses
+intermediate tensor-parallel expert shards and FP32 parent multipliers, and retains FP64 nonlinear activation
+and output accumulation. Its short-K down/route/shared fusion follows the same
+source's grouped W2 reduction dataflow.
+
+The native Qwen4 T4/T5 W13 pipeline in src/ops/sparse_moe/nvfp4_fp16.cuh
+references 1Cat-vLLM v1.6.1's K16 operand scheduling. The Qwen4 short GDN
+recorder in src/ops/linear_attention/gated_delta_net/recurrent_native.cuh
+references the same release's csrc/sm70_turbomind/ops/gdn_verify_sm70.cu.
+NInfer retains its own QPN weight layout, accumulation order and state format.
+
+The experimental head-local Qwen4 MTP attention Op in
+src/ops/launcher/gqa_attention_dense_head_local.cu adapts 1Cat-vLLM
+v1.6.1's csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu (Apache-2.0,
+Copyright contributors to the vLLM project). It uses NInfer's native dense
+mirror of INT8 group-64 KV, implicit causal ownership and separate merge.
+
+The short-prompt W16 hyper-connection Ops in src/ops/launcher/gated_residual_w16.cu
+and src/ops/launcher/gated_residual_w16_tp2.cu
+adapts 1Cat-vLLM v1.6.1's csrc/sm70_turbomind/ops/hcx_sm70.cu (Apache-2.0,
+Copyright contributors to the vLLM project). NInfer preserves the original W8
+codes and scales, supplies its own model and scratch views, and normalizes the
+row-dependent reduction swizzle for request-stable arithmetic. The TP2 route
+combines adjacent original shards in a two-device domain and consumes
+materialized rank-local FP16 branch contributions.
+
+The experimental Qwen4 selected Page4 attention in
+src/ops/kernel/gqa_selected_page4_sm70.cuh adapts the register QK/softmax/PV
+mapping and K/V prefetch pipeline from 1Cat-vLLM v1.6.0's
+csrc/sm70_turbomind/ops/flashnext_prefill_sm70.cu (Apache-2.0, Copyright
+contributors to the vLLM project). NInfer adds deterministic logical-page
+union, original paged INT8 group-64 KV decoding, exact per-query masks,
+partial query groups and short-query split publication.
+
+The concurrent per-device CUDA Graph submission in src/core/decode_graph.cpp
+uses johnfink8/sfnx's CardPool in src/engine_common.cu as a design reference
+(MIT, Copyright 2026 John Fink). Three startup-owned host workers and the
+submitting thread enqueue immutable inputs and device-owned graphs together.
+The complete MIT notice is in third_party/licenses/sfnx.txt.
+
 The SM70 W8 DFlash2 projection work uses 1Cat's bit-preserving small-M packing
 design in docs/design/sm70_dflash_smallm.md and
 csrc/sm70_turbomind/ops/dflash2_fp16_m8_sm70.cu as references. It extends NInfer's

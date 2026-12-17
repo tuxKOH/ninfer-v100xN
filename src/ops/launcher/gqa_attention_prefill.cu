@@ -64,6 +64,15 @@ void gqa_kv_append_launch_for(const Tensor& k, const Tensor& v, const Tensor& po
     Tensor& cache_k   = cache.k_pages;
     Tensor& cache_v   = cache.v_pages;
     if (cache.dtype == DType::I8) {
+        if(k.dtype==DType::FP16){
+            const auto units=static_cast<std::int64_t>(tokens)*Geometry::KVHeads*4;
+            gqa_attention_prefill_fill_i8_kernel<Geometry,Metadata,__half><<<(units+7)/8,256,0,stream>>>(
+                static_cast<const __half*>(k.data),static_cast<const __half*>(v.data),static_cast<const int*>(positions.data),metadata,
+                static_cast<std::int8_t*>(cache.k_pages.data),static_cast<std::int8_t*>(cache.v_pages.data),
+                static_cast<__half*>(cache.k_scale_pages.data),static_cast<__half*>(cache.v_scale_pages.data),tokens);
+            CUDA_CHECK(cudaGetLastError());return;
+        }
+
         Tensor& cache_k_scale    = cache.k_scale_pages;
         Tensor& cache_v_scale    = cache.v_scale_pages;
         constexpr int kFillBlock = 256;

@@ -24,6 +24,7 @@ inline constexpr std::size_t kMaximumPromptMediaBytes = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes  = 1ULL << 30;
 inline constexpr std::size_t kDefaultMediaLiveBytes   = 2ULL << 30;
 inline constexpr std::uint32_t kMaximumVisionTokenBudget = 32768;
+inline constexpr std::uint32_t kMaximumQwen4VisionTokenBudget = 65536;
 
 enum class KvCacheStorage : std::uint8_t {
     BFloat16,
@@ -82,11 +83,22 @@ enum class VisionDevice : std::uint8_t {
     Cpu,
 };
 
+enum class DraftSelectionPolicy : std::uint8_t {
+    Fixed,
+    Acceptance,
+    Throughput,
+    Phase,
+    PhaseProbe,
+};
+
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
     bool adaptive_mtp = false;
+    // Qwen4 text TP4: retain native MTP4 and DFlash2-7 at one committed frontier.
+    DraftSelectionPolicy selection_policy = DraftSelectionPolicy::Fixed;
+    std::uint32_t selection_interval = 512;
 };
 
 struct LoadProgress {
@@ -170,8 +182,29 @@ struct EngineOptions {
     // QUASAR SM70 TP1/TP2/TP4 Text/None/MTP: NVFP4 FP32 epilogues and packed MTP W8.
     // On TP1 the optimized proposal head uses the first 65536 artifact shortlist rows.
     // TP2/TP4 DFlash keeps its native W8 drafter arithmetic.
+    // Qwen4 NVFP4 Text/None/MTP: experimental FP16 activations and FP32 compute.
     // Changes arithmetic; independent of the optional complete-history attention profile.
     bool volta_fast_decode             = false;
+    // Experimental Qwen4 TP4 or text TP2 W16 short attention. Eligible prompts use complete
+    // causal attention through position 2559 and sparse attention thereafter.
+    bool qwen4_short_dense_attention   = false;
+    // Experimental head-local full-history attention in the Qwen4 MTP drafter.
+    bool qwen4_mtp4_draft_dense_attention = false;
+    // Experimental head-local full-history attention in the Qwen4 MTP target verifier.
+    bool qwen4_mtp4_target_dense_attention = false;
+    // Experimental Qwen4 N8/K16 TP4 MTP4 verifier. Greedy requests with up
+    // to 2051 prompt tokens may omit the bonus row after four drafts and
+    // rerank native proposals using committed text when the round starts below position 2560.
+    bool qwen4_mtp4_early_verify       = false;
+    // Experimental short-prompt W16 HC on SM70 TP2/TP4 native MTP4.
+    // TP2 consumes materialized branch partials and admits text only.
+    bool qwen4_hcx_w16                 = false;
+    // TP4 text DFlash2 only. Row-sharded prefill can change logits.
+    bool qwen4_df2_row_prefill = false;
+    // Opt-in TP4/C1 fixed DF2: W16 after prefill and independent long-query plans.
+    bool qwen4_df2_long_context = false;
+    // Experimental long QSA schedule for greedy Qwen4 TP4 native MTP4.
+    bool qwen4_mtp4_long_context = false;
     std::shared_ptr<const EspProjection> esp_projection;
     RamKvOptions ram_kv;
     SpeculativeOptions speculative;
@@ -185,6 +218,9 @@ struct EngineOptions {
     // Aggregate merged visual tokens per prompt; startup Vision scratch and transient allocations
     // use min(max_context, vision_max_tokens), independent of the text context ceiling.
     std::uint32_t vision_max_tokens         = kMaximumVisionTokenBudget;
+    // Qwen4 encodes items sequentially. Bound one item's tower workspace separately
+    // from the aggregate prompt embeddings; no image is resized to satisfy this cap.
+    std::uint32_t qwen4_vision_max_item_tokens = kMaximumVisionTokenBudget;
     bool use_cuda_graph                    = true;
     LoadProgress load_progress;
     // Diagnostic callback on the executor thread after each decode round at max_concurrency.
@@ -482,6 +518,11 @@ struct SpeculativeStats {
     std::uint64_t accepted_tokens = 0;
     std::uint64_t fallback_steps  = 0;
     std::vector<std::uint64_t> accepted_per_position;
+    std::array<std::uint64_t,2> proposer_rounds{}; // MTP4, DFlash2-7
+    std::array<std::uint64_t,2> proposer_committed_tokens{};
+    std::array<double,2> proposer_wall_seconds{};
+    std::uint64_t proposer_switches = 0;
+    std::uint64_t selection_probe_rounds = 0;
 };
 
 enum class PrefixReusePath : std::uint8_t {

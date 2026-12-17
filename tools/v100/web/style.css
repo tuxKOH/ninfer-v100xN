@@ -46,6 +46,9 @@ a:not([href]) { color: var(--muted); opacity: .55; }
 .state { border-radius: 4px; background: #eef0ed; color: var(--muted); padding: 3px 8px; white-space: nowrap; }
 .state[data-running="true"] { background: var(--soft); color: var(--accent); }
 .actions { margin-left: auto; }
+.topbar nav { border: 0; padding: 0; gap: 6px; }
+.topbar nav button { padding: 5px 12px; border: 1px solid transparent; border-radius: 6px; }
+.topbar nav .selected { background: var(--soft); border-color: #c6dbcd; }
 
 main { max-width: 1344px; margin: auto; padding: 23px 24px 40px; }
 .profile { flex-wrap: wrap; margin-bottom: 18px; }

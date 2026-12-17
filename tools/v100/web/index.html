@@ -10,6 +10,10 @@
 <body>
   <header class="topbar">
     <div class="brand"><span class="mark" aria-hidden="true">N</span> NInfer <small>V100xN</small></div>
+    <nav id="models" aria-label="模型">
+      <button type="button" data-model="27b" class="selected" aria-current="true">27B</button>
+      <button type="button" data-model="35b">35B</button>
+    </nav>
     <div id="state" class="state">未启动</div>
     <div class="actions">
       <button id="start" class="primary">启动服务</button>
@@ -29,7 +33,7 @@
       <input id="import-file" type="file" accept=".json,application/json" hidden>
     </div>
     <div class="profile">
-      <label for="hardware-profiles">V100 硬件</label>
+      <label for="hardware-profiles" id="hardware-label">V100 硬件</label>
       <select id="hardware-profiles"></select>
       <button id="generate-profile">生成配置</button>
     </div>

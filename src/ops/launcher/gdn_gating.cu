@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cuda_fp16.h>
 
 namespace ninfer::ops::detail {
 
@@ -17,7 +18,16 @@ void gdn_gating_launch(const Tensor& a, const Tensor& b, const Tensor& A_log, co
     const int grid =
         static_cast<int>(std::max<std::int64_t>(1, div_up(n, static_cast<std::int64_t>(kBlock))));
 
-    if (a.dtype == DType::FP32) {
+    if(a.dtype==DType::FP16){
+        gdn_gating_kernel<<<grid,kBlock,0,stream>>>(static_cast<const __half*>(a.data),static_cast<const __half*>(b.data),
+            static_cast<const __nv_bfloat16*>(A_log.data),static_cast<const __nv_bfloat16*>(dt_bias.data),
+            static_cast<float*>(g.data),static_cast<float*>(beta.data),n,g.ne[0]);
+    } else if (A_log.dtype == DType::BF16) {
+        gdn_gating_kernel<<<grid, kBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(a.data), static_cast<const __nv_bfloat16*>(b.data),
+            static_cast<const __nv_bfloat16*>(A_log.data), static_cast<const __nv_bfloat16*>(dt_bias.data),
+            static_cast<float*>(g.data), static_cast<float*>(beta.data), n, g.ne[0]);
+    } else if (a.dtype == DType::FP32) {
         gdn_gating_kernel<<<grid, kBlock, 0, stream>>>(
             static_cast<const float*>(a.data), static_cast<const float*>(b.data),
             static_cast<const float*>(A_log.data), static_cast<const float*>(dt_bias.data),

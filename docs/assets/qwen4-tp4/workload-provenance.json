@@ -1,0 +1,165 @@
+{
+  "model": "Qwen4-35B-A3B",
+  "reasoning_effort": "off",
+  "thinking": false,
+  "template": "encoding_qwen4.py original Qwen4ChatEncoder, add_generation_prompt=True",
+  "tokenizer": "tiktoken.model",
+  "revision": "6e454d337cb5f46099fb75ec45828d99d3bd653c",
+  "background": [
+    "docs/maintainer/qwen3.6-27b-model.md",
+    "docs/maintainer/concurrent-inference-architecture.md",
+    "docs/maintainer/paged-kv-cache.md",
+    "docs/maintainer/storage-layouts.md",
+    "docs/maintainer/artifact-container.md",
+    "docs/maintainer/op-development.md",
+    "docs/maintainer/tensor-formats.md",
+    "docs/maintainer/qwen3.6-35b-a3b-model.md",
+    "docs/maintainer/qwen3.8-27b-artifact.md"
+  ],
+  "cases": [
+    {
+      "name": "code-chat",
+      "ids": "code-chat-2048.ids",
+      "input_tokens": 2048,
+      "origin": "code-chat-2048.ids",
+      "doc_tokens": 0,
+      "sha256": "9bf6f9951039d1ce729bfeeae941d286af24a6014ae8c0889481048798e0f0aa"
+    },
+    {
+      "name": "story",
+      "ids": "story-2048.ids",
+      "input_tokens": 2048,
+      "origin": "scenario_story_zh_scifi, adapted to the earlier three-chapter 900–1200-character brief",
+      "doc_tokens": 1855,
+      "sha256": "f9314afddc9c723335b93dfec10b697898aa2351632022893298b636aa2fad98"
+    },
+    {
+      "name": "translation",
+      "ids": "translation-2048.ids",
+      "input_tokens": 2048,
+      "origin": "scenario_translation_en_zh, six sections and glossary",
+      "doc_tokens": 1610,
+      "sha256": "4820c5ffb595f860a6de99d0eeff6aa00987aac33ca8977ab346c849eb46bdc2"
+    },
+    {
+      "name": "logic",
+      "ids": "logic-2048.ids",
+      "input_tokens": 2048,
+      "origin": "thinking_logic_grid, five slots and CHECK=4606",
+      "doc_tokens": 1588,
+      "sha256": "7e2d85ad9466c2906395cbd8eee8d83ac586b6bdbcb78eabf94eea191bea6960"
+    },
+    {
+      "name": "jsonl",
+      "ids": "jsonl-2048.ids",
+      "input_tokens": 2048,
+      "origin": "scenario_structured_jsonl, adapted to 32 records with explicit fields",
+      "doc_tokens": 1787,
+      "sha256": "ea1294295e6bc69be94af4019b5201692fe63ef5e03afbe556045f4529e37066"
+    },
+    {
+      "name": "math",
+      "ids": "math-2048.ids",
+      "input_tokens": 2048,
+      "origin": "long_decode_aime26_01, motion problem, m+n=277",
+      "doc_tokens": 1817,
+      "sha256": "1c7586711cb21a657f83c6e14eaaff676e7d8caaaab4c0fa919fa547d1b73724"
+    },
+    {
+      "name": "arithmetic",
+      "ids": "arithmetic-2048.ids",
+      "input_tokens": 2048,
+      "origin": "new, 12 short arithmetic problems in Chinese",
+      "doc_tokens": 1584,
+      "sha256": "2f3cebd0d5059c462829511ac534461f9c8d96e0bee4c3351322dcb288d476ce"
+    },
+    {
+      "name": "multilingual",
+      "ids": "multilingual-2048.ids",
+      "input_tokens": 2048,
+      "origin": "expanded from tools/tp2/parity.cpp multilingual, five languages and dialogues",
+      "doc_tokens": 1876,
+      "sha256": "c46a7820085e71f6cab52e23f171cec1c90f1f05aa32564a06a3d4c9a52c4262"
+    },
+    {
+      "name": "mixed",
+      "ids": "mixed-2048.ids",
+      "input_tokens": 2048,
+      "origin": "Original Chinese feature story, then Python tool, synthetic daily ferry records",
+      "doc_tokens": 0,
+      "sha256": "cd3335a0769dcadc334b43bef2a6f232bbc2c44dd711bd320d7305ae6dfee7fd"
+    },
+    {
+      "name": "code-chat",
+      "ids": "code-chat-85000.ids",
+      "input_tokens": 85000,
+      "origin": "code-chat-85000.ids",
+      "doc_tokens": 0,
+      "sha256": "1c86062c14b548cd6ae406b62623a65f55d8e4ae570cfba9cc4f3bf72a7ae95f"
+    },
+    {
+      "name": "story",
+      "ids": "story-85000.ids",
+      "input_tokens": 85000,
+      "origin": "scenario_story_zh_scifi, adapted to the earlier three-chapter 900–1200-character brief",
+      "doc_tokens": 84807,
+      "sha256": "70e946c4921d3422f139bc0408344051606cb125cd02be02a1158df4f85962e7"
+    },
+    {
+      "name": "translation",
+      "ids": "translation-85000.ids",
+      "input_tokens": 85000,
+      "origin": "scenario_translation_en_zh, six sections and glossary",
+      "doc_tokens": 84562,
+      "sha256": "b68a4aefb6292c32ec677ef4e255b3cfa8ea8680879396a4933e8af1fb5707e6"
+    },
+    {
+      "name": "logic",
+      "ids": "logic-85000.ids",
+      "input_tokens": 85000,
+      "origin": "thinking_logic_grid, five slots and CHECK=4606",
+      "doc_tokens": 84540,
+      "sha256": "1a9e9fea3c887839dd129d2a27ac43c21e9b989634329a50711540f0f3e3b811"
+    },
+    {
+      "name": "jsonl",
+      "ids": "jsonl-85000.ids",
+      "input_tokens": 85000,
+      "origin": "scenario_structured_jsonl, adapted to 32 records with explicit fields",
+      "doc_tokens": 84739,
+      "sha256": "67f81d2ba17dd8435f5404d8f65ecf93c65f3733dc8794a842395b4d91e97861"
+    },
+    {
+      "name": "math",
+      "ids": "math-85000.ids",
+      "input_tokens": 85000,
+      "origin": "long_decode_aime26_01, motion problem, m+n=277",
+      "doc_tokens": 84769,
+      "sha256": "ad37277d7f94441f246073c46c23579339ba177bf131d89678c73ec6f568c1c3"
+    },
+    {
+      "name": "arithmetic",
+      "ids": "arithmetic-85000.ids",
+      "input_tokens": 85000,
+      "origin": "new, 12 short arithmetic problems in Chinese",
+      "doc_tokens": 84536,
+      "sha256": "453e04207b072fb6a4b9e06da97c02ba6522ce219838df4794a096681d6aa25d"
+    },
+    {
+      "name": "multilingual",
+      "ids": "multilingual-85000.ids",
+      "input_tokens": 85000,
+      "origin": "expanded from tools/tp2/parity.cpp multilingual, five languages and dialogues",
+      "doc_tokens": 84828,
+      "sha256": "8e3a60af9eaa6227f9de4c215f85380e718ea1c342cc47964b8fdf03d59339aa"
+    },
+    {
+      "name": "mixed",
+      "ids": "mixed-85000.ids",
+      "input_tokens": 85000,
+      "origin": "Original Chinese feature story, then Python tool, synthetic daily ferry records",
+      "doc_tokens": 0,
+      "sha256": "882caf19801ad1de52095ec1eadc636cecd8db4aafa50e714edb2dd5c975b3af"
+    }
+  ]
+}

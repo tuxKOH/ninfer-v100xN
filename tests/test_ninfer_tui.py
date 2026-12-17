@@ -15,7 +15,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.v100.ninfer_tui import Launcher, Server, Settings, main
+from tools.v100.launcher_command import QWEN4_FC32, QWEN4_N8K16, QWEN4_W8, QWEN4_W16
+from tools.v100.launcher_command import qwen4_defaults, qwen4_df2_configuration
+from tools.v100.ninfer_tui import Launcher, Server, Settings, default_settings, main, model_settings_path
 
 
 class LaunchContract(unittest.TestCase):
@@ -161,6 +163,339 @@ class LaunchContract(unittest.TestCase):
         self.assertIn('--volta-fast-decode', output.getvalue())
         self.assertNotIn('--vision ', output.getvalue())
         self.assertNotIn('--top-p', output.getvalue())
+
+    def test_qwen4_native_and_tp4_mtp4_command_admission(self):
+        settings, _ = default_settings(Path(sys.executable), '35b')
+        settings.apply_profile('native')
+        settings.binary = sys.executable
+        settings.artifact = str(self.artifact)
+
+        def write_identity(weights, model='qwen4-35b-a3b'):
+            directory = json.dumps({'identity': {'model_id': model, 'weights_id': weights}}).encode()
+            self.artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
+
+        write_identity('nvfp4')
+        settings.context, settings.chunk = 372000, 7680
+        settings.vision = True
+        settings.validate()
+        native = settings.command()
+        self.assertIn('--vision', native)
+        self.assertNotIn('--no-prefix-reuse', native)
+        self.assertNotIn('--prefix-cache-tokens', native)
+        self.assertFalse(any(arg.startswith('--qwen4-') for arg in native))
+        write_identity(QWEN4_FC32)
+        settings.apply_profile('tp4-mtp4')
+        self.assertTrue(settings.fast_decode)
+        self.assertFalse(settings.greedy)
+        settings.validate()
+        tp4 = settings.command()
+        for flag in ('--qwen4-short-dense-attention', '--qwen4-hcx-w16', '--qwen4-mtp4-draft-dense-attention',
+                     '--qwen4-mtp4-early-verify'):
+            self.assertIn(flag, tp4)
+        self.assertNotIn('--qwen4-mtp4-long-context', tp4)
+        self.assertEqual(tp4[tp4.index('--tp') + 1], '4')
+        self.assertEqual(tp4[tp4.index('--draft-tokens') + 1], '4')
+        settings.pp, settings.devices = 2, '0,1,2,3,4,5,6,7'
+        with self.assertRaisesRegex(ValueError, 'PP1'):
+            settings.validate()
+        settings.pp, settings.devices = 1, '0,1,2,3'
+        for name in ('max_concurrency', 'esp_strength_percent'):
+            original = getattr(settings, name)
+            setattr(settings, name, 2 if type(original) is int else True)
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'PP1'):
+                settings.validate()
+            setattr(settings, name, original)
+        settings.ram_kv = True
+        with self.assertRaisesRegex(ValueError, 'RAM-KV requires TP2'):
+            settings.validate()
+        settings.ram_kv = False
+        write_identity('nvfp4', model='qwen3.8-27b')
+        with self.assertRaisesRegex(ValueError, 'requires a registered Qwen4'):
+            settings.validate()
+
+    def test_qwen4_tp2_w8_ram_kv_command(self):
+        settings, _ = default_settings(Path(sys.executable), '35b')
+        settings.apply_profile('native')
+        settings.artifact = str(self.artifact)
+        settings.context, settings.chunk = 1048576, 8192
+        settings.fast_decode, settings.ram_kv = True, True
+        settings.ram_window = 131072
+        for weights in (QWEN4_W8, QWEN4_N8K16):
+            directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b',
+                                                  'weights_id': weights}}).encode()
+            self.artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
+            settings.validate()
+            command = settings.command()
+            for flag, expected in (('--tp', '2'), ('--max-context', '1048576'),
+                                   ('--ram-kv-window', '131072'), ('--draft-tokens', '4')):
+                self.assertEqual(command[command.index(flag) + 1], expected)
+            self.assertIn('--volta-fast-decode', command)
+            self.assertIn('--no-prefix-reuse', command)
+            self.assertNotIn('--kv-capacity', command)
+        settings.vision = True
+        settings.vision_device = 'cpu'
+        settings.validate()
+        command = settings.command()
+        self.assertEqual(command[command.index('--vision-device') + 1], 'cpu')
+        self.assertIn('--no-prefix-reuse', command)
+        settings.vision_device = 'gpu'
+        with self.assertRaisesRegex(ValueError, 'RAM-KV requires TP2'):
+            settings.validate()
+        settings.vision = False
+        settings.ram_window = 8192
+        with self.assertRaisesRegex(ValueError, 'RAM-KV window'):
+            settings.validate()
+        settings.ram_window = 131072
+        settings.fast_decode = False
+        with self.assertRaisesRegex(ValueError, 'W8 requires TP2/TP4 Fast Decode'):
+            settings.validate()
+
+    def test_qwen4_tp2_w16_profile(self):
+        settings, _ = default_settings(Path(sys.executable), '35b')
+        directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b',
+                                              'weights_id': QWEN4_W16}}).encode()
+        self.artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
+        settings.artifact = str(self.artifact)
+        settings.context, settings.chunk = 262144, 8192
+        settings.ram_kv, settings.ram_window = True, 131072
+        settings.apply_profile('tp2-mtp4')
+        settings.validate()
+        command = settings.command()
+        self.assertEqual(command[command.index('--tp') + 1], '2')
+        self.assertEqual(command[command.index('--draft-tokens') + 1], '4')
+        self.assertIn('--qwen4-hcx-w16', command)
+        self.assertNotIn('--qwen4-short-dense-attention', command)
+        self.assertNotIn('--qwen4-mtp4-early-verify', command)
+        settings.vision = True
+        with self.assertRaisesRegex(ValueError, 'TP2 W16 MTP4 requires'):
+            settings.validate()
+
+    def test_qwen4_df2_preset_adaptive_and_companion_admission(self):
+        settings, _ = default_settings(Path(sys.executable), '35b')
+        settings.binary, settings.artifact = sys.executable, str(self.artifact)
+        settings.vision, settings.ram_kv = True, True
+        settings.apply_profile('tp4-mtp4')
+        settings.apply_profile('tp4-dflash7')
+        self.assertEqual((settings.backend, settings.drafts, settings.draft_selection,
+                          settings.draft_selection_interval), ('dflash', 7, 'fixed', 512))
+        self.assertFalse(settings.vision or settings.ram_kv)
+        self.assertTrue(settings.greedy)
+        objects = [dict(name='dflash2/config.json', kind='resource', encoding='raw-bytes-v1')]
+        shapes = {'fc/weight': [2048, 10240],
+                  'candidate_selector/hidden_projection/weight': [256, 2048],
+                  'candidate_selector/predecessor_codebook': [248320, 256],
+                  'candidate_selector/successor_codebook': [248320, 256]}
+        shapes.update({f'fixture/{i}': [1] for i in range(77)})
+        objects.extend(dict(name='dflash2/' + name, kind='tensor', shape=shape,
+                            format='BF16', layout='contiguous-le-v1') for name, shape in shapes.items())
+
+        def write(weights=QWEN4_W16, entries=objects):
+            directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b', 'weights_id': weights},
+                                    'objects': entries}).encode()
+            self.artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
+
+        write()
+        settings.validate()
+        for policy in ('fixed', 'acceptance', 'throughput'):
+            settings.draft_selection, settings.draft_selection_interval = policy, 256
+            settings.qwen4_short_dense_attention = False
+            settings.qwen4_df2_long_context = False
+            settings.validate()
+            command = settings.command()
+            self.assertEqual(command[command.index('--draft-selection') + 1], policy)
+            self.assertEqual(command[command.index('--draft-selection-interval') + 1], '256')
+            self.assertIn('--qwen4-hcx-w16', command)
+            self.assertIn('--greedy', command)
+            self.assertIn('--lm-head-draft', command)
+            self.assertFalse(any(flag.startswith(('--qwen4-mtp4-', '--qwen4-short-')) for flag in command))
+        saved = Path(self.directory.name) / 'df2.json'
+        settings.save(saved)
+        settings.apply_profile('native')
+        self.assertEqual((settings.backend, settings.drafts, settings.draft_selection), ('mtp', 4, 'fixed'))
+        settings.load(saved)
+        self.assertEqual(settings.draft_selection, 'throughput')
+        for key, invalid in (('greedy', False), ('vision', True), ('ram_kv', True),
+                             ('drafts', 4), ('tp', 2), ('draft_selection_interval', 0),
+                             ('draft_selection', 'invalid'), ('presence_penalty', '1'),
+                             ('frequency_penalty', '-1')):
+            original = getattr(settings, key)
+            setattr(settings, key, invalid)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                settings.validate()
+            setattr(settings, key, original)
+        write(entries=objects[:-1])
+        with self.assertRaisesRegex(ValueError, 'BF16 companion'):
+            settings.validate()
+        write(entries=[obj | {'format': 'FP16'} if obj.get('kind') == 'tensor' else obj for obj in objects])
+        with self.assertRaisesRegex(ValueError, 'BF16 companion'):
+            settings.validate()
+        write(weights=QWEN4_FC32)
+        with self.assertRaisesRegex(ValueError, 'requires W16'):
+            settings.validate()
+        # The optional embedded companion must not force native MTP users onto DF2.
+        write()
+        settings.apply_profile('tp4-mtp4')
+        for drafts in range(1, 6):
+            settings.qwen4_profile, settings.drafts = 'native', drafts
+            settings.validate()
+            self.assertNotIn('--draft-selection', settings.command())
+
+    def test_adaptive_selection_rejects_27b_and_plain_mtp(self):
+        self.settings.draft_selection = 'throughput'
+        with self.assertRaisesRegex(ValueError, 'Qwen4 DFlash2-7'):
+            self.settings.validate()
+
+    def test_qwen4_fp8_companion_and_eight_lane_profiles(self):
+        settings, _ = default_settings(Path(sys.executable), '35b')
+        settings.binary, settings.artifact = sys.executable, str(self.artifact)
+        settings.context, settings.kv_capacity = 1048576, '1048576'
+        settings.vision, settings.ram_kv, settings.presence_penalty = True, True, '1'
+
+        def write_companion(full, bad_layout=False, missing_projection=False):
+            objects = [dict(id='dflash2/config.json', kind='resource', encoding='raw-bytes-v1')]
+
+            def tensor(name, shape, fp8=False):
+                objects.append(dict(id='dflash2/' + name, kind='tensor', shape=shape,
+                                    format='FP8_E4M3FN_ROW_BF16S' if fp8 else 'BF16',
+                                    layout='volta-qpn-n32-k128-v1' if fp8 and not bad_layout else 'contiguous-le-v1'))
+
+            tensor('fc/weight', [2048, 10240], full)
+            tensor('hidden_norm/weight', [2048])
+            tensor('norm/weight', [2048])
+            tensor('candidate_selector/hidden_projection/weight', [256, 2048])
+            for name in ('predecessor', 'successor'):
+                tensor('candidate_selector/' + name + '_codebook', [248320, 256])
+            for i in range(5):
+                root = f'layers/{i}/'
+                for key in ('input_layernorm', 'post_attention_layernorm'):
+                    tensor(root + key + '/weight', [2048])
+                for key in ('q', 'k'):
+                    tensor(root + 'self_attn/' + key + '_norm/weight', [128])
+                for key in ('q', 'k', 'v', 'o'):
+                    tensor(root + 'self_attn/' + key + '_proj/weight', [2048 if key in ('q', 'o') else 256, 2048], True)
+                for key in ('gate', 'up', 'down'):
+                    tensor(root + 'mlp/' + key + '_proj/weight', [2048, 6144] if key == 'down' else [6144, 2048], full)
+                for key in ('attention_conv', 'mlp_conv'):
+                    tensor(root + key + '/base_kernel', [2, 2, 2048])
+                    tensor(root + key + '/kernel_projection/weight', [512, 2048], full and not missing_projection)
+            directory = json.dumps({'identity': {'model_id': 'qwen4-35b-a3b', 'weights_id': QWEN4_W16},
+                                    'objects': objects}).encode()
+            self.artifact.write_bytes(struct.pack('<8sQ', b'NINFER\0\3', len(directory)) + bytes(16) + directory)
+
+        write_companion(True)
+        for profile, selection, lanes in (('tp4-dflash7-c8', 'fixed', 8), ('tp4-adaptive-c8', 'throughput', 8),
+                                          ('tp4-adaptive', 'throughput', 1), ('tp4-dflash7', 'fixed', 1)):
+            with self.subTest(profile=profile):
+                settings.apply_profile(profile)
+                settings.validate()
+                command = settings.command()
+                self.assertEqual(settings.artifact, str(self.artifact))
+                for key, value in (('--spec', 'dflash'), ('--draft-tokens', '7'), ('--draft-selection', selection),
+                                   ('--draft-selection-interval', '512'), ('--max-concurrency', str(lanes)),
+                                   ('--prefill-chunk', '2048' if lanes == 8 else '4096'),
+                                   ('--max-context', '4096' if lanes == 8 else '262144'),
+                                   ('--kv-capacity', '4096' if lanes == 8 else '262144')):
+                    self.assertEqual(command[command.index(key) + 1], value)
+                self.assertIn('--no-prefix-reuse', command)
+                self.assertIn('--greedy', command)
+                self.assertEqual('--qwen4-df2-row-prefill' in command, lanes == 8 or selection == 'fixed')
+                self.assertEqual('--qwen4-short-dense-attention' in command, selection == 'fixed')
+                self.assertFalse(any(arg.startswith('--qwen4-mtp4') for arg in command))
+        settings.apply_profile('tp4-dflash7')
+        self.assertTrue(settings.qwen4_df2_long_context)
+        settings.qwen4_df2_long_context = False
+        self.assertNotIn('--qwen4-df2-long-context', settings.command())
+        settings.qwen4_df2_long_context = True
+        settings.validate()
+        self.assertIn('--qwen4-df2-long-context', settings.command())
+        for name, value in (('max_concurrency', 8), ('draft_selection', 'throughput'), ('tp', 2),
+                            ('fast_decode', False), ('vision', True), ('ram_kv', True)):
+            with self.subTest(long_df2=name), patch.object(settings, name, value), self.assertRaises(ValueError):
+                settings.validate()
+        settings.apply_profile('tp4-adaptive')
+        self.assertFalse(settings.qwen4_df2_long_context)
+        self.assertNotIn('--qwen4-df2-long-context', settings.command())
+        write_companion(False)
+        settings.validate()
+        for invalid in ({'bad_layout': True}, {'missing_projection': True}):
+            write_companion(True, **invalid)
+            with self.assertRaisesRegex(ValueError, 'companion'):
+                settings.validate()
+        write_companion(True)
+        settings.apply_profile('tp4-adaptive-c8')
+        for name, value in (('max_concurrency', 9), ('max_concurrency', 0), ('vision', True), ('ram_kv', True),
+                            ('qwen4_short_dense_attention', True), ('chunk', 256), ('draft_selection_interval', 2**31)):
+            with self.subTest(name=name), patch.object(settings, name, value), self.assertRaises(ValueError):
+                settings.validate()
+        settings.apply_profile('tp4-mtp4')
+        settings.max_concurrency = 8
+        settings.validate()
+        self.assertNotIn('--qwen4-df2-row-prefill', settings.command())
+        settings.apply_profile('tp2-mtp4')
+        settings.max_concurrency = 2
+        with self.assertRaisesRegex(ValueError, 'TP4 text'):
+            settings.validate()
+
+    def test_webui_df2_preset_uses_same_command_contract(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools/v100'))
+        self.addCleanup(sys.path.pop, 0)
+        import ninfer_web as web
+        defaults = web.DEFAULTS | qwen4_defaults(Path(self.directory.name))
+        from types import SimpleNamespace
+        app = SimpleNamespace(defaults={'35b': defaults})
+        result = web.Handler.action(None, app, '/api/generate',
+                                    {'model_profile': '35b', 'profile': 'tp4-dflash7'})
+        settings = web.normalize(result['settings'], defaults)
+        for key, value in qwen4_df2_configuration().items():
+            self.assertEqual(settings[key], value)
+        settings['draft_selection'], settings['draft_selection_interval'] = 'throughput', 256
+        from tools.v100.launcher_command import build_command
+        command = build_command(Path(self.directory.name), settings, self.artifact, {})
+        self.assertEqual(command[command.index('--draft-selection') + 1], 'throughput')
+        self.assertIn('--qwen4-hcx-w16', command)
+        self.assertNotIn('--qwen4-mtp4-early-verify', command)
+        for values in ({'draft_selection': 'unknown'}, {'draft_selection_interval': 0},
+                       {'draft_selection_interval': '512'}, {'qwen4_df2_row_prefill': 'false'}, {'qwen4_df2_long_context': 'true'}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                web.normalize(settings | values, defaults)
+        for profile in ('tp4-dflash7-c8', 'tp4-adaptive-c8', 'tp4-adaptive', 'tp4-mtp4'):
+            result = web.Handler.action(None, app, '/api/generate',
+                                        {'model_profile': '35b', 'profile': profile, 'settings': settings})
+            settings = web.normalize(result['settings'], defaults)
+            command = build_command(Path(self.directory.name), settings, self.artifact, {})
+            self.assertEqual(settings['max_concurrency'], 8 if profile.endswith('-c8') else 1)
+            self.assertEqual('--qwen4-df2-row-prefill' in command, profile.endswith('-c8'))
+            self.assertEqual('--qwen4-short-dense-attention' in command, profile in ('tp4-mtp4', 'tp4-dflash7-c8'))
+            self.assertEqual('throughput' in command, 'adaptive' in profile)
+        with self.assertRaises(ValueError):
+            web.normalize({'qwen4_df2_row_prefill': True}, web.DEFAULTS)
+
+    def test_model_switch_keeps_settings_and_secrets_independent(self):
+        preferences = Path(self.directory.name) / 'tui.json'
+        # Old TUI preferences had no family key.
+        preferences.write_text(json.dumps({'artifact': self.settings.artifact, 'context': 98304}))
+        self.assertTrue(self.settings.load(preferences))
+        self.settings.api_key = '27b secret'
+        qwen4, profile = default_settings(Path(sys.executable), '35b')
+        launcher = Launcher(self.settings, 'custom', preferences, {'35b': (qwen4, profile)})
+        launcher.switch_model('35b')
+        self.assertEqual(launcher.settings.context, 262144)
+        self.assertEqual(launcher.settings.api_key, '')
+        self.assertNotIn('pp', [key for key, _, _ in launcher.visible_fields])
+        launcher.settings.context = 262144
+        launcher.settings.api_key = '35b secret'
+        launcher.switch_model('27b')
+        self.assertEqual(launcher.settings.context, 98304)
+        self.assertEqual(launcher.settings.api_key, '27b secret')
+        self.assertIn('pp', [key for key, _, _ in launcher.visible_fields])
+        launcher.switch_model('35b')
+        self.assertEqual(launcher.settings.context, 262144)
+        self.assertEqual(launcher.settings.api_key, '35b secret')
+        qwen4_path = model_settings_path(preferences, '35b')
+        self.assertEqual(json.loads(qwen4_path.read_text())['context'], 262144)
+        self.assertNotIn('35b secret', qwen4_path.read_text())
+        self.assertEqual(json.loads(preferences.read_text())['context'], 98304)
+        self.assertNotIn('27b secret', preferences.read_text())
 
     def test_sampling_and_service_options(self):
         self.settings.api_key = 'local secret'
@@ -372,8 +707,13 @@ class LaunchContract(unittest.TestCase):
                         break
             self.assertIn(text, captured, captured.decode(errors='replace'))
         expect(b'NInfer V100')
+        os.write(master, b'fj\n')
+        expect(b'TP4 W16 / DF2-7')
+        os.write(master, b'f\n')
+        expect(b'Profile: custom')
         os.write(master, b's')
         expect(b'listening on http')
+        os.write(master, b'fj\n')
         os.write(master, b'v')
         expect(b'Last prefix cache: 80.0%')
         expect(b'Decode: 50.0 tok/s')

@@ -1,6 +1,8 @@
 #include "ninfer/ops/rmsnorm.h"
+#include "ops/a16_host.h"
 #include "ops/norm_test_common.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -70,6 +72,59 @@ int run_case(const char* label, const Shape& shape, bool unit_offset, std::uint3
     return failures;
 }
 
+int run_four_streams() {
+    constexpr int dimension = 2048, streams = 4, tokens = 5;
+    constexpr std::size_t count = dimension * streams * tokens;
+    std::array<std::vector<float>, streams> gains;
+    std::array<DeviceInput, streams> gain_inputs;
+    std::array<Tensor, streams> weights;
+    for (int stream = 0; stream < streams; ++stream) {
+        gains[stream].resize(dimension);
+        fill_uniform(gains[stream], 20261 + stream, -.5F, .5F);
+        round_to_bf16(gains[stream]);
+        gain_inputs[stream] = make_input(gains[stream], false);
+        weights[stream] = Tensor(gain_inputs[stream].data, DType::BF16, {dimension});
+    }
+    DeviceBuffer input(count * sizeof(std::uint16_t));
+    GuardedDeviceBuffer output(input.bytes);
+    Tensor source(input.p, DType::FP16, {dimension, streams, tokens});
+    Tensor destination(output.data(), DType::FP16, {dimension, streams, tokens});
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t replay;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "four-stream RMSNorm stream");
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "four-stream RMSNorm capture");
+    ops::rmsnorm_four_streams(source, weights, kEps, destination, stream);
+    cuda_check(cudaStreamEndCapture(stream, &graph), "four-stream RMSNorm end capture");
+    cuda_check(cudaGraphInstantiate(&replay, graph, 0), "four-stream RMSNorm instantiate");
+    int failures = 0;
+    std::vector<float> values(count);
+    std::vector<std::uint16_t> words(count);
+    for (unsigned seed : {1421U, 1422U}) {
+        fill_uniform(values, seed, -4.F, 4.F);
+        round_to_a16(values, true);
+        for (std::size_t i = 0; i < count; ++i) words[i] = a16_bits(values[i], true);
+        cuda_check(cudaMemcpyAsync(input.p, words.data(), input.bytes, cudaMemcpyHostToDevice, stream),
+                   "four-stream RMSNorm input");
+        cuda_check(cudaGraphLaunch(replay, stream), "four-stream RMSNorm replay");
+        cuda_synchronize(stream);
+        const auto actual = from_device_a16(output.data(), count, true);
+        for (int row = 0; row < streams * tokens; ++row) {
+            const auto first = row * dimension;
+            const std::vector<float> x(values.begin() + first, values.begin() + first + dimension);
+            const std::vector<double> y(actual.begin() + first, actual.begin() + first + dimension);
+            failures += verify_reduction("four-stream RMSNorm FP64", y,
+                rmsnorm_oracle(x, gains[row % streams], {dimension, 1}, true),
+                {.0004, .00001, .0006});
+        }
+    }
+    failures += output.verify_guards("four-stream RMSNorm output");
+    cuda_check(cudaGraphExecDestroy(replay), "four-stream RMSNorm destroy replay");
+    cuda_check(cudaGraphDestroy(graph), "four-stream RMSNorm destroy graph");
+    cuda_check(cudaStreamDestroy(stream), "four-stream RMSNorm destroy stream");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -92,6 +147,7 @@ int main() {
     failures += run_case("rmsnorm offset unaligned [128,32]", {128, 32}, true, 1301U, 4.0F, true);
     failures += run_case("rmsnorm plain unaligned [128,8]", {128, 8}, false, 1302U, 4.0F, true);
     failures += run_case("rmsnorm plain near-zero [128,32]", {128, 32}, false, 1303U, 1.0e-5F);
+    failures += run_four_streams();
     std::cout << (failures ? "FAIL" : "OK") << " rmsnorm\n";
     return failures ? 1 : 0;
 }

@@ -37,6 +37,14 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
     return result;
 }
 
+std::vector<std::uint16_t> weight_words(const std::vector<float>& logical,int channels,bool native){
+    auto words=bf16_bits(logical);
+    if(!native)return words;
+    std::vector<std::uint16_t> result(words.size());
+    for(int c=0;c<channels;++c)for(int j=0;j<4;++j)result[c*4+j]=words[j*channels+c];
+    return result;
+}
+
 std::vector<float> make_values(std::size_t count, std::uint32_t seed, float low, float high) {
     std::vector<float> values(count);
     fill_uniform(values, seed, low, high);
@@ -160,12 +168,12 @@ const char* call_name(StateCall call) {
     return "unknown";
 }
 
-int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t seed) {
+int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t seed, bool native_layout=false) {
     const LogicalInput input       = make_input(C, T, seed);
     const std::vector<float> state = make_state(C, seed + 2U);
     const OracleResult oracle      = causal_conv_oracle(input.x, input.weight, state, C, T, false);
     const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
-    const std::vector<std::uint16_t> weight_bits = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> weight_bits = weight_words(input.weight,C,native_layout);
     const std::vector<std::uint16_t> state_bits  = bf16_bits(state);
     const std::vector<std::uint16_t> final_bits  = bf16_bits(oracle.final_state);
 
@@ -185,7 +193,7 @@ int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t 
     output.fill(kOutputPoison);
 
     Tensor tx(x.data(), DType::BF16, {C, T});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), DType::BF16, native_layout?std::initializer_list<std::int32_t>{4,C}:std::initializer_list<std::int32_t>{C,4});
     Tensor ts_in(state_in.data(), DType::BF16, {C, 3});
     Tensor ts_out(state_out == nullptr ? state_in.data() : state_out->data(), DType::BF16, {C, 3});
     Tensor tout(output.data(), DType::BF16, {C, T});
@@ -225,7 +233,7 @@ int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t 
 // 0. The Op sees two valid disjoint [C,3] tensors; checking their common backing allocation also
 // proves that every surrounding state slot remains untouched.
 int continuation_slot_case(std::int32_t C, std::int32_t T, std::int32_t slots,
-                           std::int32_t read_slot, std::uint32_t seed) {
+                           std::int32_t read_slot, std::uint32_t seed, bool native_layout=false) {
     const LogicalInput input        = make_input(C, T, seed);
     const std::size_t slot_elements = static_cast<std::size_t>(C) * 3U;
     std::vector<float> states(slot_elements * static_cast<std::size_t>(slots));
@@ -244,7 +252,7 @@ int continuation_slot_case(std::int32_t C, std::int32_t T, std::int32_t slots,
     std::copy(oracle.final_state.begin(), oracle.final_state.end(), expected_states.begin());
 
     const std::vector<std::uint16_t> x_bits        = bf16_bits(input.x);
-    const std::vector<std::uint16_t> weight_bits   = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> weight_bits   = weight_words(input.weight,C,native_layout);
     const std::vector<std::uint16_t> state_bits    = bf16_bits(states);
     const std::vector<std::uint16_t> expected_bits = bf16_bits(expected_states);
 
@@ -261,7 +269,7 @@ int continuation_slot_case(std::int32_t C, std::int32_t T, std::int32_t slots,
         static_cast<std::uint8_t*>(state.data()) +
         static_cast<std::size_t>(read_slot) * slot_elements * sizeof(std::uint16_t);
     Tensor tx(x.data(), DType::BF16, {C, T});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), DType::BF16, native_layout?std::initializer_list<std::int32_t>{4,C}:std::initializer_list<std::int32_t>{C,4});
     Tensor ts_in(selected_device, DType::BF16, {C, 3});
     Tensor ts_out(state.data(), DType::BF16, {C, 3});
     Tensor tout(output.data(), DType::BF16, {C, T});
@@ -284,7 +292,7 @@ int continuation_slot_case(std::int32_t C, std::int32_t T, std::int32_t slots,
 }
 
 int snapshot_case(std::int32_t C, std::int32_t T, std::int32_t slots, std::int32_t initial_slot,
-                  std::int32_t snapshot_base_slot, std::uint32_t seed) {
+                  std::int32_t snapshot_base_slot, std::uint32_t seed, bool native_layout=false) {
     const LogicalInput input        = make_input(C, T, seed);
     const std::size_t slot_elements = static_cast<std::size_t>(C) * 3U;
     std::vector<float> states(slot_elements * static_cast<std::size_t>(slots));
@@ -306,7 +314,7 @@ int snapshot_case(std::int32_t C, std::int32_t T, std::int32_t slots, std::int32
                   static_cast<std::size_t>(snapshot_base_slot) * slot_elements);
 
     const std::vector<std::uint16_t> x_bits        = bf16_bits(input.x);
-    const std::vector<std::uint16_t> weight_bits   = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> weight_bits   = weight_words(input.weight,C,native_layout);
     const std::vector<std::uint16_t> state_bits    = bf16_bits(states);
     const std::vector<std::uint16_t> expected_bits = bf16_bits(expected_states);
     const std::int32_t initial_slot_host           = initial_slot;
@@ -326,7 +334,7 @@ int snapshot_case(std::int32_t C, std::int32_t T, std::int32_t slots, std::int32
     output.fill(kOutputPoison);
 
     Tensor tx(x.data(), DType::BF16, {C, T});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), DType::BF16, native_layout?std::initializer_list<std::int32_t>{4,C}:std::initializer_list<std::int32_t>{C,4});
     Tensor tstate(state.data(), DType::BF16, {C, 3, slots});
     Tensor tslot(slot.data(), DType::I32, {1});
     Tensor tsnapshot_base(snapshot_base.data(), DType::I32, {1});
@@ -364,7 +372,7 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
                           const std::vector<std::int32_t>& initial_slots,
                           const std::vector<std::int32_t>& snapshot_bases,
                           const std::vector<std::int32_t>& valid_columns, std::int32_t slots,
-                          std::uint32_t seed) {
+                          std::uint32_t seed, bool native_layout=false) {
     const std::int32_t batch        = static_cast<std::int32_t>(initial_slots.size());
     const bool masked               = !valid_columns.empty();
     const LogicalInput input        = make_input(C, width * batch, seed);
@@ -401,7 +409,7 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     }
 
     const std::vector<std::uint16_t> x_bits        = bf16_bits(input.x);
-    const std::vector<std::uint16_t> weight_bits   = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> weight_bits   = weight_words(input.weight,C,native_layout);
     const std::vector<std::uint16_t> state_bits    = bf16_bits(states);
     const std::vector<std::uint16_t> expected_bits = bf16_bits(expected_states);
 
@@ -424,7 +432,7 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     output.fill(kOutputPoison);
 
     Tensor tx(x.data(), DType::BF16, {C, width, batch});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), DType::BF16, native_layout?std::initializer_list<std::int32_t>{4,C}:std::initializer_list<std::int32_t>{C,4});
     Tensor tstate(state.data(), DType::BF16, {C, 3, slots});
     Tensor tvalid;
     if (masked) { tvalid = Tensor(valid->data(), DType::I32, {batch}); }
@@ -510,6 +518,14 @@ int main() {
     // Row 0 reads slot 15 and overwrites it only after the final valid column. This is the
     // production same-row alias pattern; row 1 remains fully disjoint.
     failures += batched_snapshot_case(kQwen35Channels, 16, {15, 33}, {0, 16}, {16, 7}, 34, 5016U);
+
+    for(int channels:{2048,4096,8192})for(int width:{1,5,6,1024}){
+        failures+=ordinary_case(channels,width,StateCall::DistinctEntry,6001,true);
+        failures+=ordinary_case(channels,width,StateCall::InPlaceEntry,6002,true);
+    }
+    for(int channels:{2048,4096,8192})for(int width:{5,6})
+        failures+=snapshot_case(channels,width,width+2,width+1,1,6003,true);
+    failures+=batched_snapshot_case(2048,6,{13,14},{0,6},{6,3},15,6004,true);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " causal_conv1d_silu\n";
     return failures == 0 ? 0 : 1;

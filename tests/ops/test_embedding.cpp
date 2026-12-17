@@ -645,6 +645,78 @@ int test_dense() {
     return failures;
 }
 
+int test_four_streams(bool multimodal = false, DType output_dtype = DType::FP16) {
+    constexpr int dimension = 2048, rows = 31, tokens = 6;
+    std::vector<std::uint16_t> table(rows * dimension);
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        table[i] = f32_to_bf16((static_cast<int>((i * 719) % 1093) - 546) / 128.F);
+    }
+    auto weight_storage = to_device(table);
+    auto ids_storage = to_device(std::vector<int>{0, rows - 1, 12, 12, 1, 15});
+    constexpr int prompt_tokens = 8;
+    const std::vector<int> media_rows{-1, -1, 0, 1, -1, 2, -1, -1};
+    std::vector<int> positions{2, 3, 4, 5, 6, 7};
+    const auto media_index = to_device(media_rows);
+    auto position_storage = to_device(positions);
+    const auto extent = to_device(std::vector<int>{prompt_tokens, -1});
+    std::vector<std::uint16_t> encoded(3 * dimension);
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        encoded[i] = f32_to_bf16((static_cast<int>(i % 1021) - 512) / 256.F);
+    }
+    const auto media_storage = to_device(encoded);
+    Weight weight;
+    weight.qtype = QType::BF16_CTRL;
+    weight.layout = QuantLayout::Contiguous;
+    weight.qdata = weight_storage.p;
+    weight.ndim = 2;
+    weight.shape[0] = weight.padded_shape[0] = weight.n = rows;
+    weight.shape[1] = weight.padded_shape[1] = weight.k = dimension;
+    Tensor ids(ids_storage.p, DType::I32, {tokens});
+    GuardedDeviceBuffer storage(tokens * 4 * dimension * sizeof(std::uint16_t));
+    Tensor output(storage.data(), output_dtype, {dimension, 4, tokens});
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t replay;
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "four-stream embedding stream");
+    cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "four-stream embedding capture");
+    if (multimodal) {
+        ops::embedding_four_streams(ids, weight, Tensor(position_storage.p, DType::I32, {tokens}),
+            Tensor(extent.p, DType::I32, {2}), Tensor(media_index.p, DType::I32, {prompt_tokens}),
+            Tensor(media_storage.p, DType::BF16, {dimension, 3}), output, stream);
+    } else {
+        ops::embedding_four_streams(ids, weight, output, stream);
+    }
+    cuda_check(cudaStreamEndCapture(stream, &graph), "four-stream embedding end capture");
+    cuda_check(cudaGraphInstantiate(&replay, graph, 0), "four-stream embedding instantiate");
+    int failures = 0;
+    for (const std::vector<int> tokens_to_read : {
+             std::vector<int>{0, rows - 1, 12, 12, 1, 15},
+             std::vector<int>{3, rows - 2, 7, 3, 12, 0}}) {
+        cuda_check(cudaMemcpyAsync(ids_storage.p, tokens_to_read.data(), ids_storage.bytes,
+                                   cudaMemcpyHostToDevice, stream), "four-stream embedding IDs");
+        if (multimodal) {
+            cuda_check(cudaMemcpyAsync(position_storage.p, positions.data(), position_storage.bytes,
+                cudaMemcpyHostToDevice, stream), "four-stream embedding logical positions");
+        }
+        cuda_check(cudaGraphLaunch(replay, stream), "four-stream embedding replay");
+        cuda_synchronize(stream);
+        std::vector<std::uint16_t> expected(output.numel());
+        for (int t = 0; t < tokens; ++t) for (int d = 0; d < dimension; ++d) {
+            const int row = multimodal && positions[t] < prompt_tokens ? media_rows[positions[t]] : -1;
+            const auto source = row < 0 ? table[tokens_to_read[t] * dimension + d] : encoded[row * dimension + d];
+            const auto word = output_dtype == DType::FP16 ? f32_to_f16(bf16_to_f32(source)) : source;
+            for (int plane = 0; plane < 4; ++plane) expected[(t * 4 + plane) * dimension + d] = word;
+        }
+        failures += verify_exact("four-stream BF16 embedding", guarded_to_host<std::uint16_t>(storage, expected.size()), expected);
+        for (auto& position : positions) position += 4;
+    }
+    failures += storage.verify_guards("four-stream embedding output");
+    cuda_check(cudaGraphExecDestroy(replay), "four-stream embedding destroy replay");
+    cuda_check(cudaGraphDestroy(graph), "four-stream embedding destroy graph");
+    cuda_check(cudaStreamDestroy(stream), "four-stream embedding destroy stream");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -656,6 +728,9 @@ int main() {
     int failures = 0;
     try {
         failures += test_dense();
+        failures += test_four_streams();
+        failures += test_four_streams(true);
+        failures += test_four_streams(true, DType::BF16);
         failures += test_q6();
         failures += test_w8();
         failures += test_fp8();

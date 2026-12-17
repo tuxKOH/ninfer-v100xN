@@ -5,10 +5,10 @@
 // tools/tp2/transport_probe.cu; re-run both on any new two-GPU topology.
 //
 //  1. TWO LIVE CAPTURES CANNOT BE LINKED. cudaStreamWaitEvent on an event recorded inside a
-//     *different* live capture fails with cudaErrorStreamCaptureMerge. Since a tensor-parallel
-//     decode program's only cross-device ordering IS such an event edge, "one graph per device"
-//     is not expressible. Forces: ONE graph holding both devices' nodes, with the peer's stream
-//     forked into the origin's capture (DecodeGraphPeerBridge).
+//     *different* live capture fails with cudaErrorStreamCaptureMerge. A tensor-parallel
+//     event-ordered decode program therefore needs ONE graph holding both devices' nodes, with
+//     the peer stream forked into the origin's capture (DecodeGraphPeerBridge). A packet-only
+//     domain can instead capture independent device graphs and submit them concurrently.
 //
 //  2. MEMCPY NODES MUST NAME THEIR MEMORY BY UVA POINTER, not by device id. cudaMemcpyPeerAsync
 //     -- the explicit (ptr, device, ptr, device) form -- is rejected inside a capture region with
@@ -36,8 +36,14 @@
 #include "core/device.h"
 
 #include <cstdio>
+#include <array>
+#include <condition_variable>
+#include <cstdint>
+#include <exception>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace ninfer {
 namespace {
@@ -142,6 +148,122 @@ void discard_capture(cudaStream_t stream, std::span<const DecodeGraphPeerCapture
 
 } // namespace
 
+class DecodeGraphDeviceLauncher::Impl {
+public:
+    explicit Impl(std::span<const int> devices):ranks_(static_cast<int>(devices.size())) {
+        if(devices.size()!=2 && devices.size()!=4)
+            throw std::invalid_argument("parallel graph launch requires two or four devices");
+        for(int r=0;r<ranks_;++r){
+            devices_[r]=devices[r];
+            for(int p=0;p<r;++p)if(devices_[p]==devices_[r])
+                throw std::invalid_argument("parallel graph launch requires distinct devices");
+        }
+        try{
+            for(int r=1;r<ranks_;++r)workers_[r-1]=std::thread([this,r]{worker(r);});
+            std::unique_lock lock(mutex_);
+            completed_.wait(lock,[&]{return started_==ranks_-1;});
+            for(const auto& error:errors_)if(error)std::rethrow_exception(error);
+        }catch(...){stop();throw;}
+    }
+    ~Impl(){stop();}
+
+    void launch(std::span<const DecodeGraphDeviceLaunch> devices){
+        if(devices.size()!=static_cast<std::size_t>(ranks_))
+            throw std::invalid_argument("parallel graph replay must match its startup device count");
+        for(const auto& d:devices)
+            if(!d.executable || !d.executable->ready() || !d.stream ||
+               (d.input_bytes && (!d.host_input || !d.device_input)))
+                throw std::invalid_argument("parallel graph replay requires live graphs, streams and input images");
+        const ScopedDevice scope;
+        {
+            std::lock_guard lock(mutex_);
+            for(int r=0;r<ranks_;++r)launches_[r]=devices[r];
+            errors_={};remaining_=ranks_-1;++generation_;
+        }
+        submitted_.notify_all();
+        try{ScopedDevice::set(devices_[0]);issue(0);}catch(...){errors_[0]=std::current_exception();}
+        {
+            std::unique_lock lock(mutex_);
+            completed_.wait(lock,[&]{return remaining_==0;});
+        }
+        for(const auto& error:errors_)if(error)std::rethrow_exception(error);
+    }
+private:
+    void issue(int rank){
+        const auto& d=launches_[rank];
+        if(d.input_bytes)CUDA_CHECK(cudaMemcpyAsync(d.device_input,d.host_input,d.input_bytes,
+                                                   cudaMemcpyHostToDevice,d.stream));
+        d.executable->launch(d.stream);
+    }
+    void worker(int rank){
+        std::exception_ptr startup_error;
+        try{ScopedDevice::set(devices_[rank]);}catch(...){startup_error=std::current_exception();}
+        std::uint64_t seen=0;
+        std::unique_lock lock(mutex_);
+        errors_[rank]=startup_error;++started_;completed_.notify_one();
+        for(;;){
+            submitted_.wait(lock,[&]{return stopping_ || generation_!=seen;});
+            if(stopping_)return;
+            seen=generation_;lock.unlock();
+            try{issue(rank);}catch(...){errors_[rank]=std::current_exception();}
+            lock.lock();
+            if(--remaining_==0)completed_.notify_one();
+        }
+    }
+    void stop()noexcept{
+        {std::lock_guard lock(mutex_);stopping_=true;}
+        submitted_.notify_all();
+        for(auto& worker:workers_)if(worker.joinable())worker.join();
+    }
+    const int ranks_;
+    std::array<int,4> devices_{};
+    std::array<DecodeGraphDeviceLaunch,4> launches_{};
+    std::array<std::thread,3> workers_;
+    std::array<std::exception_ptr,4> errors_;
+    std::mutex mutex_;
+    std::condition_variable submitted_,completed_;
+    std::uint64_t generation_=0;
+    int started_=0,remaining_=0;
+    bool stopping_=false;
+};
+
+DecodeGraphDeviceLauncher::DecodeGraphDeviceLauncher(std::span<const int> devices)
+    :impl_(std::make_unique<Impl>(devices)){}
+DecodeGraphDeviceLauncher::~DecodeGraphDeviceLauncher()=default;
+void DecodeGraphDeviceLauncher::launch(std::span<const DecodeGraphDeviceLaunch> devices){impl_->launch(devices);}
+
+void capture_device_graphs(std::span<const DecodeGraphDeviceCapture> devices,
+                           const std::function<void()>& body){
+    if(devices.size()!=2 && devices.size()!=4)
+        throw std::invalid_argument("independent decode capture requires two or four device streams");
+    for(std::size_t i=0;i<devices.size();++i){
+        if(!devices[i].stream || !devices[i].definition)throw std::invalid_argument("independent capture requires owned definitions");
+        for(std::size_t j=0;j<i;++j)if(devices[j].device==devices[i].device || devices[j].definition==devices[i].definition)
+            throw std::invalid_argument("independent captures require distinct devices and definitions");
+    }
+    const ScopedDevice scope;std::size_t begun=0,ended=0;
+    try{
+        for(const auto& device:devices){
+            ScopedDevice::set(device.device);device.definition->reset();
+            CUDA_CHECK(cudaStreamBeginCapture(device.stream,cudaStreamCaptureModeRelaxed));++begun;
+        }
+        body();
+        for(const auto& device:devices){
+            ScopedDevice::set(device.device);cudaGraph_t graph=nullptr;
+            const auto result=cudaStreamEndCapture(device.stream,&graph);++ended;
+            if(result!=cudaSuccess){destroy_graph(graph);CUDA_CHECK(result);}
+            device.definition->graph_=graph;
+        }
+    }catch(...){
+        for(std::size_t i=ended;i<begun;++i){
+            (void)cudaSetDevice(devices[i].device);cudaGraph_t graph=nullptr;
+            (void)cudaStreamEndCapture(devices[i].stream,&graph);destroy_graph(graph);
+        }
+        for(const auto& device:devices){(void)cudaSetDevice(device.device);device.definition->reset();}
+        throw;
+    }
+}
+
 DecodeGraphPeerBridge::DecodeGraphPeerBridge(int origin_device, int peer_device)
     : origin_device_(origin_device), peer_device_(peer_device) {
     if (origin_device == peer_device) {
@@ -150,10 +272,10 @@ DecodeGraphPeerBridge::DecodeGraphPeerBridge(int origin_device, int peer_device)
             "into itself");
     }
     const ScopedDevice scope;
-    cudaEvent_t created[3] = {nullptr, nullptr, nullptr};
-    // fork_ is recorded on the origin, join_ and gate_ on the peer.
-    const int device_of[3] = {origin_device, peer_device, peer_device};
-    for (int slot = 0; slot < 3; ++slot) {
+    cudaEvent_t created[4] = {nullptr, nullptr, nullptr, nullptr};
+    // fork_ and completed_ are recorded on the origin; join_ and gate_ on the peer.
+    const int device_of[4] = {origin_device, peer_device, peer_device, origin_device};
+    for (int slot = 0; slot < 4; ++slot) {
         cudaError_t status = cudaSetDevice(device_of[slot]);
         if (status == cudaSuccess) {
             status = cudaEventCreateWithFlags(&created[slot], cudaEventDisableTiming);
@@ -167,20 +289,23 @@ DecodeGraphPeerBridge::DecodeGraphPeerBridge(int origin_device, int peer_device)
     fork_ = created[0];
     join_ = created[1];
     gate_ = created[2];
+    completed_ = created[3];
 }
 
 DecodeGraphPeerBridge::~DecodeGraphPeerBridge() {
     destroy_event(fork_);
     destroy_event(join_);
     destroy_event(gate_);
+    destroy_event(completed_);
 }
 
 DecodeGraphPeerBridge::DecodeGraphPeerBridge(DecodeGraphPeerBridge&& other) noexcept
     : origin_device_(other.origin_device_), peer_device_(other.peer_device_), fork_(other.fork_),
-      join_(other.join_), gate_(other.gate_) {
+      join_(other.join_), gate_(other.gate_), completed_(other.completed_) {
     other.fork_ = nullptr;
     other.join_ = nullptr;
     other.gate_ = nullptr;
+    other.completed_ = nullptr;
 }
 
 DecodeGraphPeerBridge& DecodeGraphPeerBridge::operator=(DecodeGraphPeerBridge&& other) noexcept {
@@ -188,14 +313,17 @@ DecodeGraphPeerBridge& DecodeGraphPeerBridge::operator=(DecodeGraphPeerBridge&& 
     destroy_event(fork_);
     destroy_event(join_);
     destroy_event(gate_);
+    destroy_event(completed_);
     origin_device_ = other.origin_device_;
     peer_device_   = other.peer_device_;
     fork_          = other.fork_;
     join_          = other.join_;
     gate_          = other.gate_;
+    completed_     = other.completed_;
     other.fork_    = nullptr;
     other.join_    = nullptr;
     other.gate_    = nullptr;
+    other.completed_ = nullptr;
     return *this;
 }
 
@@ -209,6 +337,18 @@ void DecodeGraphPeerBridge::gate_launch(cudaStream_t peer_stream,
     CUDA_CHECK(cudaEventRecord(gate_, peer_stream));
     ScopedDevice::set(origin_device_);
     CUDA_CHECK(cudaStreamWaitEvent(origin_stream, gate_, 0));
+}
+
+void DecodeGraphPeerBridge::gate_followup(cudaStream_t peer_stream,
+                                          cudaStream_t origin_stream) const {
+    if (completed_ == nullptr) {
+        throw std::logic_error("a moved-from DecodeGraphPeerBridge cannot order graph followup");
+    }
+    const ScopedDevice scope;
+    ScopedDevice::set(origin_device_);
+    CUDA_CHECK(cudaEventRecord(completed_, origin_stream));
+    ScopedDevice::set(peer_device_);
+    CUDA_CHECK(cudaStreamWaitEvent(peer_stream, completed_, 0));
 }
 
 DecodeGraphDefinition::~DecodeGraphDefinition() { reset(); }

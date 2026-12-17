@@ -280,6 +280,14 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.prefix_cache_tokens      = options_.prefix_cache_tokens;
     engine_options.volta_long_attention     = options_.volta_long_attention;
     engine_options.volta_fast_decode     = options_.volta_fast_decode;
+    engine_options.qwen4_short_dense_attention = options_.qwen4_short_dense_attention;
+    engine_options.qwen4_mtp4_draft_dense_attention = options_.qwen4_mtp4_draft_dense_attention;
+    engine_options.qwen4_mtp4_target_dense_attention = options_.qwen4_mtp4_target_dense_attention;
+    engine_options.qwen4_mtp4_early_verify = options_.qwen4_mtp4_early_verify;
+    engine_options.qwen4_hcx_w16 = options_.qwen4_hcx_w16;
+    engine_options.qwen4_df2_row_prefill = options_.qwen4_df2_row_prefill;
+    engine_options.qwen4_df2_long_context = options_.qwen4_df2_long_context;
+    engine_options.qwen4_mtp4_long_context = options_.qwen4_mtp4_long_context;
     if (!options_.esp_vectors_path.empty()) {
         auto projection = std::make_shared<EspProjection>();
         projection->strength = options_.esp_strength.value_or(projection->strength);
@@ -296,6 +304,7 @@ GenerationService::GenerationService(ServeOptions options, LoadProgress load_pro
     engine_options.enable_vision            = options_.enable_vision;
     engine_options.vision_device = options_.vision_device;
     engine_options.vision_max_tokens        = options_.vision_max_tokens;
+    engine_options.qwen4_vision_max_item_tokens = options_.qwen4_vision_max_item_tokens;
     engine_options.use_cuda_graph           = options_.use_cuda_graph;
     engine_options.speculative              = options_.speculative;
     engine_options.media_cache_bytes        = options_.media_cache_bytes;
@@ -573,6 +582,11 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.metrics.speculative_fallback_steps  = result.speculative.fallback_steps;
     outcome.metrics.speculative_accepted_per_position =
         std::move(result.speculative.accepted_per_position);
+    outcome.metrics.speculative_proposer_rounds = result.speculative.proposer_rounds;
+    outcome.metrics.speculative_proposer_committed_tokens = result.speculative.proposer_committed_tokens;
+    outcome.metrics.speculative_proposer_wall_seconds = result.speculative.proposer_wall_seconds;
+    outcome.metrics.speculative_proposer_switches = result.speculative.proposer_switches;
+    outcome.metrics.speculative_selection_probe_rounds = result.speculative.selection_probe_rounds;
 
     if (prepared.tool_capable) {
         ParsedToolCallOutput parsed =

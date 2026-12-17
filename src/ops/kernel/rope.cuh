@@ -1,11 +1,12 @@
 #pragma once
 
 // Implements: include/ninfer/ops/rope.h
-// Fixed matches: BF16 Qwen3.6 Text 24Q/4K and 16Q/2K at D/R=256/64, DFlash 32Q/8K at
+// Fixed matches: BF16 Qwen3.6 Text 24Q/4K and 16Q/2K at D/R=256/64, DFlash 32Q/8K and 16Q/2K at
 // D/R=128/128, plus packed Vision 16Q/16K at D/R=72/72. One CTA owns one token and shares its
 // rotary coefficients across heads.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 #include <cmath>
 #include <cstdint>
@@ -15,6 +16,28 @@
 #endif
 
 namespace ninfer::ops {
+
+__device__ __forceinline__ double2 rope_r64_coefficients(int position, int pair, float theta) {
+    const double phase = static_cast<double>(position) *
+        pow(static_cast<double>(theta), -static_cast<double>(pair * 2) / 64.);
+    return make_double2(cos(phase), sin(phase));
+}
+
+// One logical lane per coefficient for the position and its four-token group.
+__device__ __forceinline__ void stage_short_r64_position(int position, int lane, float theta,
+    int* position_out, double2* coefficients) {
+    if (lane == 0) *position_out = position;
+    const int rotary_position = lane < 32 ? position : position & ~3;
+    coefficients[lane] = rope_r64_coefficients(rotary_position, lane & 31, theta);
+}
+
+__device__ __forceinline__ void rope_fp16_r64_pair(double2 coefficients, __half low, __half high,
+                                                   __half& low_out, __half& high_out) {
+    const double cosine = coefficients.x, sine = coefficients.y;
+    const double lo = __half2float(low), hi = __half2float(high);
+    low_out = __double2half(lo * cosine - hi * sine);
+    high_out = __double2half(lo * sine + hi * cosine);
+}
 
 enum class RopeKernelMode : std::int32_t {
     Text1D,
@@ -95,8 +118,17 @@ __device__ __forceinline__ void fixed_sincos(const std::int32_t* positions, int 
         int axis = 0;
         float frequency;
         fixed_axis_frequency<Mode>(pair, &axis, &frequency);
+        const int position=positions[static_cast<std::int64_t>(axis)*tokens+token];
+        if constexpr(Mode==RopeKernelMode::Text1D || Mode==RopeKernelMode::TextMrope){
+            if(position>=262144){
+                constexpr double inv_two_pi=1.59154943091895336e-01,two_pi=6.28318530717958648e+00;
+                const double angle=static_cast<double>(position)*kDflashRopeInvFrequency[pair*2];
+                sincosf(static_cast<float>(angle-nearbyint(angle*inv_two_pi)*two_pi),sine,cosine);
+                return;
+            }
+        }
         const float angle =
-            static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
+            static_cast<float>(position) *
             frequency;
         sincosf(angle, sine, cosine);
     }
@@ -229,7 +261,7 @@ __global__ void rope_fixed_kernel(const std::int32_t* positions, __nv_bfloat16* 
     }
 }
 
-template <RopeKernelMode Mode, int QHeads, int KHeads, int HeadsPerBlock>
+template <RopeKernelMode Mode, int QHeads, int KHeads, int HeadsPerBlock, bool ScalarPairs = false>
 __global__ void rope_fixed_split_kernel(const std::int32_t* positions, __nv_bfloat16* q,
                                         __nv_bfloat16* k, std::int32_t tokens,
                                         std::int64_t q_token_stride, std::int64_t k_token_stride) {
@@ -254,6 +286,22 @@ __global__ void rope_fixed_split_kernel(const std::int32_t* positions, __nv_bflo
     const int local_head    = static_cast<int>(threadIdx.x) >> 5;
     const int combined_head = head_group * HeadsPerBlock + local_head;
     if (local_head >= HeadsPerBlock || combined_head >= kCombinedHeads) { return; }
+    if constexpr (ScalarPairs) {
+        // Preserve the generic scalar rotation's instruction association for
+        // Qwen4's existing BF16 draft/context images while splitting heads.
+        auto* data = combined_head < QHeads
+            ? q + static_cast<std::int64_t>(token) * q_token_stride + combined_head * kHeadDim
+            : k + static_cast<std::int64_t>(token) * k_token_stride +
+                  (combined_head - QHeads) * kHeadDim;
+        for (int pair = lane; pair < kHalf; pair += 32) {
+            const float first = __bfloat162float(data[pair]);
+            const float second = __bfloat162float(data[pair + kHalf]);
+            const float c = cos_cache[pair], s = sin_cache[pair];
+            data[pair] = __float2bfloat16_rn(first * c - second * s);
+            data[pair + kHalf] = __float2bfloat16_rn(second * c + first * s);
+        }
+        return;
+    }
     const int pair = lane * 2;
     const float c0 = cos_cache[pair];
     const float c1 = cos_cache[pair + 1];
@@ -296,6 +344,13 @@ static __global__ void rope_generic_kernel(const std::int32_t* positions, std::i
         if (axes == 1 && head_dim == 128 && rotary_dim == 128 && theta == 1.0e7F) {
             fixed_sincos<RopeKernelMode::DflashText1D>(positions, tokens, token, pair,
                                                        &sin_cache[pair], &cos_cache[pair]);
+        } else if(axes==1 && rotary_dim==64 && theta==1.0e7F &&
+                   (head_dim==128 || positions[token]>=262144)){
+            fixed_sincos<RopeKernelMode::DflashText1D>(positions,tokens,token,pair*2,
+                &sin_cache[pair],&cos_cache[pair]);
+        } else if(axes==3 && rotary_dim==64 && theta==1.0e7F){
+            fixed_sincos<RopeKernelMode::TextMrope>(positions,tokens,token,pair,
+                &sin_cache[pair],&cos_cache[pair]);
         } else {
             int axis       = 0;
             float exponent = 0.0F;
@@ -334,6 +389,12 @@ static __global__ void rope_generic_kernel(const std::int32_t* positions, std::i
 #ifdef NINFER_VOLTA_BUILD
 __device__ __forceinline__ void rope_r64_sincos(int position, int pair, float theta,
                                                 float* sine, float* cosine) {
+    if(position>=262144 && theta==1e7F){
+        constexpr double inv_two_pi=1.59154943091895336e-01,two_pi=6.28318530717958648e+00;
+        const double angle=static_cast<double>(position)*kDflashRopeInvFrequency[pair*2];
+        sincosf(static_cast<float>(angle-nearbyint(angle*inv_two_pi)*two_pi),sine,cosine);
+        return;
+    }
     const float frequency = powf(theta, -2.0F * static_cast<float>(pair) / 64.0F);
     sincosf(static_cast<float>(position) * frequency, sine, cosine);
 }

@@ -1,0 +1,98 @@
+[
+  {
+    "task": "price-2k",
+    "method": "phase",
+    "input": 2048,
+    "tokens": 6436,
+    "reasoning_tps": 437.56193679739545,
+    "answer_tps": 710.2426745872324,
+    "decode_tps": 479.65821551119745,
+    "request_s": 13.795734856,
+    "probes": 0,
+    "switches": 1
+  },
+  {
+    "task": "price-85",
+    "method": "phase",
+    "input": 85000,
+    "tokens": 7750,
+    "reasoning_tps": 484.4290361232762,
+    "answer_tps": 709.197362243838,
+    "decode_tps": 516.6088939387181,
+    "request_s": 27.600699779,
+    "probes": 0,
+    "switches": 1
+  },
+  {
+    "task": "xhigh-2k",
+    "method": "phase",
+    "input": 2048,
+    "tokens": 19302,
+    "reasoning_tps": 360.3559913783804,
+    "answer_tps": 421.02026323151347,
+    "decode_tps": 367.8081374097644,
+    "request_s": 52.906232352,
+    "probes": 0,
+    "switches": 1
+  },
+  {
+    "task": "xhigh-85",
+    "method": "phase",
+    "input": 85000,
+    "tokens": 14783,
+    "reasoning_tps": 441.86675607099335,
+    "answer_tps": 536.2004881603473,
+    "decode_tps": 453.7142265153,
+    "request_s": 45.05488165,
+    "probes": 0,
+    "switches": 1
+  },
+  {
+    "task": "price-2k",
+    "method": "phase-probe",
+    "input": 2048,
+    "tokens": 6436,
+    "reasoning_tps": 459.23901631536364,
+    "answer_tps": 721.156898899279,
+    "decode_tps": 500.8185815507938,
+    "request_s": 13.229181147,
+    "probes": 36,
+    "switches": 7
+  },
+  {
+    "task": "price-85",
+    "method": "phase-probe",
+    "input": 85000,
+    "tokens": 8464,
+    "reasoning_tps": 478.95527057387585,
+    "answer_tps": 690.2451851989798,
+    "decode_tps": 512.7264899885143,
+    "request_s": 29.117240599,
+    "probes": 72,
+    "switches": 13
+  },
+  {
+    "task": "xhigh-2k",
+    "method": "phase-probe",
+    "input": 2048,
+    "tokens": 19302,
+    "reasoning_tps": 359.62600171976163,
+    "answer_tps": 424.92621099200306,
+    "decode_tps": 367.56872882280777,
+    "request_s": 52.939638015,
+    "probes": 60,
+    "switches": 11
+  },
+  {
+    "task": "xhigh-85",
+    "method": "phase-probe",
+    "input": 85000,
+    "tokens": 14950,
+    "reasoning_tps": 422.8485716427196,
+    "answer_tps": 422.87089475778185,
+    "decode_tps": 422.85196871368254,
+    "request_s": 47.829968007,
+    "probes": 96,
+    "switches": 17
+  }
+]

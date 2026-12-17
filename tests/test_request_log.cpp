@@ -184,6 +184,22 @@ int main() {
     failures += check(server.at("engine").at("vision") == false, "Vision state missing");
     failures += check(server.at("engine").at("speculative_backend") == "mtp",
                       "speculative backend missing");
+    failures += check(server.at("engine").at("draft_selection") == "fixed" &&
+                          server.at("engine").at("draft_selection_interval") == 512,
+                      "default draft selection metadata missing");
+    {
+        auto hybrid = options;
+        hybrid.speculative.backend = ninfer::SpeculativeBackend::DFlash;
+        hybrid.speculative.draft_tokens = 7;
+        hybrid.speculative.selection_policy = ninfer::DraftSelectionPolicy::Throughput;
+        hybrid.speculative.selection_interval = 256;
+        const Json record = Json::parse(format_server_start_json("hybrid", 1001, hybrid,
+                                                                sampling_defaults, "qwen4", load, memory,
+                                                                environment, std::nullopt));
+        failures += check(record.at("engine").at("draft_selection") == "throughput" &&
+                              record.at("engine").at("draft_selection_interval") == 256,
+                          "configured draft selection metadata missing");
+    }
     failures +=
         check(server.at("engine").at("proposal_head") == "optimized", "proposal head missing");
     failures +=
@@ -316,6 +332,11 @@ int main() {
     outcome.metrics.speculative_accepted_tokens = 720;
     outcome.metrics.speculative_fallback_steps  = 2;
     outcome.metrics.speculative_accepted_per_position = {290, 240, 190};
+    outcome.metrics.speculative_proposer_rounds = {40, 260};
+    outcome.metrics.speculative_proposer_committed_tokens = {120, 902};
+    outcome.metrics.speculative_proposer_wall_seconds = {0.1256789012345, 5.22};
+    outcome.metrics.speculative_proposer_switches = 7;
+    outcome.metrics.speculative_selection_probe_rounds = 12;
 
     const Json done = Json::parse(format_request_done_json("serve-test", 3000, context, outcome));
     failures +=
@@ -350,6 +371,15 @@ int main() {
     failures +=
         check(done.at("speculative").at("accepted_per_position") == Json::array({290, 240, 190}),
               "speculative position counts missing");
+    failures += check(done.at("speculative").at("proposer_order") == Json::array({"mtp4", "dflash2-7"}) &&
+                          done.at("speculative").at("proposer_rounds") == Json::array({40, 260}) &&
+                          done.at("speculative").at("proposer_committed_tokens") == Json::array({120, 902}) &&
+                          done.at("speculative").at("proposer_switches") == 7 &&
+                          done.at("speculative").at("selection_probe_rounds") == 12,
+                      "adaptive proposer counters missing or reordered");
+    failures += check(done.at("speculative").at("proposer_wall_seconds").at(0).get<double>() ==
+                          outcome.metrics.speculative_proposer_wall_seconds[0],
+                      "proposer wall seconds lost precision");
 
     const Json error =
         Json::parse(format_request_error_json("serve-test", 4000, context, "generation failed"));
@@ -368,6 +398,9 @@ int main() {
               "human request log omits response checkpoint reuse path");
     failures += check(format_request_start(context).find("submitted") != std::string::npos,
                       "human request log mislabels a submitted request");
+    failures += check(format_request_done(context, outcome).find("proposer_rounds[mtp4,dflash2-7]=40,260") != std::string::npos &&
+                          format_request_done(context, outcome).find("switches=7 probes=12") != std::string::npos,
+                      "human request log omits proposer selection counters");
 
     ThroughputReport throughput;
     throughput.interval_seconds                = 2.0;

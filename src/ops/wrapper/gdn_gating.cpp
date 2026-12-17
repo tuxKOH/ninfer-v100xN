@@ -33,15 +33,15 @@ std::int64_t numel_allow_zero(const Tensor& t, const char* label) {
 }
 
 void require_gate_shape(const Tensor& t, const char* label) {
-    if (t.ne[0] != 48 || t.ne[2] != 1 || t.ne[3] != 1) {
+    if ((t.ne[0] != 8 && t.ne[0] != 16 && t.ne[0] != 32 && t.ne[0] != 48) || t.ne[2] != 1 || t.ne[3] != 1) {
         throw std::invalid_argument(std::string("gdn_gating: ") + label +
-                                    " must have shape [48,T]");
+                                    " must have shape [H,T], H in {8,16,32,48}");
     }
 }
 
-void require_vector48_shape(const Tensor& t, const char* label) {
-    if (t.ne[0] != 48 || t.ne[1] != 1 || t.ne[2] != 1 || t.ne[3] != 1) {
-        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [48]");
+void require_control_shape(const Tensor& t, int heads, const char* label) {
+    if (t.ne[0] != heads || t.ne[1] != 1 || t.ne[2] != 1 || t.ne[3] != 1) {
+        throw std::invalid_argument(std::string("gdn_gating: ") + label + " must have shape [H]");
     }
 }
 
@@ -58,11 +58,11 @@ void require_same_gate_shape(const Tensor& ref, const Tensor& t, const char* lab
 
 void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                 Tensor& g, Tensor& beta, cudaStream_t stream) {
-    if (a.dtype != DType::BF16 || b.dtype != DType::BF16) {
+    if ((a.dtype != DType::BF16 && !(a.dtype==DType::FP16 && A_log.dtype==DType::BF16)) || b.dtype!=a.dtype) {
         throw std::invalid_argument("gdn_gating: a/b must be BF16");
     }
-    if (A_log.dtype != DType::FP32 || dt_bias.dtype != DType::FP32) {
-        throw std::invalid_argument("gdn_gating: A_log/dt_bias must be FP32");
+    if ((A_log.dtype != DType::FP32 && A_log.dtype != DType::BF16) || dt_bias.dtype != A_log.dtype) {
+        throw std::invalid_argument("gdn_gating: A_log/dt_bias must be matching FP32 or BF16");
     }
     if (g.dtype != DType::FP32 || beta.dtype != DType::FP32) {
         throw std::invalid_argument("gdn_gating: g/beta must be FP32");
@@ -79,8 +79,8 @@ void gdn_gating(const Tensor& a, const Tensor& b, const Tensor& A_log, const Ten
     require_gate_shape(b, "b");
     require_gate_shape(g, "g");
     require_gate_shape(beta, "beta");
-    require_vector48_shape(A_log, "A_log");
-    require_vector48_shape(dt_bias, "dt_bias");
+    require_control_shape(A_log, a.ne[0], "A_log");
+    require_control_shape(dt_bias, a.ne[0], "dt_bias");
     require_same_gate_shape(a, b, "b");
     require_same_gate_shape(a, g, "g");
     require_same_gate_shape(a, beta, "beta");

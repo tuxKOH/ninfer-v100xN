@@ -1,6 +1,6 @@
 #include "targets/qwen3_6/impl/frontend/chat_template.h"
 
-#include "targets/qwen3_6/impl/frontend/digest.h"
+#include "core/digest.h"
 
 #include <nlohmann/json.hpp>
 

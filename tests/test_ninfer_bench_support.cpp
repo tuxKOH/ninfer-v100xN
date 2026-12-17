@@ -110,6 +110,35 @@ int test_cli_contract() {
     failures += expect(dflash.speculative_backend == ninfer::SpeculativeBackend::DFlash &&
                            dflash.mtp_draft_tokens == 7,
                        "DFlash backend and window");
+    failures += expect(dflash.draft_selection == ninfer::DraftSelectionPolicy::Fixed &&
+                           dflash.draft_selection_interval == 512,
+                       "benchmark proposer selection defaults");
+    for (const std::string policy : {"acceptance", "throughput"}) {
+        const auto adaptive = parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec",
+                                               "dflash", "--draft-tokens", "7", "--draft-selection", policy,
+                                               "--draft-selection-interval", "256"});
+        failures += expect(adaptive.draft_selection == (policy == "acceptance" ?
+                               ninfer::DraftSelectionPolicy::Acceptance : ninfer::DraftSelectionPolicy::Throughput) &&
+                               adaptive.draft_selection_interval == 256,
+                           "benchmark proposer selection options");
+    }
+    for (int drafts = 1; drafts <= 5; ++drafts) {
+        failures += expect(parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "mtp",
+                                             "--draft-tokens", std::to_string(drafts)}).mtp_draft_tokens == static_cast<unsigned>(drafts),
+                           "ordinary MTP draft lengths 1..5 changed");
+    }
+    for (const auto& flags : {
+            std::vector<std::string>{"--draft-selection", "throughput"},
+            {"--spec", "mtp", "--draft-tokens", "4", "--draft-selection", "throughput"},
+            {"--spec", "dflash", "--draft-tokens", "6", "--draft-selection", "acceptance"},
+            {"--spec", "dflash", "--draft-tokens", "7", "--draft-selection", "invalid"},
+            {"--draft-selection-interval", "0"}}) {
+        failures += expect_throws<std::invalid_argument>([&] {
+            std::vector<std::string> args{"ninfer_bench", "--weights", "model.ninfer"};
+            args.insert(args.end(), flags.begin(), flags.end());
+            (void)parse_for_test(std::move(args));
+        }, "benchmark rejects unsupported adaptive proposer options");
+    }
     failures +=
         expect(parsed.proposal_head == ninfer::ProposalHead::Optimized, "optimized proposal head");
     failures += expect(parsed.device == 1 && !parsed.use_cuda_graph, "device and graph settings");
@@ -127,6 +156,9 @@ int test_cli_contract() {
                "default pp/tg matrix");
     failures += expect(qb::usage_text("ninfer_bench").find("artifact.ninfer") != std::string::npos,
                        "help names native artifact");
+    failures += expect(qb::usage_text("ninfer_bench").find("--draft-selection") != std::string::npos &&
+                           qb::usage_text("ninfer_bench").find("--draft-selection-interval") != std::string::npos,
+                       "benchmark help includes adaptive proposer selection");
     failures += expect(parse_for_test({"ninfer_bench", "--help"}).help_requested, "help flag");
 
     const auto tp2 = parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--devices",
@@ -146,6 +178,15 @@ int test_cli_contract() {
                        "benchmark fast numeric profile must be explicit and disabled by default");
     failures += expect(ram.ram_kv.gpu_tokens == 98304 && parsed.ram_kv.gpu_tokens == 0,
                        "RAM KV benchmark window is explicit and off by default");
+    failures += expect_near(ram.ram_kv.context_per_gpu_token, 1.7, "default RAM KV ratio");
+    const auto fixed_ram = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
+                                           "--ram-kv-window", "131072", "--ram-kv-ratio", "1"});
+    failures += expect_near(fixed_ram.ram_kv.context_per_gpu_token, 1.0, "fixed RAM KV window");
+    for (const std::string ratio : {"0.9", "65", "nan", "inf", "1junk", ""}) {
+        failures += expect_throws<std::invalid_argument>([&] {
+            (void)parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--ram-kv-ratio", ratio});
+        }, "invalid RAM KV ratio");
+    }
     failures += expect(tp2.tp == 2 && tp2.device == 1 && tp2.devices == std::vector<int>({1, 0}),
                        "TP2 preserves rank order and primary device");
     const auto tp4 = parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--tp", "4",
@@ -321,6 +362,7 @@ qb::BenchEnvironment sample_environment() {
     env.memory.kv_payload_bytes           = 123456ULL;
     env.max_context                       = 4096;
     env.prefill_chunk                     = 1024;
+    env.ram_kv_context_per_gpu_token       = 1.0;
     env.kv_cache                          = ninfer::KvCacheStorage::Int8Group64;
     env.speculative_backend               = ninfer::SpeculativeBackend::Mtp;
     env.mtp_draft_tokens                  = 5;
@@ -379,6 +421,8 @@ int test_report_contract() {
     failures += expect(report.at("config").at("proposal_head") == "optimized", "proposal head");
     failures += expect(report.at("config").at("volta_fast_decode") == true,
                        "experimental numerical profile in JSON");
+    failures += expect(report.at("config").at("ram_kv_context_per_gpu_token") == 1.0,
+                       "JSON records the actual RAM KV resident ratio");
     failures += expect(report.at("config").at("volta_long_attention") == true,
                        "JSON records the attention implementation profile");
     failures += expect(report.at("config").at("speculative_backend") == "mtp" &&
@@ -490,6 +534,52 @@ int test_human_and_csv_reports() {
     return failures;
 }
 
+int test_adaptive_report_contract() {
+    auto env = sample_environment();
+    env.speculative_backend = ninfer::SpeculativeBackend::DFlash;
+    env.mtp_draft_tokens = 7;
+    env.draft_selection = ninfer::DraftSelectionPolicy::Throughput;
+    env.draft_selection_interval = 256;
+    auto results = sample_results();
+    auto& first = results[1].reps[0].speculative;
+    first.proposer_rounds = {1, 2};
+    first.proposer_committed_tokens = {3, 8};
+    first.proposer_wall_seconds = {0.125, 0.25};
+    first.proposer_switches = 2;
+    first.selection_probe_rounds = 2;
+    auto& second = results[1].reps[1].speculative;
+    second.proposer_rounds = {4, 5};
+    second.proposer_committed_tokens = {9, 16};
+    second.proposer_wall_seconds = {0.5, 0.75};
+    second.proposer_switches = 3;
+    second.selection_probe_rounds = 4;
+    const Json report = Json::parse(qb::format_json(env, "adaptive", results));
+    int failures = 0;
+    failures += expect(report.at("config").at("draft_selection") == "throughput" &&
+                           report.at("config").at("draft_selection_interval") == 256,
+                       "benchmark records active proposer policy");
+    const auto& spec = report.at("tests").at(1).at("speculative");
+    failures += expect(spec.at("proposer_order") == Json({"mtp4", "dflash2-7"}) &&
+                           spec.at("proposer_rounds") == Json({5, 7}) &&
+                           spec.at("proposer_committed_tokens") == Json({12, 24}) &&
+                           spec.at("proposer_wall_seconds") == Json({0.625, 1.0}) &&
+                           spec.at("proposer_switches") == 5 && spec.at("selection_probe_rounds") == 6,
+                       "benchmark sums proposer measurements across repetitions");
+    failures += expect(report.at("tests").at(1).at("reps").at(0).at("speculative").at("proposer_rounds") == Json({1, 2}),
+                       "benchmark retains per-repetition proposer measurements");
+    const auto& ordinary = report.at("tests").at(0).at("speculative");
+    failures += expect(ordinary.at("proposer_rounds") == Json({0, 0}) &&
+                           ordinary.at("proposer_switches") == 0,
+                       "non-adaptive reports have explicit zero selection counters");
+    failures += expect(qb::format_table(env, results).find("draft_selection=throughput draft_selection_interval=256") != std::string::npos,
+                       "human report identifies adaptive policy");
+    const auto csv = qb::format_csv(env, results);
+    failures += expect(csv.find("mtp4_proposer_rounds,dflash2_7_proposer_rounds") != std::string::npos &&
+                           csv.find("throughput,256") != std::string::npos,
+                       "CSV names proposer columns and selected policy");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -498,5 +588,6 @@ int main() {
     failures += test_measurement_contract();
     failures += test_report_contract();
     failures += test_human_and_csv_reports();
+    failures += test_adaptive_report_contract();
     return failures == 0 ? 0 : fail("ninfer_bench support contract failed");
 }

@@ -14,6 +14,10 @@ class MaterializedArtifact;
 [[nodiscard]] ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
                                        std::initializer_list<std::uint64_t> shape,
                                        TensorPlacement placement);
+[[nodiscard]] ObjectHandle bind_tensor(Binder& binder, std::string_view name, NumericFormat format,
+                                       StorageLayout layout,
+                                       std::initializer_list<std::uint64_t> shape,
+                                       TensorPlacement placement);
 
 [[nodiscard]] ObjectHandle bind_device_tensor(Binder& binder, std::string_view name,
                                               NumericFormat format,
@@ -36,6 +40,11 @@ class MaterializedArtifact;
 [[nodiscard]] Weight materialized_weight(const MaterializedArtifact& materialized,
                                          ObjectHandle handle, NumericFormat format,
                                          std::int32_t rows, std::int32_t columns, int device = 0);
+[[nodiscard]] Weight materialized_w8g128_weight(const MaterializedArtifact& materialized,
+                                                ObjectHandle handle, StorageLayout layout,
+                                                std::int32_t rows, std::int32_t columns, int device = 0);
+[[nodiscard]] Weight materialized_volta_qpn_weight(const MaterializedArtifact& materialized,
+    ObjectHandle handle, std::int32_t rows, std::int32_t columns, int device = 0);
 
 // Complete, host-resident row-split tensors. These never expose a device pointer.
 [[nodiscard]] Weight materialized_host_weight(const MaterializedArtifact& materialized,

@@ -84,7 +84,7 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string parameters_json;
-    std::string definition_json; // normalized OpenAI function-tool object for Qwen prompt rendering
+    std::string definition_json; // OpenAI function-tool object for Qwen prompt rendering
     bool strict = false;
 };
 

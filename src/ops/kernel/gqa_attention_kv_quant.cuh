@@ -9,6 +9,7 @@
 
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
 #include <cuda_bf16.h>
@@ -52,6 +53,20 @@ __device__ __forceinline__ std::int8_t gqa_kv_quant_code(float x, float inv_scal
     int q = __float2int_rn(x * inv_scale);
     q     = max(-127, min(127, q));
     return static_cast<std::int8_t>(q);
+}
+
+struct GqaKvQuantPair {
+    __half scale;
+    std::int8_t low, high;
+};
+
+// One warp quantizes a 64-element group from the two represented words per lane.
+__device__ __forceinline__ GqaKvQuantPair gqa_kv_quant_pair(float low, float high) {
+    const float largest = warp_max(fmaxf(fabsf(low), fabsf(high)), 0xffffffffU);
+    const __half scale = __float2half_rn(largest > 0.F ? largest / 127.F : 0.F);
+    const float represented = __half2float(scale);
+    const float inverse = represented > 0.F ? 1.F / represented : 0.F;
+    return {scale, gqa_kv_quant_code(low, inverse), gqa_kv_quant_code(high, inverse)};
 }
 
 // Dequantize 8 consecutive int8 codes (dims [d, d+8), aligned to a multiple of 8

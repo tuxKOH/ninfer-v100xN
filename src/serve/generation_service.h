@@ -9,6 +9,7 @@
 #include "serve/serve_options.h"
 
 #include <chrono>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -36,6 +37,11 @@ struct GenerationMetrics {
     std::uint64_t speculative_accepted_tokens = 0;
     std::uint64_t speculative_fallback_steps  = 0;
     std::vector<std::uint64_t> speculative_accepted_per_position;
+    std::array<std::uint64_t, 2> speculative_proposer_rounds{};
+    std::array<std::uint64_t, 2> speculative_proposer_committed_tokens{};
+    std::array<double, 2> speculative_proposer_wall_seconds{};
+    std::uint64_t speculative_proposer_switches = 0;
+    std::uint64_t speculative_selection_probe_rounds = 0;
     std::uint32_t prefix_cache_hit_tokens     = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::FullReset;
 };

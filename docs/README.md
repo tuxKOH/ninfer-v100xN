@@ -11,7 +11,7 @@ comparison, CUDA 12.8 build and API launch. Other hardware and experiments have 
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, dual-GPU (`--tp 2`) execution, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, tool calls, dual-GPU serving, and YaRN extended context |
 | [TUI / 终端启动器](tui.md) | SSH/local terminal API launch, explicit model/device selection, MTP/DFlash presets, live logs and owned-process stop |
-| [Docker](docker.md) | CUDA 12.8 / V100 image, automatic QUASAR download, custom model URLs, persistent settings and default TUI |
+| [Docker](docker.md) | CUDA 12.8 / V100 image, QUASAR and Qwen4 artifact downloads, custom model URLs, persistent settings and default TUI |
 | [PyQt / Web 控制台](gui.md) | 图形化启动/停止 API、TP/设备、上下文/KV、MTP/DFlash、缓存、并发和采样参数 |
 | [QUASAR performance](performance.md) | local 85K code, concurrent throughput, DFlash JSONL, task matrix, numerical limits and partial GPQA |
 | [llama.cpp / LM Studio](llama-comparison.md) | historical same-Q4_K_M controls and comparison conditions |
@@ -32,6 +32,7 @@ The executable `--help` output is the exact source for command-line option spell
 
 | Model | Weights | Download | Versioned model card source |
 |---|---|---|---|
+| Qwen4-35B-A3B (experimental TP4 native MTP4) | NVFP4 / W8G128 / W16 / FC32 | [Hugging Face](https://huggingface.co/tuxjhtd/Qwen4-35B-A3B-NVFP4-NInfer) | [configuration and quality scope](qwen4-release.md); requires a Qwen4-capable build |
 | Qwen3.8-27B (recommended Text/Vision profile) | `quasar-nvfp4` | [QUASAR v3](https://huggingface.co/MirkoCovizzi/Qwen3.8-27B-QUASAR-NVFP4-NInfer/tree/v3) | [source quality](model-quality.md); Text/MTP/DFlash; optional TP2/TP4 Vision with None/MTP |
 | Qwen3.6-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) | [published model card](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) |
 | Qwen3.6-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) | [published model card](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) |
@@ -81,3 +82,7 @@ Pending implementation work:
 
 - [Linux V100 prebuilt package](prebuilt.md): bundled runtime dependencies, requirements and reproduction.
 - [Docker](docker.md): default QUASAR download/TUI and custom model URLs.
+
+The experimental Qwen4 trial supports text, native GPU image/video, function tools and MTP through the Engine and HTTP serving route. See the [active adaptation reference](qwen4-release.md) for qualification and the [launcher guide](gui.md) for the 27B / 35B selector.
+
+The [Qwen4 TP4 release candidate](qwen4-release.md) collects the five-mode 2K/85K matrix, adaptive full completions and concurrency limits.

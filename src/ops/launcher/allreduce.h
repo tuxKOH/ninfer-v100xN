@@ -28,6 +28,8 @@ struct Tp4PacketRowNormScratch {
 
 void gather_equal_columns_rank0_launch(const Tensor& destination, std::span<const Tensor> parts,
                                        int packs_per_shard, cudaStream_t stream);
+void broadcast_vector_tp4_launch(const Tensor& source,std::span<const Tensor> destinations,
+                                 cudaStream_t stream);
 void broadcast_i32_tp4_launch(const Tensor& source, std::span<const Tensor> destinations,
                               cudaStream_t stream);
 void allreduce_argmax_tp2_launch(std::span<const Tensor> values, std::span<const Tensor> indices,

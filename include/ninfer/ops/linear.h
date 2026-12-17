@@ -22,14 +22,15 @@ namespace ninfer::ops {
  * @brief Permitted private activation-compute profiles for a linear projection.
  *
  * The policy constrains private route selection; it does not select a kernel or prescribe a
- * particular MMA instruction. The public activation and output tensors remain BF16 for every
- * policy.
+ * particular MMA instruction. The represented input/output formats are fixed by
+ * the registered dtype profile; policy does not change those public formats.
  */
 enum class LinearPolicy : std::uint8_t {
     A16Only, ///< Admit only A16 compute profiles.
     AllowA8, ///< Admit either A16 or A8 compute profiles.
     AllowA4, ///< Admit either A16 or A4 compute profiles.
 };
+
 
 /**
  * Returns the caller-owned transient capacity required by Linear for every T in the inclusive
@@ -53,19 +54,32 @@ enum class LinearPolicy : std::uint8_t {
  *     \mathrm{FP32Dequant}(w)_{n,k}\,\mathrm{FP32}(x_{k,t}).
  * @f]
  *
- * `out` stores a BF16 approximation of this ideal result under the named numerical criterion for
+ * `out` stores a represented A16 approximation of this ideal result under the named numerical criterion for
  * the selected private activation-compute path.
  *
  * @par Logical tensors and layout
- * `x` is contiguous, non-null, 16-byte-aligned BF16 `[K,T]`, `w` has logical shape `[N,K]`, and
- * `out` is contiguous, non-null, 16-byte-aligned BF16 `[N,T]`. Every logical extent is positive;
+ * `x` is contiguous, non-null, 16-byte-aligned A16 `[K,T]`, `w` has logical shape `[N,K]`, and
+ * `out` is contiguous, non-null, 16-byte-aligned A16 `[N,T]`. BF16 is the default;
+ * FP16 is admitted only by the control profile below. Every logical extent is positive;
  * in particular, `T=0` is invalid rather than a no-op. Dimension zero is stored fastest. The Op has
  * no bias, activation, residual addition, or transpose mode.
  *
  * @par Supported execution domain
  * Registered execution uses GGML_K `ggml-k256-v1`, RowSplit Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, or W8G32_F16S weights
  * with FP16 scales, block-scaled NVFP4 weights, row-scaled FP8_E4M3FN_ROW_BF16S weights, plus
- * registered contiguous BF16_CTRL problems. Each format owns a finite registry of exact physical
+ * registered BF16_CTRL problems. These use contiguous rows except SM70's
+ * Bf16HcUp16 `[N,K]=[8192,256]` bank: original BF16 words are stored in
+ * `[hidden_tile_16,k_tile_16,stream_4,hidden_16,k_16]` order, where logical
+ * `n=stream*2048+hidden`. SM70 H2048 and HC control geometries
+ * additionally admit represented FP16 input and FP16 or BF16 output with A16Only.
+ * Their mathematical oracle reads those actual FP16 inputs and the original BF16
+ * weight words. Short vocabulary contractions use vector FP32 reductions;
+ * internal projections retain chronological K64 Tensor Core joins across widths.
+ * Measured short K1024/K2048 geometries join their original products in shared
+ * memory within each eight-row CTA, retaining the output and repair boundaries.
+ * FP16 instruction conversion and FP32 reduction are private implementation effects;
+ * this profile is separate from the BF16 activation trajectory.
+ * Each format owns a finite registry of exact physical
  * weight problems and selects its kernel internally; a valid encoding and alignment do not imply
  * arbitrary N/K support. FP8 currently registers `[N,K]` in `{[14336,5120], [16384,5120],
  * [34816,5120], [248320,5120], [5120,6144], [5120,17408]}` at every positive T. The current NVFP4
@@ -80,9 +94,9 @@ enum class LinearPolicy : std::uint8_t {
  *
  * @par Numerical contract
  * Test fixture code materializes the persistent weight as its logical FP32 dequantized matrix.
- * The one Linear oracle accepts that matrix and the FP32 values represented by the BF16 activation,
+ * The one Linear oracle accepts that matrix and the FP32 values represented by the actual BF16/FP16 activation,
  * evaluates every complete dot product with naive FP64 accumulation, and retains the FP64 result.
- * The BF16 output is promoted and compared against that result. Output representation,
+ * The represented output is promoted and compared against that result. Output representation,
  * accumulator precision, activation quantization, staging, reduction order, and kernel schedule
  * are private implementation effects covered by the named tolerance for the selected
  * activation-compute path; none is copied into the oracle. Kernel, schedule, template instance,
@@ -118,10 +132,12 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
             WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * @brief Applies the A16-only form of the bias-free matrix projection.
+ * @brief Applies a workspace-free A16-only bias-free matrix projection.
  *
- * @details This overload admits only A16 compute and requires no transient workspace. All tensor,
- * weight, aliasing, and execution-domain requirements of the policy-bearing overload apply.
+ * @details This overload admits only A16 routes with zero transient capacity.
+ * SM70 native BF16/FP16 prefill at T>64 uses caller-owned instruction images;
+ * BF16 also uses error norms. These require the policy-bearing overload and its queried workspace.
+ * All tensor, weight, aliasing and execution-domain requirements apply.
  *
  * @param[in] x Contiguous BF16 input matrix `[K,T]`.
  * @param[in] w Logical weight matrix `[N,K]` in a registered persistent format and layout.

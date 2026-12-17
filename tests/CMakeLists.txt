@@ -46,6 +46,29 @@ function(ninfer_add_linear_test name source)
     LIBRARIES ninfer_ops)
 endfunction()
 
+ninfer_add_test(ninfer_tiktoken_bpe_test NEEDS_SOURCE_DIR
+  SOURCES text/test_tiktoken_bpe.cpp
+  LIBRARIES ninfer_text ninfer_core)
+set_tests_properties(ninfer_tiktoken_bpe_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen4_protocol_test NEEDS_SOURCE_DIR
+  SOURCES targets/qwen4_35b_a3b/test_protocol.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_protocol_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen4_frontend_test NEEDS_SOURCE_DIR
+  SOURCES targets/qwen4_35b_a3b/test_frontend.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_frontend_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen4_engine_test
+  SOURCES targets/qwen4_35b_a3b/test_engine.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_engine_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen4_dflash_engine_test
+  SOURCES targets/qwen4_35b_a3b/test_dflash_engine.cpp
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_dflash_engine_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_add_test(ninfer_qwen4_draft_selection_test
+  SOURCES targets/qwen4_35b_a3b/test_draft_selection.cpp)
+
 ninfer_add_op_test(ninfer_host_vision_test
   SOURCES ops/test_host_vision.cpp
   LIBRARIES ninfer_host_ops)
@@ -61,11 +84,75 @@ function(ninfer_add_fused_linear_test name source common)
 endfunction()
 
 ninfer_add_linear_test(ninfer_fp8_block_test ops/linear/test_fp8_block.cpp)
+ninfer_add_op_test(ninfer_ngram_hash_test
+  SOURCES ops/test_ngram_hash.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_causal_proposal_test
+  SOURCES ops/test_causal_proposal.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_causal_swa_test
+  SOURCES ops/test_causal_swa.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_dflash2_state_test
+  SOURCES ops/test_dflash2_state.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_dflash2_linear_test
+  SOURCES ops/test_dflash2_linear.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_dflash2_fp8_linear_test
+  SOURCES ops/test_dflash2_fp8_linear.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_lexical_features_test
+  SOURCES ops/test_lexical_features.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gqa_attention_selected_test
+  SOURCES ops/test_gqa_attention_selected.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_sparse_moe_nvfp4_test
+  SOURCES ops/test_sparse_moe_nvfp4.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gated_residual_test
+  SOURCES ops/test_gated_residual.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gated_residual_w16_tp2_test
+  SOURCES ops/test_gated_residual_w16_tp2.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_grouped_sparse_index_test
+  SOURCES ops/test_grouped_sparse_index.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_grouped_key_cache_test
+  SOURCES ops/test_grouped_key_cache.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_mtp_draft_input_test
+  SOURCES ops/test_mtp_draft_input.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_fp8_block_composites_test
   SOURCES ops/test_fp8_block_composites.cpp ops/linear_swiglu/linear_swiglu_test_common.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_fp8_load_plan_test
   SOURCES targets/qwen3_8_27b/test_fp8_load_plan.cpp
+  LIBRARIES ninfer_engine)
+ninfer_add_op_test(ninfer_qwen4_load_plan_test
+  SOURCES targets/qwen4_35b_a3b/test_load_plan.cpp
+  LIBRARIES ninfer_engine)
+target_include_directories(ninfer_qwen4_load_plan_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_27b/export
+  ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6_35b_a3b/export)
+ninfer_add_op_test(ninfer_qwen4_materialization_test
+  SOURCES targets/qwen4_35b_a3b/test_materialization.cpp
+  LIBRARIES ninfer_engine)
+ninfer_add_op_test(ninfer_qwen4_text_decoder_test
+  SOURCES targets/qwen4_35b_a3b/test_text_decoder.cpp
+  LIBRARIES ninfer_engine)
+ninfer_add_op_test(ninfer_qwen4_dflash_companion_test
+  SOURCES targets/qwen4_35b_a3b/test_dflash_companion.cpp
+  LIBRARIES ninfer_engine)
+ninfer_add_op_test(ninfer_qwen4_dflash_long_state_test
+  SOURCES targets/qwen4_35b_a3b/test_dflash_long_state.cpp
+  LIBRARIES ninfer_engine)
+ninfer_add_op_test(ninfer_qwen4_mixed_speculation_test
+  SOURCES targets/qwen4_35b_a3b/test_mixed_speculation.cpp
   LIBRARIES ninfer_engine)
 target_include_directories(ninfer_fp8_load_plan_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
@@ -77,6 +164,9 @@ ninfer_add_test(ninfer_artifact_reader_test
   LIBRARIES ninfer_artifact)
 ninfer_add_test(ninfer_artifact_materialization_test
   SOURCES test_artifact_materialization.cpp
+  LIBRARIES ninfer_artifact)
+ninfer_add_test(ninfer_artifact_mapped_host_test
+  SOURCES test_artifact_mapped_host.cu
   LIBRARIES ninfer_artifact)
 # Host-only: no artifact, no device. Byte-level TP2 shard slice geometry per storage layout.
 ninfer_add_test(ninfer_tensor_slice_test
@@ -128,6 +218,7 @@ target_include_directories(ninfer_qwen3_6_frontend_test PRIVATE
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/export
   ${PROJECT_SOURCE_DIR}/src/targets/qwen3_6/impl)
 add_test(NAME ninfer_thinking_budget_test COMMAND ninfer_qwen3_6_frontend_test --thinking-budget)
+add_test(NAME ninfer_qwen3_6_text_frontend_test COMMAND ninfer_qwen3_6_frontend_test --text)
 ninfer_add_test(ninfer_tokenizer_control_test
   SOURCES targets/qwen3_6/test_tokenizer_control.cpp
   NEEDS_SOURCE_DIR
@@ -398,6 +489,18 @@ ninfer_add_op_test(ninfer_allreduce_test
 ninfer_add_op_test(ninfer_allreduce_tp4_test
   SOURCES ops/test_allreduce_tp4.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_allgather_columns_test
+  SOURCES ops/test_allgather_columns.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_argmax_packet_tp2_test
+  SOURCES ops/test_argmax_packet_tp2.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_argmax_packet_tp4_test
+  SOURCES ops/test_argmax_packet_tp4.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_device_collective4_test
+  SOURCES ops/test_device_collective4.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_linear_tp4_test
   SOURCES ops/test_linear_tp4.cpp
   LIBRARIES ninfer_ops)
@@ -524,14 +627,29 @@ ninfer_add_linear_test(ninfer_linear_volta_tp4_a16_test ops/linear/test_volta_tp
 ninfer_add_linear_test(ninfer_linear_nvfp4_a4_test ops/linear/test_nvfp4_a4.cpp)
 ninfer_add_linear_test(ninfer_linear_fp8_a16_test ops/linear/test_fp8_a16.cpp)
 ninfer_add_linear_test(ninfer_linear_fp8_a8_test ops/linear/test_fp8_a8.cpp)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  ninfer_add_op_test(ninfer_bf16_head_bound_test
+    SOURCES ops/linear/test_bf16_head_bound.cpp ops/linear/bf16_head_oracle.cu
+    LIBRARIES ninfer_ops ninfer_artifact)
+endif()
+
 ninfer_add_op_test(ninfer_linear_bf16_a16_test
   SOURCES ops/linear/test_bf16_a16.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_attn_input_proj_test
   SOURCES ops/test_attn_input_proj.cpp
   LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_volta_bf16_qsa_test
+  SOURCES ops/test_volta_bf16_qsa.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_volta_w8_tp2_test
+  SOURCES ops/test_volta_w8_tp2.cpp
+  LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES ops/test_gdn_input_proj.cpp
+  LIBRARIES ninfer_ops)
+ninfer_add_op_test(ninfer_gdn_input_native_test
+  SOURCES ops/test_gdn_input_native.cpp
   LIBRARIES ninfer_ops)
 ninfer_add_op_test(ninfer_gdn_input_proj_conv_snapshot_test
   SOURCES ops/test_gdn_input_proj_conv_snapshot.cpp

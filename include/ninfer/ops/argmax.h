@@ -35,6 +35,7 @@ void argmax_with_value(const Tensor& logits, Tensor& values, Tensor& indices,
  * Merges local argmax results gathered as values/indices [R,T], R=2 or 4, into token IDs [T].
  * Rank r's local indices are offset by r * `first_shard_rows`; equal values select the
  * lower global token ID.  Inputs and output are contiguous and non-overlapping.
+ * first_shard_rows==0 admits indices already expressed as global token IDs.
  */
 void merge_argmax_shards(const Tensor& values, const Tensor& indices, Tensor& out,
                          std::int32_t first_shard_rows, cudaStream_t stream);

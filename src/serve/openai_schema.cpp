@@ -13,6 +13,7 @@ namespace ninfer::serve {
 namespace {
 
 using Json = nlohmann::json;
+using RequestJson = nlohmann::ordered_json;
 
 Json completion_usage_json(const CompletionUsage& usage) {
     return Json{{"prompt_tokens", usage.prompt_tokens},
@@ -43,24 +44,24 @@ ChatRole parse_message_role(const std::string& role) {
     bad_request("unsupported role: " + role, "messages", "unsupported_role");
 }
 
-const Json& require_object(const Json& body) {
+const RequestJson& require_object(const RequestJson& body) {
     if (!body.is_object()) { bad_request("request body must be a JSON object"); }
     return body;
 }
 
-bool get_bool(const Json& obj, const char* key, bool fallback) {
+bool get_bool(const RequestJson& obj, const char* key, bool fallback) {
     if (!obj.contains(key) || obj.at(key).is_null()) { return fallback; }
     if (!obj.at(key).is_boolean()) { bad_request(std::string(key) + " must be a boolean", key); }
     return obj.at(key).get<bool>();
 }
 
-std::optional<double> get_number(const Json& obj, const char* key) {
+std::optional<double> get_number(const RequestJson& obj, const char* key) {
     if (!obj.contains(key) || obj.at(key).is_null()) { return std::nullopt; }
     if (!obj.at(key).is_number()) { bad_request(std::string(key) + " must be a number", key); }
     return obj.at(key).get<double>();
 }
 
-std::optional<int> get_int(const Json& obj, const char* key) {
+std::optional<int> get_int(const RequestJson& obj, const char* key) {
     if (!obj.contains(key) || obj.at(key).is_null()) { return std::nullopt; }
     if (!obj.at(key).is_number_integer()) {
         bad_request(std::string(key) + " must be an integer", key);
@@ -79,7 +80,7 @@ std::optional<int> get_int(const Json& obj, const char* key) {
     return static_cast<int>(value);
 }
 
-std::optional<std::uint64_t> get_u64(const Json& obj, const char* key) {
+std::optional<std::uint64_t> get_u64(const RequestJson& obj, const char* key) {
     if (!obj.contains(key) || obj.at(key).is_null()) { return std::nullopt; }
     if (!obj.at(key).is_number_integer()) {
         bad_request(std::string(key) + " must be a nonnegative integer", key);
@@ -98,7 +99,7 @@ bool is_valid_function_name(const std::string& name) {
     return true;
 }
 
-std::string require_function_name(const Json& obj, const char* param) {
+std::string require_function_name(const RequestJson& obj, const char* param) {
     if (!obj.contains("name") || !obj.at("name").is_string()) {
         bad_request("function name must be a string", param);
     }
@@ -116,11 +117,11 @@ bool has_tool_named(const GenerationRequest& req, const std::string& name) {
     return false;
 }
 
-ninfer::product::media_acquire::Source parse_media_url(const Json& part, const char* field) {
+ninfer::product::media_acquire::Source parse_media_url(const RequestJson& part, const char* field) {
     if (!part.contains(field)) {
         bad_request(std::string(field) + " content part must contain " + field, "messages");
     }
-    const Json& value = part.at(field);
+    const RequestJson& value = part.at(field);
     std::string url;
     if (value.is_string()) {
         url = value.get<std::string>();
@@ -143,7 +144,7 @@ ninfer::product::media_acquire::Source parse_media_url(const Json& part, const c
     return source;
 }
 
-void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index) {
+void parse_content_parts(const RequestJson& content, ChatTurn& turn, std::size_t index) {
     if (content.is_string()) {
         turn.content.push_back(ContentPart{ContentKind::Text, content.get<std::string>(), "text"});
         return;
@@ -152,7 +153,7 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
         bad_request("message " + std::to_string(index) + " content must be a string or array",
                     "messages");
     }
-    for (const Json& part : content) {
+    for (const RequestJson& part : content) {
         if (!part.is_object() || !part.contains("type") || !part.at("type").is_string()) {
             bad_request("message " + std::to_string(index) +
                             " content parts must be objects with a string 'type'",
@@ -185,10 +186,10 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
     }
 }
 
-std::vector<ToolCall> parse_assistant_tool_calls(const Json& item, std::size_t index) {
+std::vector<ToolCall> parse_assistant_tool_calls(const RequestJson& item, std::size_t index) {
     std::vector<ToolCall> calls;
     if (!item.contains("tool_calls") || item.at("tool_calls").is_null()) { return calls; }
-    const Json& tool_calls = item.at("tool_calls");
+    const RequestJson& tool_calls = item.at("tool_calls");
     if (!tool_calls.is_array() || tool_calls.empty()) {
         bad_request("assistant message " + std::to_string(index) +
                         " tool_calls must be a non-empty array",
@@ -196,7 +197,7 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& item, std::size_t i
     }
     calls.reserve(tool_calls.size());
     for (std::size_t i = 0; i < tool_calls.size(); ++i) {
-        const Json& call = tool_calls.at(i);
+        const RequestJson& call = tool_calls.at(i);
         if (!call.is_object()) { bad_request("tool_calls entries must be objects", "messages"); }
         if (!call.contains("id") || !call.at("id").is_string() ||
             call.at("id").get<std::string>().empty()) {
@@ -210,7 +211,7 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& item, std::size_t i
         if (!call.contains("function") || !call.at("function").is_object()) {
             bad_request("tool_calls entries must contain a function object", "messages");
         }
-        const Json& fn = call.at("function");
+        const RequestJson& fn = call.at("function");
         ToolCall out;
         out.id   = call.at("id").get<std::string>();
         out.name = require_function_name(fn, "messages");
@@ -218,7 +219,7 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& item, std::size_t i
             bad_request("function tool_calls must contain string arguments", "messages");
         }
         out.arguments_json = fn.at("arguments").get<std::string>();
-        const Json parsed  = Json::parse(out.arguments_json, nullptr, false);
+        const RequestJson parsed  = RequestJson::parse(out.arguments_json, nullptr, false);
         if (parsed.is_discarded() || !parsed.is_object()) {
             bad_request("function tool_call arguments must be a JSON object string", "messages");
         }
@@ -227,14 +228,14 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& item, std::size_t i
     return calls;
 }
 
-void parse_messages(const Json& body, GenerationRequest& out) {
+void parse_messages(const RequestJson& body, GenerationRequest& out) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
-    const Json& messages = body.at("messages");
+    const RequestJson& messages = body.at("messages");
     if (!messages.is_array() || messages.empty()) {
         bad_request("messages must be a non-empty array", "messages");
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {
-        const Json& item = messages.at(i);
+        const RequestJson& item = messages.at(i);
         if (!item.is_object()) {
             bad_request("message " + std::to_string(i) + " must be an object", "messages");
         }
@@ -300,13 +301,13 @@ void parse_messages(const Json& body, GenerationRequest& out) {
     }
 }
 
-void parse_tools(const Json& body, GenerationRequest& out) {
+void parse_tools(const RequestJson& body, GenerationRequest& out) {
     if (!body.contains("tools") || body.at("tools").is_null()) { return; }
-    const Json& tools = body.at("tools");
+    const RequestJson& tools = body.at("tools");
     if (!tools.is_array()) { bad_request("tools must be an array", "tools"); }
     out.tools.reserve(tools.size());
     for (std::size_t i = 0; i < tools.size(); ++i) {
-        const Json& item = tools.at(i);
+        const RequestJson& item = tools.at(i);
         if (!item.is_object()) { bad_request("tools entries must be objects", "tools"); }
         if (!item.contains("type") || !item.at("type").is_string()) {
             bad_request("tools entries must contain a string type", "tools");
@@ -317,8 +318,7 @@ void parse_tools(const Json& body, GenerationRequest& out) {
         if (!item.contains("function") || !item.at("function").is_object()) {
             bad_request("function tools must contain a function object", "tools");
         }
-        Json normalized = item;
-        Json& fn        = normalized["function"];
+        const RequestJson& fn = item.at("function");
         ToolDefinition tool;
         tool.name = require_function_name(fn, "tools");
         if (fn.contains("description") && !fn.at("description").is_null()) {
@@ -327,29 +327,28 @@ void parse_tools(const Json& body, GenerationRequest& out) {
             }
             tool.description = fn.at("description").get<std::string>();
         }
-        if (!fn.contains("parameters") || fn.at("parameters").is_null()) {
-            fn["parameters"] = Json{{"type", "object"}, {"properties", Json::object()}};
+        if (fn.contains("parameters") && !fn.at("parameters").is_null()) {
+            if (!fn.at("parameters").is_object()) {
+                bad_request("function parameters must be a JSON object", "tools");
+            }
+            tool.parameters_json = fn.at("parameters").dump();
+        } else {
+            tool.parameters_json = R"({"type":"object","properties":{}})";
         }
-        if (!fn.at("parameters").is_object()) {
-            bad_request("function parameters must be a JSON object", "tools");
-        }
-        tool.parameters_json = fn.at("parameters").dump();
         if (fn.contains("strict") && !fn.at("strict").is_null()) {
             if (!fn.at("strict").is_boolean()) {
                 bad_request("function strict must be a boolean", "tools");
             }
             tool.strict = fn.at("strict").get<bool>();
-        } else {
-            fn["strict"] = false;
         }
-        tool.definition_json = normalized.dump();
+        tool.definition_json = item.dump();
         out.tools.push_back(std::move(tool));
     }
 }
 
-void parse_tool_choice(const Json& body, GenerationRequest& out) {
+void parse_tool_choice(const RequestJson& body, GenerationRequest& out) {
     if (!body.contains("tool_choice") || body.at("tool_choice").is_null()) { return; }
-    const Json& choice = body.at("tool_choice");
+    const RequestJson& choice = body.at("tool_choice");
     if (choice.is_string()) {
         const std::string value = choice.get<std::string>();
         if (value == "none") {
@@ -386,9 +385,9 @@ void parse_tool_choice(const Json& body, GenerationRequest& out) {
     }
 }
 
-void parse_stop(const Json& body, GenerationRequest& out) {
+void parse_stop(const RequestJson& body, GenerationRequest& out) {
     if (!body.contains("stop") || body.at("stop").is_null()) { return; }
-    const Json& stop = body.at("stop");
+    const RequestJson& stop = body.at("stop");
     if (stop.is_string()) {
         if (!stop.get<std::string>().empty()) {
             out.stop_strings.push_back(stop.get<std::string>());
@@ -396,7 +395,7 @@ void parse_stop(const Json& body, GenerationRequest& out) {
         return;
     }
     if (stop.is_array()) {
-        for (const Json& s : stop) {
+        for (const RequestJson& s : stop) {
             if (!s.is_string()) { bad_request("stop entries must be strings", "stop"); }
             if (!s.get<std::string>().empty()) { out.stop_strings.push_back(s.get<std::string>()); }
         }
@@ -405,7 +404,7 @@ void parse_stop(const Json& body, GenerationRequest& out) {
     bad_request("stop must be a string or array of strings", "stop");
 }
 
-void parse_sampling(const Json& body, GenerationRequest& out) {
+void parse_sampling(const RequestJson& body, GenerationRequest& out) {
     SamplingParams& s   = out.sampling;
     s.temperature       = get_number(body, "temperature");
     s.top_p             = get_number(body, "top_p");
@@ -414,7 +413,7 @@ void parse_sampling(const Json& body, GenerationRequest& out) {
     s.frequency_penalty = get_number(body, "frequency_penalty");
     s.seed              = get_u64(body, "seed");
     if (body.contains("logit_bias") && !body.at("logit_bias").is_null()) {
-        const Json& bias = body.at("logit_bias");
+        const RequestJson& bias = body.at("logit_bias");
         if (!bias.is_object()) { bad_request("logit_bias must be an object", "logit_bias"); }
         for (auto it = bias.begin(); it != bias.end(); ++it) {
             if (!it.value().is_number()) {
@@ -439,7 +438,7 @@ void parse_sampling(const Json& body, GenerationRequest& out) {
     }
 }
 
-void reject_unsupported_features(const Json& body) {
+void reject_unsupported_features(const RequestJson& body) {
     for (const char* key : {"functions", "function_call"}) {
         if (body.contains(key) && !body.at(key).is_null()) {
             ApiError error;
@@ -450,7 +449,7 @@ void reject_unsupported_features(const Json& body) {
         }
     }
     if (body.contains("response_format") && !body.at("response_format").is_null()) {
-        const Json& fmt  = body.at("response_format");
+        const RequestJson& fmt  = body.at("response_format");
         std::string type = fmt.is_object() && fmt.contains("type") && fmt.at("type").is_string()
                                ? fmt.at("type").get<std::string>()
                                : std::string();
@@ -484,20 +483,19 @@ Json tool_calls_json(const std::vector<ToolCall>& tool_calls, bool include_index
 
 std::string sse_event(const Json& payload) { return "data: " + payload.dump() + "\n\n"; }
 
-} // namespace
-
-std::optional<bool> parse_openai_preserve_thinking(const Json& body) {
+template <class BodyJson>
+std::optional<bool> read_preserve_thinking(const BodyJson& body) {
     std::optional<bool> top_level;
     if (body.contains("preserve_thinking") && !body.at("preserve_thinking").is_null()) {
         if (!body.at("preserve_thinking").is_boolean()) {
             bad_request("preserve_thinking must be a boolean or null", "preserve_thinking");
         }
-        top_level = body.at("preserve_thinking").get<bool>();
+        top_level = body.at("preserve_thinking").template get<bool>();
     }
 
     std::optional<bool> template_value;
     if (body.contains("chat_template_kwargs")) {
-        const Json& kwargs = body.at("chat_template_kwargs");
+        const BodyJson& kwargs = body.at("chat_template_kwargs");
         if (!kwargs.is_object()) {
             bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
         }
@@ -512,7 +510,7 @@ std::optional<bool> parse_openai_preserve_thinking(const Json& body) {
                 bad_request("chat_template_kwargs.preserve_thinking must be a boolean or null",
                             "chat_template_kwargs");
             }
-            template_value = kwargs.at("preserve_thinking").get<bool>();
+            template_value = kwargs.at("preserve_thinking").template get<bool>();
         }
     }
 
@@ -523,7 +521,13 @@ std::optional<bool> parse_openai_preserve_thinking(const Json& body) {
     return template_value ? template_value : top_level;
 }
 
-void parse_openai_reasoning_effort(const Json& body, GenerationRequest& out) {
+} // namespace
+
+std::optional<bool> parse_openai_preserve_thinking(const Json& body) {
+    return read_preserve_thinking(body);
+}
+
+void parse_openai_reasoning_effort(const RequestJson& body, GenerationRequest& out) {
     if (!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) { return; }
     if (!body.at("reasoning_effort").is_string()) {
         bad_request("reasoning_effort must be a string or null", "reasoning_effort");
@@ -539,7 +543,7 @@ void parse_openai_reasoning_effort(const Json& body, GenerationRequest& out) {
     out.reasoning_effort_param = "reasoning_effort";
 }
 
-GenerationRequest parse_chat_completion_request(const Json& body, const RequestLimits& limits) {
+GenerationRequest parse_chat_completion_request(const RequestJson& body, const RequestLimits& limits) {
     require_object(body);
     reject_unsupported_features(body);
 
@@ -568,7 +572,7 @@ GenerationRequest parse_chat_completion_request(const Json& body, const RequestL
         if (*budget <= 0) { bad_request("thinking_budget must be positive", "thinking_budget"); }
         out.thinking_budget = static_cast<std::uint32_t>(*budget);
     }
-    out.preserve_thinking = parse_openai_preserve_thinking(body);
+    out.preserve_thinking = read_preserve_thinking(body);
 
     std::optional<int> max_tokens = get_int(body, "max_completion_tokens");
     if (!max_tokens) { max_tokens = get_int(body, "max_tokens"); }

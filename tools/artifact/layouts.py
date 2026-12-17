@@ -73,6 +73,9 @@ _DIRECT_DTYPES = {
     "BF16": torch.bfloat16,
     "FP32": torch.float32,
     "I32": torch.int32,
+    "I64": torch.int64,
+    "U8": torch.uint8,
+    "FP8_E4M3FN": torch.float8_e4m3fn,
 }
 
 
@@ -81,7 +84,7 @@ def encode_direct(tensor: torch.Tensor, format: str | DirectFormat) -> bytes:
 
     spec = _format(format)
     if not isinstance(spec, DirectFormat):
-        raise ValueError("direct encoding requires BF16, FP32, or I32")
+        raise ValueError("direct encoding requires a registered direct numeric format")
     expected_dtype = _DIRECT_DTYPES[spec.name]
     if tensor.dtype != expected_dtype:
         raise TypeError(
@@ -125,7 +128,7 @@ def decode_direct(
 
     spec = _format(format)
     if not isinstance(spec, DirectFormat):
-        raise ValueError("direct decoding requires BF16, FP32, or I32")
+        raise ValueError("direct decoding requires a registered direct numeric format")
     dims = _shape(shape)
     if len(dims) > 16:
         raise ValueError("contiguous-le-v1 supports rank 0 through 16")
@@ -228,6 +231,40 @@ def dequantize_fp8_row_scaled(
     return (codes.view(torch.float8_e4m3fn).float() * scales.float().unsqueeze(1)).to(
         dtype
     )
+
+
+def encode_volta_qpn_fp8(code_words: torch.Tensor, row_scales: torch.Tensor,
+                         shape: Sequence[int]) -> bytes:
+    """Relocate exact E4M3FN words into N32/K128 QPN instruction order."""
+    size = encoded_size("volta-qpn-n32-k128-v1", "FP8_E4M3FN_ROW_BF16S", shape)
+    geometry = row_scale_geometry("FP8_E4M3FN_ROW_BF16S", shape)
+    codes = _exact_uint8_matrix(code_words, (geometry.n, geometry.k), "QPN FP8 codes")
+    scales = _exact_bf16_vector(row_scales, geometry.n, "QPN FP8 scales")
+    _validate_fp8_row_words(codes, scales)
+    # row=8*q+r; lane=(r&3)|(q<<2)|((r&4)<<2).
+    lane_rows = [8 * ((lane >> 2) & 3) + (lane & 3) + ((lane >> 4) * 4)
+                 for lane in range(32)]
+    ordered = codes.reshape(geometry.n // 32, 32, geometry.k // 128, 8, 16)
+    ordered = ordered[:, lane_rows].permute(0, 2, 3, 1, 4).contiguous()
+    payload = bytearray(size)
+    payload[:geometry.code_plane_bytes] = ordered.numpy().tobytes()
+    payload[geometry.scale_plane_offset:] = encode_direct(scales, "BF16")
+    return bytes(payload)
+
+
+def decode_volta_qpn_fp8_words(payload: Payload, shape: Sequence[int]
+                              ) -> tuple[torch.Tensor, torch.Tensor]:
+    size = encoded_size("volta-qpn-n32-k128-v1", "FP8_E4M3FN_ROW_BF16S", shape)
+    if _payload_length(payload) != size:
+        raise ValueError("QPN FP8 payload size differs from its shape")
+    geometry = row_scale_geometry("FP8_E4M3FN_ROW_BF16S", shape)
+    raw = _payload_tensor(payload, torch.device("cpu"))
+    tiles = raw[:geometry.code_plane_bytes].reshape(geometry.n // 32, geometry.k // 128, 8, 32, 16)
+    row_lanes = [(r & 3) | ((r // 8) << 2) | ((r & 4) << 2) for r in range(32)]
+    codes = tiles.permute(0, 3, 1, 2, 4)[:, row_lanes].contiguous().reshape(geometry.n, geometry.k)
+    scales = decode_direct(raw[geometry.scale_plane_offset:], "BF16", (geometry.n,))
+    _validate_fp8_row_words(codes, scales)
+    return codes, scales
 
 
 def swizzle_nvfp4_scales(
@@ -855,12 +892,14 @@ __all__ = [
     "block_scale_geometry",
     "decode_direct",
     "decode_fp8_row_scaled_words",
+    "decode_volta_qpn_fp8_words",
     "decode_nvfp4_words",
     "decode_row_split_codes",
     "dequantize_fp8_row_scaled",
     "dequantize_row_split",
     "encode_direct",
     "encode_fp8_row_scaled",
+    "encode_volta_qpn_fp8",
     "encode_nvfp4",
     "encode_row_split",
     "encoded_size",

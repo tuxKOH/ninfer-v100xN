@@ -15,7 +15,7 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHeads = 48;
+
 
 constexpr PointwiseCriterion kGdnGatingFp32{/*absolute=*/1.0e-7, /*relative=*/2.2e-7};
 
@@ -46,7 +46,7 @@ void gating_oracle(const std::vector<float>& a, const std::vector<float>& b,
     g.resize(a.size());
     beta.resize(b.size());
     for (std::size_t i = 0; i < a.size(); ++i) {
-        const std::size_t head = i % kHeads;
+        const std::size_t head = i % a_log.size();
         const double av        = static_cast<double>(a[i]);
         const double bv        = static_cast<double>(b[i]);
         const double bias      = static_cast<double>(dt_bias[head]);
@@ -56,7 +56,7 @@ void gating_oracle(const std::vector<float>& a, const std::vector<float>& b,
     }
 }
 
-int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendentals) {
+int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendentals, int kHeads=48, bool native_bf16=false) {
     const std::size_t elements = static_cast<std::size_t>(kHeads) * tokens;
     std::vector<float> a(elements), b(elements), a_log(kHeads), dt_bias(kHeads);
     fill_uniform(a, seed, -8.0F, 8.0F);
@@ -72,6 +72,7 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     }
     round_to_bf16(a);
     round_to_bf16(b);
+    if(native_bf16){round_to_bf16(a_log);round_to_bf16(dt_bias);}
 
     std::vector<double> reference_g, reference_beta;
     gating_oracle(a, b, a_log, dt_bias, reference_g, reference_beta);
@@ -80,8 +81,8 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
     const std::vector<std::uint16_t> b_bits = bf16_bits(b);
     DeviceBuffer device_a                   = to_device(a_bits);
     DeviceBuffer device_b                   = to_device(b_bits);
-    DeviceBuffer device_a_log               = to_device(a_log);
-    DeviceBuffer device_dt_bias             = to_device(dt_bias);
+    DeviceBuffer device_a_log               = native_bf16?to_device_bf16(a_log):to_device(a_log);
+    DeviceBuffer device_dt_bias             = native_bf16?to_device_bf16(dt_bias):to_device(dt_bias);
     GuardedDeviceBuffer device_g(elements * sizeof(float));
     GuardedDeviceBuffer device_beta(elements * sizeof(float));
     device_g.fill(0xff);
@@ -89,8 +90,8 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
 
     Tensor tensor_a(device_a.p, DType::BF16, {kHeads, tokens});
     Tensor tensor_b(device_b.p, DType::BF16, {kHeads, tokens});
-    Tensor tensor_a_log(device_a_log.p, DType::FP32, {kHeads});
-    Tensor tensor_dt_bias(device_dt_bias.p, DType::FP32, {kHeads});
+    Tensor tensor_a_log(device_a_log.p, native_bf16?DType::BF16:DType::FP32, {kHeads});
+    Tensor tensor_dt_bias(device_dt_bias.p, native_bf16?DType::BF16:DType::FP32, {kHeads});
     Tensor tensor_g(device_g.data(), DType::FP32, {kHeads, tokens});
     Tensor tensor_beta(device_beta.data(), DType::FP32, {kHeads, tokens});
 
@@ -111,10 +112,15 @@ int run_case(std::int32_t tokens, std::uint32_t seed, bool stress_transcendental
                              from_device<std::uint16_t>(device_a, elements), a_bits);
     failures += verify_exact((label + " b immutable").c_str(),
                              from_device<std::uint16_t>(device_b, elements), b_bits);
+    if(native_bf16){
+        failures+=verify_exact("native BF16 A_log immutable",from_device<std::uint16_t>(device_a_log,a_log.size()),bf16_bits(a_log));
+        failures+=verify_exact("native BF16 bias immutable",from_device<std::uint16_t>(device_dt_bias,dt_bias.size()),bf16_bits(dt_bias));
+    }else{
     failures += verify_exact((label + " A_log immutable").c_str(),
                              from_device<float>(device_a_log, a_log.size()), a_log);
     failures += verify_exact((label + " dt_bias immutable").c_str(),
                              from_device<float>(device_dt_bias, dt_bias.size()), dt_bias);
+    }
     return failures;
 }
 
@@ -132,6 +138,9 @@ int main() {
     failures += run_case(128, 0x303u, false);
     failures += run_case(4096, 0x404u, false);
     failures += run_case(17, 0x505u, true);
+
+    for(int heads:{8,16,32})for(int width:{1,5,6,1024})
+        failures+=run_case(width,0x606u,false,heads,true);
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_gating correctness\n";
     return failures == 0 ? 0 : 1;

@@ -82,7 +82,7 @@ __global__ __launch_bounds__(SplitK * 32, 32 / SplitK) void bf16_volta_qpn_kerne
 } // namespace
 
 void launch_bf16_volta_qpn(const Tensor& x, const Weight& weight, Tensor& out,
-                           cudaStream_t stream) {
+                           WorkspaceArena*, cudaStream_t stream) {
     bf16_volta_qpn_kernel<4><<<weight.n / 32, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data),
         static_cast<const __nv_bfloat16*>(weight.qdata),

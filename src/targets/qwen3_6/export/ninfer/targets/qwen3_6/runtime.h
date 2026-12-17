@@ -17,6 +17,20 @@ struct ExecutionContext;
 
 namespace ninfer::targets::qwen3_6 {
 
+// Sparse retrieval in this family inverts Text1D RoPE. Media must keep the
+// complete dense resident history, including native MTP lookahead.
+inline std::uint32_t ram_vision_context_limit(std::uint32_t context,
+                                                std::uint32_t chunk,
+                                                std::uint32_t drafts) noexcept {
+    const auto dense=RamKvOptions::dense_vision_limit(chunk,drafts);
+    return context<dense?context:dense;
+}
+inline std::uint32_t media_context_limit(const EngineOptions& options) noexcept {
+    return options.ram_kv.gpu_tokens
+        ?ram_vision_context_limit(options.max_context,options.prefill_chunk,options.speculative.draft_tokens)
+        :options.max_context;
+}
+
 enum class TextPhase {
     Prefill,
     Verify,

@@ -64,6 +64,8 @@ struct BenchOptions {
     std::uint32_t prefill_chunk    = kDefaultPrefillChunk;
     KvCacheStorage kv_cache        = KvCacheStorage::BFloat16;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
+    DraftSelectionPolicy draft_selection = DraftSelectionPolicy::Fixed;
+    std::uint32_t draft_selection_interval = 512;
     std::uint32_t mtp_draft_tokens = 0;
     ProposalHead proposal_head     = ProposalHead::Full;
     int device                     = 0;
@@ -73,6 +75,13 @@ struct BenchOptions {
     RamKvOptions ram_kv;
     bool volta_long_attention = false;
     bool volta_fast_decode = false;
+    bool qwen4_short_dense_attention = false;
+    bool qwen4_df2_row_prefill = false;
+    bool qwen4_mtp4_draft_dense_attention = false;
+    bool qwen4_mtp4_target_dense_attention = false;
+    bool qwen4_mtp4_early_verify = false;
+    bool qwen4_hcx_w16 = false;
+    bool qwen4_mtp4_long_context = false;
     std::vector<int> devices;
     bool use_cuda_graph            = true;
     bool profile_measured          = false;
@@ -109,6 +118,7 @@ struct Stats {
 };
 
 struct BenchEnvironment {
+    double ram_kv_context_per_gpu_token = 1.7;
     std::string gpu_name;
     std::string cuda_runtime_version;
     std::string cuda_driver_version;
@@ -127,11 +137,20 @@ struct BenchEnvironment {
     std::uint32_t prefill_chunk                    = kDefaultPrefillChunk;
     KvCacheStorage kv_cache                        = KvCacheStorage::BFloat16;
     SpeculativeBackend speculative_backend         = SpeculativeBackend::None;
+    DraftSelectionPolicy draft_selection = DraftSelectionPolicy::Fixed;
+    std::uint32_t draft_selection_interval = 512;
     std::uint32_t mtp_draft_tokens                 = 0;
     ProposalHead proposal_head                     = ProposalHead::Full;
     bool use_cuda_graph                            = true;
     bool volta_long_attention                      = false;
     bool volta_fast_decode = false;
+    bool qwen4_short_dense_attention = false;
+    bool qwen4_df2_row_prefill = false;
+    bool qwen4_mtp4_draft_dense_attention = false;
+    bool qwen4_mtp4_target_dense_attention = false;
+    bool qwen4_mtp4_early_verify = false;
+    bool qwen4_hcx_w16 = false;
+    bool qwen4_mtp4_long_context = false;
     bool decode_graph_primed                       = false;
     std::uint32_t decode_graph_prime_output_tokens = 0;
     int repetitions                                = 0;

@@ -35,7 +35,7 @@ def ram_kv_cap(context: int, prefill_wave: int, cap: int, ratio: str) -> int:
 
 
 @lru_cache(maxsize=8)
-def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], bool]:
+def _artifact_directory(path: str, size: int, modified: int) -> tuple[dict, bytes]:
     with Path(path).open('rb') as stream:
         prefix = stream.read(16)
         if len(prefix) != 16:
@@ -48,6 +48,25 @@ def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], b
             raise ValueError('模型目录长度无效')
         v3_id = stream.read(16) if magic[-1] == 3 else b''
         directory = json.loads(stream.read(length))
+    return directory, v3_id
+
+
+def artifact_identity(artifact: Path) -> dict:
+    stat = artifact.stat()
+    directory, _ = _artifact_directory(str(artifact), stat.st_size, stat.st_mtime_ns)
+    return directory.get('identity', {})
+
+
+def artifact_objects(artifact: Path) -> tuple[dict, ...]:
+    """Return directory descriptors without reading or mapping model payloads."""
+    stat = artifact.stat()
+    directory, _ = _artifact_directory(str(artifact), stat.st_size, stat.st_mtime_ns)
+    return tuple(directory.get('objects', ()))
+
+
+@lru_cache(maxsize=8)
+def _directory(path: str, size: int, modified: int) -> tuple[tuple[dict, ...], bool]:
+    directory, v3_id = _artifact_directory(path, size, modified)
     model = directory.get('identity', {}).get('model_id', directory.get('metadata', {}).get('name'))
     if model not in ('qwen3.6-27b', 'qwen3.8-27b'):
         raise ValueError('当前显存预估适用于已注册的 27B 模型')

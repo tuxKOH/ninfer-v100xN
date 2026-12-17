@@ -6,7 +6,15 @@ const profileMenu = byId('profiles');
 let token;
 let defaults;
 let profiles;
-let preferences;
+let workspace;
+let modelProfile;
+let allDefaults;
+let allProfiles;
+let hardwareProfiles;
+let df2Profiles;
+const qwen4Presets = {'native': '原生 MTP4', 'tp2-mtp4': '实验 TP2 W16 / MTP4', 'tp4-mtp4': '实验 TP4 / MTP4', 'tp4-mtp4-frozen': 'TP4 历史数值配置 / MTP4', 'tp4-adaptive-frozen': 'TP4 FC32 / 自适应 MTP4 + DF2'};
+const qwen4ProfileIds = Object.keys(qwen4Presets);
+const drafts = new Map();
 let running = false;
 let busy = true;
 let pickerKind;
@@ -72,6 +80,45 @@ const groups = {
   ]
 };
 
+const qwen4Groups = {
+  ...groups,
+  engine: [
+    ['模型与设备', [
+      ['binary', 'ninfer-serve', 'path'], ['artifact', '模型文件', 'path'],
+      ['tp', '张量并行', ['2', '1', '4']], ['devices', 'CUDA 设备 ID'],
+      ['max_context', '每请求最大上下文', [128, 1048576]], ['prefill_chunk', 'Prefill chunk', [128, 8192]],
+      ['max_concurrency', '最大并发', [1, 8]],
+      ['cuda_graph', 'CUDA Graph', 'check']
+    ], 'TP4 纯文本可用 1–8 路，每路单独分配 KV。八路建议从每路 4096 token 开始。'],
+    ['推测解码', [
+      ['spec', '后端', ['mtp', 'none', 'dflash']], ['draft_tokens', '最大草稿数', [1, 7]],
+      ['draft_selection', 'DF2 / MTP4 选择', ['fixed', 'acceptance', 'throughput', 'phase', 'phase-probe']],
+      ['draft_selection_interval', '选择间隔（提交 token）', [1, 2147483647]],
+      ['lm_head_draft', '优化草稿头', 'check']
+    ], 'DF2-7 需要内嵌草稿权重、TP4 纯文本、完整 GPU KV 和 Greedy。八路推荐 FP8 投影。fixed 仅用 DF2，throughput 按实测吞吐切换 MTP4 与 DF2，acceptance 按接受率切换。FC32 自适应预设支持 phase（思考结束后切换 DF2）和 phase-probe（思考中也探测 DF2）。'],
+    ['前缀缓存', [['prefix_reuse', '复用前缀', 'check']]],
+    groups.engine[3]
+  ],
+  media: [
+    ['内置视觉', [
+      ['vision', '支持图片与视频', 'check'],
+      ['vision_device', '视觉塔设备', ['cpu', 'gpu']],
+      ['vision_max_tokens', '每请求视觉 token 上限', [1, 32768]]
+    ]],
+    groups.media[1]
+  ],
+  experiments: [
+    ['数值路径', [
+      ['qwen4_profile', '35B 执行配置', qwen4ProfileIds],
+      ['volta_fast_decode', 'FP16 快速数值路径', 'check'],
+      ['qwen4_short_dense_attention', '固定 DF2-7 短稠密注意力', 'check'],
+      ['qwen4_df2_row_prefill', 'DF2 按行分配预填充', 'check'],
+      ['qwen4_df2_long_context', '实验：DF2 长上下文解码（单请求）', 'check']
+    ], 'TP4 MTP4 需要 W16 或 FC32 模型。固定 DF2 短稠密注意力适用于输入不超过 2051 token、位置小于 2560 的部分。W16 行预填充需要 chunk 大于 256。两项实验均可能改变输出。'],
+    ['RAM-KV', groups.experiments[2][1], '双卡纯文本可将原始 Q8 KV 暂存到内存。检索限制可见历史，可能降低长上下文质量；启用后不复用前缀。']
+  ]
+};
+
 function makeField([key, label, kind]) {
   const wrapper = document.createElement('div');
   wrapper.className = 'field';
@@ -116,39 +163,43 @@ function makeField([key, label, kind]) {
   return wrapper;
 }
 
-for (const [tab, sections] of Object.entries(groups)) {
-  for (const [name, definitions, hint] of sections) {
-    const group = document.createElement('section');
-    group.className = 'group';
-    const heading = document.createElement('h2');
-    heading.textContent = name;
-    const grid = document.createElement('div');
-    grid.className = 'fields';
-    grid.append(...definitions.map(makeField));
-    if (definitions.some(([key]) => key === 'max_context')) {
-      const details = document.createElement('details');
-      details.id = 'kv-options';
-      details.className = 'wide';
-      const summary = document.createElement('summary');
-      summary.textContent = '独立 KV 容量';
-      details.append(summary, makeField(['kv_capacity', 'KV 容量']));
-      fields.get('kv_capacity').placeholder = '留空跟随上下文，或填 auto';
-      details.addEventListener('toggle', () => {
-        if (!details.open && fields.get('kv_capacity').value) {
-          fields.get('kv_capacity').value = '';
-          scheduleRefresh();
-        }
-      });
-      grid.append(details);
+function renderFields(pageGroups) {
+  fields.clear();
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.replaceChildren();
+  for (const [tab, sections] of Object.entries(pageGroups)) {
+    for (const [name, definitions, hint] of sections) {
+      const group = document.createElement('section');
+      group.className = 'group';
+      const heading = document.createElement('h2');
+      heading.textContent = name;
+      const grid = document.createElement('div');
+      grid.className = 'fields';
+      grid.append(...definitions.map(makeField));
+      if (definitions.some(([key]) => key === 'max_context')) {
+        const details = document.createElement('details');
+        details.id = 'kv-options';
+        details.className = 'wide';
+        const summary = document.createElement('summary');
+        summary.textContent = '独立 KV 容量';
+        details.append(summary, makeField(['kv_capacity', 'KV 容量']));
+        fields.get('kv_capacity').placeholder = '留空跟随上下文，或填 auto';
+        details.addEventListener('toggle', () => {
+          if (!details.open && fields.get('kv_capacity').value) {
+            fields.get('kv_capacity').value = '';
+            scheduleRefresh();
+          }
+        });
+        grid.append(details);
+      }
+      group.append(heading, grid);
+      if (hint) {
+        const note = document.createElement('p');
+        note.className = 'hint';
+        note.textContent = hint;
+        group.append(note);
+      }
+      byId(tab).append(group);
     }
-    group.append(heading, grid);
-    if (hint) {
-      const note = document.createElement('p');
-      note.className = 'hint';
-      note.textContent = hint;
-      group.append(note);
-    }
-    byId(tab).append(group);
   }
 }
 
@@ -175,7 +226,7 @@ async function request(path, body) {
   const response = await fetch('/api/' + path, body === undefined ? {} : {
     method: 'POST',
     headers: {'Content-Type': 'application/json', 'X-NInfer-Token': token},
-    body: JSON.stringify(body)
+    body: JSON.stringify({model_profile: modelProfile, ...body})
   });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error);
@@ -183,9 +234,9 @@ async function request(path, body) {
 }
 
 function readForm() {
-  const settings = {};
-  for (const key of Object.keys(defaults)) {
-    const input = fields.get(key);
+  const settings = {...defaults};
+  for (const [key, input] of fields) {
+    if (!Object.hasOwn(defaults, key)) continue;
     settings[key] = input.type === 'checkbox' ? input.checked :
       input.type === 'number' ? input.valueAsNumber : input.value;
   }
@@ -194,36 +245,64 @@ function readForm() {
 
 function applyProfile(values) {
   for (const [key, value] of Object.entries({...defaults, ...values})) {
-    if (!Object.hasOwn(defaults, key)) continue;
     const field = fields.get(key);
+    if (!Object.hasOwn(defaults, key) || !field) continue;
     if (field.type === 'checkbox') field.checked = value;
     else field.value = value;
   }
   byId('kv-options').open = Boolean(fields.get('kv_capacity').value);
+  if (modelProfile === '35b') byId('hardware-profiles').value = fields.get('qwen4_profile').value;
   updateDependencies();
   scheduleRefresh();
 }
 
 function updateDependencies() {
   const input = key => fields.get(key);
+  const disable = (key, value) => {
+    if (input(key)) input(key).disabled = value;
+  };
   const spec = input('spec').value;
-  input('draft_tokens').disabled = spec === 'none';
-  input('adaptive_mtp').disabled = spec !== 'mtp';
-  input('lm_head_draft').disabled = spec === 'none';
-  input('pipeline_chunks').disabled = input('pp').value !== '2';
-  input('vision_device').disabled = !input('vision').checked;
-  input('vision_max_tokens').disabled = !input('vision').checked;
-  input('ram_window').disabled = !input('ram_kv').checked;
-  input('ram_ratio').disabled = !input('ram_kv').checked;
-  input('ram_budget').disabled = !input('ram_kv').checked;
-  input('kv_capacity').disabled = input('ram_kv').checked;
+  const vision = input('vision').checked;
+  const ram = Boolean(input('ram_kv')?.checked);
+  if (modelProfile === '35b') {
+    const frozen = ['tp4-mtp4-frozen', 'tp4-adaptive-frozen'].includes(input('qwen4_profile').value);
+    const df2 = spec === 'dflash';
+    const dense = df2 && input('draft_selection').value === 'fixed' && input('volta_fast_decode').checked;
+    const rows = df2 && Object.hasOwn(df2Profiles, input('qwen4_profile').value) && input('prefill_chunk').valueAsNumber > 256;
+    const multi = input('tp').value === '4' && !vision && !ram && !input('vision_api_base_url').value.trim();
+    if (!multi) input('max_concurrency').value = '1';
+    disable('max_concurrency', !multi);
+    if (df2 || ram) input('prefix_reuse').checked = false;
+    disable('prefix_reuse', df2 || ram);
+    if (frozen) input('qwen4_short_dense_attention').checked = true;
+    else if (!dense) input('qwen4_short_dense_attention').checked = false;
+    if (!rows) input('qwen4_df2_row_prefill').checked = false;
+    disable('qwen4_short_dense_attention', frozen || !dense);
+    disable('qwen4_df2_row_prefill', !rows);
+    const longDf2 = dense && input('tp').value === '4' && input('max_concurrency').valueAsNumber === 1 && !vision && !ram && Object.hasOwn(df2Profiles, input('qwen4_profile').value);
+    if (!longDf2) input('qwen4_df2_long_context').checked = false;
+    disable('qwen4_df2_long_context', !longDf2);
+  }
+  disable('draft_tokens', spec === 'none');
+  disable('adaptive_mtp', spec !== 'mtp');
+  disable('draft_selection', spec !== 'dflash');
+  disable('draft_selection_interval', spec !== 'dflash' || input('draft_selection')?.value === 'fixed');
+  disable('lm_head_draft', spec === 'none');
+  disable('pipeline_chunks', input('pp')?.value !== '2');
+  disable('vision_device', !vision);
+  disable('vision_max_tokens', !vision);
+  for (const key of ['ram_window', 'ram_ratio', 'ram_budget']) disable(key, !ram);
+  disable('kv_capacity', ram);
 }
 
 const gib = bytes => (bytes / 2 ** 30).toFixed(2);
 function displayMemory(data, devices) {
   const root = byId('memory');
   root.replaceChildren();
-  if (!data.estimated.length) root.textContent = '选择可用的模型文件后显示预估。';
+  if (!data.estimated.length) {
+    root.textContent = data.estimate_supported ? '选择可用的模型文件后显示预估。' :
+      '35B 显示本机实测用量。启动时由引擎计算 KV 容量和显存余量。';
+  }
   for (const [rank, estimate] of data.estimated.entries()) {
     const gpuId = devices.split(',')[rank]?.trim();
     const gpu = data.gpus[gpuId];
@@ -293,10 +372,8 @@ function scheduleRefresh() {
     if (version !== refreshVersion) return;
     if (command.status === 'fulfilled') {
       byId('command').value = command.value.command;
-      if (!running) {
-        try { localStorage.setItem(preferences, JSON.stringify(body.settings)); }
-        catch { /* A browser may disable local storage. */ }
-      }
+    } else {
+      byId('command').value = command.reason.message;
     }
     if (memory.status === 'fulfilled') displayMemory(memory.value, body.settings.devices);
     else byId('memory').textContent = memory.reason.message;
@@ -305,17 +382,83 @@ function scheduleRefresh() {
 
 form.addEventListener('submit', event => event.preventDefault());
 form.addEventListener('input', event => {
-  if (event.target === fields.get('spec') && event.target.value !== 'mtp') fields.get('lm_head_draft').checked = false;
-  if (event.target === fields.get('vision') && event.target.checked) {
+  if (event.target === fields.get('spec')) {
+    if (modelProfile === '35b') {
+      fields.get('qwen4_profile').value = byId('hardware-profiles').value = 'native';
+      fields.get('draft_selection').value = 'fixed';
+      fields.get('draft_tokens').value = event.target.value === 'dflash' ? 7 : 4;
+      fields.get('lm_head_draft').checked = event.target.value !== 'none';
+    } else if (event.target.value !== 'mtp') fields.get('lm_head_draft').checked = false;
+  }
+  if (modelProfile === '27b' && event.target === fields.get('vision') && event.target.checked) {
     fields.get('ram_kv').checked = false;
     fields.get('prefix_reuse').checked = false;
   }
   updateDependencies();
+  saveDraft();
   scheduleRefresh();
 });
+form.addEventListener('change', event => {
+  if (event.target === fields.get('qwen4_profile')) {
+    applyPreset(event.target.value);
+  }
+});
+
+function draftKey(model) {
+  return 'ninfer-settings:' + workspace + (model === '35b' ? ':35b' : '');
+}
+
+function saveDraft() {
+  if (!modelProfile) return;
+  const draft = readForm();
+  drafts.set(modelProfile, draft);
+  if (!form.checkValidity()) return;
+  try { localStorage.setItem(draftKey(modelProfile), JSON.stringify(draft.settings)); }
+  catch { /* A browser may disable local storage. */ }
+}
+
+function retrieveDraft(model) {
+  if (drafts.has(model)) return drafts.get(model);
+  try { return {settings: JSON.parse(localStorage.getItem(draftKey(model))) || {}}; }
+  catch { return {settings: {}}; }
+}
+
+function selectModel(model, active) {
+  saveDraft();
+  modelProfile = model;
+  defaults = allDefaults[model];
+  const qwen4 = model === '35b';
+  for (const tab of byId('models').querySelectorAll('button')) {
+    const selected = tab.dataset.model === model;
+    tab.classList.toggle('selected', selected);
+    if (selected) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
+  }
+  const draft = retrieveDraft(model);
+  renderFields(qwen4 ? qwen4Groups : groups);
+  byId('hardware-label').textContent = qwen4 ? '35B 执行配置' : 'V100 硬件';
+  const presets = qwen4 ? qwen4Presets : hardwareProfiles;
+  byId('hardware-profiles').replaceChildren(...Object.entries(presets).map(([id, label]) => new Option(label, id)));
+  fields.get('api_key').value = draft.api_key || '';
+  fields.get('vision_api_key').value = draft.vision_api_key || '';
+  applyProfile(active || draft.settings);
+  updateProfiles(allProfiles[model]);
+  notice('');
+  byId('command').value = '';
+  byId('memory').textContent = '读取中…';
+  if (telemetry) renderStatus(telemetry);
+  history.replaceState(null, '', '#' + model);
+}
+
+for (const tab of byId('models').querySelectorAll('button')) {
+  tab.addEventListener('click', () => {
+    if (!busy && tab.dataset.model !== modelProfile) selectModel(tab.dataset.model);
+  });
+}
 
 function updateProfiles(entries, selected = '') {
   profiles = entries;
+  allProfiles[modelProfile] = entries;
   profileMenu.replaceChildren(new Option('选择已保存配置', ''));
   for (const name of Object.keys(entries).sort((a, b) => a.localeCompare(b))) {
     profileMenu.add(new Option(name, name));
@@ -325,16 +468,16 @@ function updateProfiles(entries, selected = '') {
 }
 
 function updateButtons() {
-  for (const id of ['restart', 'stop']) byId(id).disabled = busy || !running;
+  const owned = running && telemetry?.model_profile === modelProfile;
+  for (const id of ['restart', 'stop']) byId(id).disabled = busy || !owned;
   byId('start').disabled = busy || running;
-  byId('offload').disabled = busy || telemetry?.model !== 'gpu' || telemetry?.active !== 0 || telemetry?.model_busy;
-  byId('reload').disabled = busy || telemetry?.model !== 'ram' || telemetry?.model_busy;
-  for (const id of ['load-profile', 'delete-profile']) byId(id).disabled = busy || running || !profileMenu.value;
-  byId('import-profile').disabled = busy || running;
-  byId('hardware-profiles').disabled = busy || running;
-  byId('generate-profile').disabled = busy || running;
-  byId('save-profile').disabled = busy;
-  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = busy || running;
+  byId('offload').disabled = busy || !owned || telemetry?.model !== 'gpu' || telemetry?.active !== 0 || telemetry?.model_busy;
+  byId('reload').disabled = busy || !owned || telemetry?.model !== 'ram' || telemetry?.model_busy;
+  for (const id of ['load-profile', 'delete-profile']) byId(id).disabled = busy || owned || !profileMenu.value;
+  for (const id of ['import-profile', 'hardware-profiles', 'generate-profile']) byId(id).disabled = busy || owned;
+  for (const id of ['save-profile', 'export-profile', 'copy', 'health']) byId(id).disabled = busy;
+  for (const tab of byId('models').querySelectorAll('button')) tab.disabled = busy;
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = busy || owned;
 }
 profileMenu.addEventListener('change', updateButtons);
 
@@ -359,41 +502,51 @@ async function showStatus() {
     state.model !== telemetry?.model;
   telemetry = state;
   running = state.running;
-  byId('state').textContent = running ? (state.ready ? '运行中' : '启动中') : '未启动';
+  renderStatus(state);
+  if (changed) scheduleRefresh();
+  return state;
+}
+
+function renderStatus(state) {
+  const selected = state.model_profile === modelProfile;
+  const owned = running && selected;
+  const other = running && !owned;
+  const label = owned ? (state.ready ? '运行中' : '启动中') :
+    other ? state.model_profile.toUpperCase() + ' 本地服务运行中' : '未启动';
+  byId('state').textContent = label;
   byId('state').dataset.running = running;
-  byId('load-label').textContent = running ? state.label : '未启动';
+  byId('load-label').textContent = owned ? state.label : label;
   const load = byId('load-progress');
-  if (running && state.progress === null) load.removeAttribute('value');
-  else load.value = running ? state.progress : 0;
-  byId('model-label').textContent = state.model_label || '—';
+  if (owned && state.progress === null) load.removeAttribute('value');
+  else load.value = owned ? state.progress : 0;
+  byId('model-label').textContent = (selected && state.model_label) || '—';
   const [done, total] = state.model_progress;
   const modelProgress = byId('model-progress');
-  modelProgress.hidden = !(state.model === 'loading' || state.model === 'offloading');
+  modelProgress.hidden = !owned || !(state.model === 'loading' || state.model === 'offloading');
   if (total) { modelProgress.max = total; modelProgress.value = done; }
   else modelProgress.removeAttribute('value');
   const log = byId('log');
-  if (log.textContent !== state.log) {
+  const logText = selected ? state.log : '';
+  if (log.textContent !== logText) {
     const atEnd = log.scrollHeight - log.clientHeight - log.scrollTop < 20;
-    log.textContent = state.log;
+    log.textContent = logText;
     if (atEnd) log.scrollTop = log.scrollHeight;
   }
-  const stats = state.cache;
+  const stats = selected ? state.cache : {};
   const rate = value => value.toFixed(1) + ' tok/s';
   const ratio = (hits, total) => total ? hits.toLocaleString() + ' / ' + total.toLocaleString() +
     ' · ' + (100 * hits / total).toFixed(1) + '%' : '—';
   const phase = (count, seconds) => seconds > 0 ? rate(count / seconds) : '—';
-  byId('prefill-rate').textContent = running && stats.live_interval_seconds ? rate(stats.live_prefill_rate) : '—';
-  byId('decode-rate').textContent = running && stats.live_interval_seconds ? rate(stats.live_decode_rate) : '—';
-  byId('draft-rate').textContent = running ? ratio(stats.live_accepted_tokens, stats.live_drafted_tokens) : '—';
+  byId('prefill-rate').textContent = owned && stats.live_interval_seconds ? rate(stats.live_prefill_rate) : '—';
+  byId('decode-rate').textContent = owned && stats.live_interval_seconds ? rate(stats.live_decode_rate) : '—';
+  byId('draft-rate').textContent = owned ? ratio(stats.live_accepted_tokens, stats.live_drafted_tokens) : '—';
   byId('latest-cache').textContent = ratio(stats.latest_cached_tokens, stats.latest_prompt_tokens);
   byId('total-cache').textContent = ratio(stats.cached_tokens, stats.prompt_tokens);
   byId('last-request').textContent = stats.requests ?
     phase(stats.latest_prefill_tokens, stats.latest_prefill_seconds) + ' / ' +
     phase(stats.latest_decode_tokens, stats.latest_decode_seconds) : '—';
-  if (state.error) notice(state.error, true);
-  if (changed) scheduleRefresh();
+  if (selected && state.error) notice(state.error, true);
   updateButtons();
-  return state;
 }
 
 for (const id of ['start', 'restart', 'stop']) button(id, () => {
@@ -429,16 +582,19 @@ function download(name, content, type) {
 }
 
 button('save-log', () => download('ninfer-serve.log', byId('log').textContent, 'text/plain'));
-button('generate-profile', () => act(async () => {
-  const result = await request('generate', {
-    ...readForm(), profile: byId('hardware-profiles').value
+function applyPreset(profile) {
+  return act(async () => {
+    const result = await request('generate', {...readForm(), profile});
+    applyProfile(result.settings);
+    saveDraft();
+    profileMenu.value = '';
+    return result.note;
   });
-  applyProfile(result.settings);
-  profileMenu.value = '';
-  return result.note;
-}));
+}
+button('generate-profile', () => applyPreset(byId('hardware-profiles').value));
 button('load-profile', () => {
   applyProfile(profiles[profileMenu.value]);
+  saveDraft();
   notice('已加载 ' + profileMenu.value);
 });
 async function saveProfile(name, settings) {
@@ -460,8 +616,13 @@ button('delete-profile', () => act(async () => {
 }));
 button('export-profile', () => {
   const name = profileMenu.value || 'NInfer';
+  const settings = readForm().settings;
+  if (modelProfile === '27b') {
+    delete settings.model_profile;
+    delete settings.qwen4_profile;
+  }
   download(name + '.json', JSON.stringify({
-    format: 'ninfer-launcher-config', version: 1, name, settings: readForm().settings
+    format: 'ninfer-launcher-config', version: 1, name, settings
   }, null, 2) + '\n', 'application/json');
 });
 button('import-profile', () => byId('import-file').click());
@@ -476,11 +637,15 @@ byId('import-file').addEventListener('change', event => {
         typeof data.name !== 'string' || !data.name.trim() || !data.settings) {
       throw new Error('请选择 NInfer 配置 JSON 文件');
     }
+    if ((data.settings.model_profile ?? '27b') !== modelProfile) {
+      throw new Error('配置属于另一模型页面');
+    }
     const name = data.name.trim();
     if (Object.hasOwn(profiles, name) && !confirm('覆盖配置“' + name + '”？')) return;
     const result = await request('profile', {action: 'save', name, settings: data.settings});
     updateProfiles(result.profiles, name);
     applyProfile(result.profiles[name]);
+    saveDraft();
     return '已导入并加载 ' + name;
   });
 });
@@ -507,6 +672,7 @@ async function browse(path) {
         if (entry.directory) browse(full);
         else {
           fields.get(pickerKind).value = full;
+          saveDraft();
           byId('picker').close();
           scheduleRefresh();
         }
@@ -539,17 +705,20 @@ async function poll() {
 try {
   const initial = await request('bootstrap');
   token = initial.token;
-  defaults = initial.defaults;
-  for (const [id, label] of Object.entries(initial.hardware_profiles)) {
-    byId('hardware-profiles').add(new Option(label, id));
+  workspace = initial.workspace;
+  allDefaults = initial.defaults;
+  allProfiles = initial.profiles;
+  hardwareProfiles = initial.hardware_profiles;
+  df2Profiles = initial.df2_profiles;
+  for (const [id, [policy, lanes]] of Object.entries(df2Profiles)) {
+    const mode = policy === 'fixed' ? 'DF2-7' : 'MTP4 + DF2-7 自适应';
+    qwen4Presets[id] = 'TP4 / ' + mode + ' / ' + lanes + ' 路';
+    qwen4ProfileIds.push(id);
   }
-  preferences = 'ninfer-settings:' + initial.workspace;
-  let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(preferences)) || {}; }
-  catch { /* Fall back to the launcher defaults. */ }
+  const requested = location.hash.slice(1);
+  const first = initial.active?.model_profile || (Object.hasOwn(allDefaults, requested) ? requested : '27b');
   busy = false;
-  applyProfile(initial.active || saved);
-  updateProfiles(initial.profiles);
+  selectModel(first, initial.active);
   poll();
 } catch (error) {
   notice(error.message, true);

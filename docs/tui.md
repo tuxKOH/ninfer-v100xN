@@ -15,6 +15,43 @@ not select TP4. Artifact paths are explicit; the TUI itself does not download or
 The [Docker entrypoint](docker.md) downloads QUASAR v3 (or a custom `--model` URL), then opens
 this launcher with the downloaded path, container binary and `0.0.0.0` API listen address.
 
+The top model selector switches between **27B** and **35B**. Press `f` while the server is
+stopped, or start with `--model-profile 35b`. The 35B page selects TP4 MTP4 for indexed FC32 models with offline controls and fixed DF2-7 for W16 DF2 models. It uses INT8 KV and loopback port 6202. Set `NINFER_35B_BINARY` and
+`NINFER_35B_ARTIFACT` for default paths. Use `--profile tp4-mtp4` or press `p` to select the
+experimental TP4 MTP4 preset and provide a registered W16 or FC32 artifact. It uses Fast Decode
+and short-input optimizations that may change outputs. Early verification applies to eligible
+greedy requests. The long-context experiment requires the explicit CLI flag `--qwen4-mtp4-long-context`.
+
+### 35B DFlash2-7 and adaptive MTP4
+
+Press `p` on the 35B page or pass a preset to `--profile`. Supply a W16 `.ninfer`
+with embedded DFlash2 weights. The launcher accepts original BF16, FP8 QKVO and
+FP8 projections. For eight requests use `fp8-projections-v1` and direct P2P
+to enable grouped draft execution. Native MTP4 remains the page default.
+
+| Preset | Selection | Requests | Context and KV per request | Prefill chunk | Extra DF2 experiments |
+| --- | --- | ---: | ---: | ---: | --- |
+| `tp4-dflash7` | Fixed DF2-7 | 1 | 262144 | 4096 | None |
+| `tp4-adaptive` | MTP4 and DF2-7 by throughput | 1 | 262144 | 4096 | None |
+| `tp4-dflash7-c8` | Fixed DF2-7 | 8 | 4096 | 2048 | Short dense attention and row prefill |
+| `tp4-adaptive-c8` | MTP4 and DF2-7 by throughput | 8 | 4096 | 2048 | Row prefill |
+
+These presets enable TP4, Fast Decode, CUDA Graphs, W16 HC and greedy text
+decoding with complete INT8 GPU KV. They disable Vision, RAM-KV and prefix reuse.
+Keep presence and frequency penalties at zero. The default output limit is
+1024 tokens for eight requests or 4096 for one, subject to remaining context.
+Each request reserves independent KV capacity. Increasing context and concurrency
+together can exceed available VRAM.
+
+Set **DF2/MTP4 selection** to `fixed` for DF2 only, `acceptance` for an
+acceptance-rate threshold or `throughput` for measured time per committed token.
+The default interval is 512 committed tokens. Timings include probes, verification
+and both histories' maintenance. The two extra experiments can change output.
+Row prefill applies to blocks above 256 tokens. Short dense attention is
+available for fixed DF2-7 on prompts up to 2051 tokens and positions below
+2560. Switching to an adaptive policy turns this option off. Preferences store
+the policy, interval, concurrency and both experiments.
+
 ## Controls / 操作
 
 | Key | Action |
@@ -22,6 +59,7 @@ this launcher with the downloaded path, container binary and `0.0.0.0` API liste
 | ↑ / ↓ / Tab | select a setting / 选择参数 |
 | Enter / Space | edit a value or cycle a switch / 编辑或切换 |
 | Ctrl-U while editing | clear the input / 清空输入 |
+| `f` | select 27B or 35B while stopped / 停服后切换 27B 或 35B |
 | `p` | select a preset / 选择预设 |
 | `m` | choose an existing known artifact or type an explicit path / 选择模型 |
 | `c` | view the exact command / 查看完整命令 |
@@ -53,7 +91,8 @@ HTTP 503 for inference. Failed reload leaves the RAM image available for retry. 
 the image. No power or clock setting changes. See [serving lifecycle API](serving.md#model-residency).
 
 Non-secret preferences are saved after edits and on exit to
-`${XDG_CONFIG_HOME:-~/.config}/ninfer/tui.json`. Use `--settings PATH` for a separate file or
+`${XDG_CONFIG_HOME:-~/.config}/ninfer/tui.json` for 27B and `tui.35b.json` in the same directory
+for 35B. Use `--settings PATH` for a separate 27B file and its matching `.35b.json` file, or
 `--no-settings` to neither read nor save preferences. Explicit `--profile` is applied after saved
 settings, then `--binary`/`--artifact` override paths. `--host` and `--log` override the API
 listen address and request JSONL path. Applying a preset clears prior experiment
@@ -62,7 +101,17 @@ and sampling overrides. API keys are masked in the editor and command preview an
 Editable service controls include KV capacity (empty = context, `auto`, or an explicit count),
 INT8/BF16 KV, bounded concurrency, thinking preservation, CORS, and all seven sampling overrides
 (temperature, top-p, top-k, min-p, presence/frequency penalties and seed). Empty sampling fields
-keep model/request defaults. The native context ceiling is 262144; no implicit YaRN is selected.
+keep model/request defaults. The context ceiling is 262144 on 27B and 1048576 on 35B.
+35B uses INT8 KV and PP1. TP4 text admits 1–8 requests. TP1, TP2 and Vision
+admit one request. Vision defaults to CPU, with GPU available
+for complete GPU KV. The default thinking cap is 30000 tokens.
+Its experimental TP2 Text/CPU Vision RAM-KV controls reserve a smaller GPU window and archive
+original Q8 KV in host memory. Attention after eviction is approximate; prefix reuse
+is disabled and GPU Vision is unavailable. The combined CPU Vision/RAM-KV route
+still awaits real-model qualification. W8/N8K16 artifacts admit TP2 with Fast Decode; packed
+W13/W2 and the experimental `tp2-mtp4` W16 text profile also admit TP2. FC32,
+short dense attention and early verification retain TP4. Automatic GPU capacity
+resolves against available memory.
 
 For experimental residual projection, start from `quasar-mtp4` and edit
 **ESP strength % (0 off)**. Try 25%. The launcher supplies the QUASAR v3 vector file
@@ -165,7 +214,7 @@ the first output token produced by prefill. These phase values are separate from
 Engine throughput above. A new launch skips historical records already in the append-only log;
 its session counters reset on start/restart, and incomplete/error requests do not count as hits.
 
-`Historical prefix budget` sets `--prefix-cache-tokens` and is saved with preferences.
+On 27B, `Historical prefix budget` sets `--prefix-cache-tokens` and is saved with preferences.
 The recommended default is **384,000 unique page-rounded Main Text tokens**; `0` keeps
 only current GPU-prefix reuse. Historical Text/None/MTP branches retain exact packed KV and
 complete GDN/tail state in RAM, evicting the oldest saved branch first. QUASAR TP2 INT8 KV
@@ -185,3 +234,11 @@ no new GPQA result is available.
 
 CPU 视觉模式下，启动器将 API 的媒体准备/排队超时设为 600000 ms（10 分钟）；
 命令行直接启动服务时，大图或视频需自行提高 `--pending-timeout-ms`，默认 30 秒可能不够。
+
+The 35B DF2 controls also expose the default-off experimental long-context
+option (`--qwen4-df2-long-context`). It requires fixed TP4/C1 DF2-7,
+W16 + Fast Decode and text with complete GPU KV; switching to adaptive,
+concurrent, Vision or RAM-KV configurations disables it. It changes numerical
+behavior. The retained profile scores19/20 on frozen GPQA20 and passes the
+reviewed real DSH60K workload; full1M model qualification remains open.
+See [serving](serving.md).

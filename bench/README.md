@@ -36,6 +36,11 @@ decode graph before warmups and measured repetitions.
 
 ## CLI
 
+`--ram-kv-ratio` matches the server's context:resident policy (default1.7).
+Use `--ram-kv-window 131072 --ram-kv-ratio 1` to retain complete occupied KV up
+to that cap before retrieval. JSON records the ratio under `config`; the
+logical context limit and physical GPU cap remain separate values.
+
 ```text
 ninfer_bench --weights <artifact.ninfer>
           [--corpus <ids-path>]
@@ -44,9 +49,11 @@ ninfer_bench --weights <artifact.ninfer>
           [-pg, --prompt-gen <P,G;P,G...>]
           [-r, --repetitions <n>] [--warmup <n>]
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
+          [--ram-kv-window <tokens>] [--ram-kv-ratio <1..64>]
           [--kv-dtype <bf16|int8>]
           [--spec <none|mtp|dflash>] [--draft-tokens <n>]
           [--mtp-draft-tokens <0..5>] [--lm-head-draft]
+          [--draft-selection <fixed|acceptance|throughput>] [--draft-selection-interval <n>]
           [--device <id>] [--tp <1|2|4>] [--devices <id,...>]
           [--no-cuda-graph] [--profile-measured]
           [--capture-generation]
@@ -67,6 +74,18 @@ Example:
 through `--mtp-draft-tokens`; the generic form is `--spec mtp --draft-tokens K`, and the 27B
 DFlash2 route is selected with `--spec dflash --draft-tokens K` (K=1..7). `--lm-head-draft`
 selects the optimized proposal head. CUDA Graph decode is enabled by default.
+
+Qwen4 TP4 text may add `--draft-selection acceptance|throughput` to native
+`--spec dflash --draft-tokens 7` to measure adaptive selection with native MTP4.
+`--draft-selection-interval N` is a positive committed-token probe interval,
+default512. `fixed` preserves the selected backend; ordinary MTP still supports
+one through five drafts. Reports record `draft_selection` and its interval in
+the configuration. Per-repetition and aggregate speculative JSON include
+`proposer_order: ["mtp4", "dflash2-7"]`, the corresponding `proposer_rounds`,
+`proposer_committed_tokens`, `proposer_wall_seconds`, plus `proposer_switches`
+and `selection_probe_rounds`. Seconds include probing, verification and both
+histories' maintenance; committed tokens exclude rejected proposals. CSV names
+each proposer explicitly. These counters measure scheduling, not answer quality.
 
 `--tp 2 --devices 0,1` selects two-device execution through the same Engine route. The device list
 must contain one distinct ordinal per rank; an explicit `--device` must match its first entry.
@@ -813,6 +832,33 @@ test shapes exercise the scalar fallbacks.
 
 ## Reports
 
+Use `--qwen4-df2-row-prefill` to benchmark the experimental TP4 W16
+text DFlash2 prefill path with chunks above 256. This option changes
+arithmetic and can change output IDs and acceptance. Compare runs with
+the same setting. JSON and CSV report `qwen4_df2_row_prefill`.
+
+Set `--qwen4-short-dense-attention` on the Qwen4 TP4 MTP4 fast-decode benchmark
+to measure the experimental short attention policy. Reports record the flag
+in the Engine configuration. [Qwen4 measurements](../docs/qwen4-release.md)
+
+Add `--qwen4-mtp4-draft-dense-attention` to measure head-local native draft and alignment attention.
+Compare native draft acceptance along with committed wall throughput.
+
+Add `--qwen4-mtp4-target-dense-attention` to measure head-local target
+attention with FP32 partial numerators. It can change the generated token IDs.
+
+Add `--qwen4-mtp4-early-verify` with `--lm-head-draft` and the N8/K16
+artifact to measure early verification with committed-text proposal reranking
+on short greedy prompts. Reports record the verifier flag and the draft window
+of four.
+
+Add `--qwen4-hcx-w16` with the registered HCX W16 draft artifact and its
+native MTP4 profile. Compare `--prompt-gen 2048,512` with flag off/on for
+short-request decode and `--prompt-gen 7685,512 --prefill-chunk 8192` for
+ordinary long-request prefill. Both arms use the same actual input IDs,
+full INT8 group-64 KV and 262144-token capacity. Use `--capture-generation`
+to record the output IDs, content and speculative counters.
+
 Table, JSON, and CSV reports all identify the selected target, artifact, Engine configuration,
 load summary, memory capacity, KV payload, workspace peak, phase throughput, and speculative
 statistics. JSON schema version 10 records the public value objects directly:
@@ -828,6 +874,8 @@ acceptance.
 Each test reports `workspace_peak_bytes` from the planned phase markers, including CUDA Graph
 replay, and `workspace_allocator_peak_bytes` from host-side arena allocation activity. These are
 intentionally separate: replay reuses captured addresses without advancing the host allocator.
+The top-level memory summary is refreshed after the final measured workload, so
+lazy Graph captures are included. Per-device rows from the load summary describe startup.
 
 `decode_output_tok_s` counts the requested `G` decode outputs. `decode_engine_tok_s` uses the
 Program's speculative round statistics, so it also describes work performed by a final partially
@@ -836,3 +884,79 @@ interpret a local measurement.
 
 Raw reports and profiler captures remain local under `profiles/bench`, `profiles/ncu`, and
 `profiles/nsys`.
+
+Run the Qwen4 adaptive comparison on both complete mixed tasks with
+
+```bash
+./build-v100-qwen4/bench/ninfer_qwen4_draft_selection_bench \
+  --model /path/to/w16-with-bf16-dflash2.ninfer \
+  --workload /path/to/control/mixed-v2-prepared.json \
+  --output /path/to/data/mixed-throughput.json --mode throughput
+```
+
+Run each of `--mode mtp|fixed|acceptance|throughput` separately. Each process owns
+one Engine and runs every supplied ID sequence without retokenization. Use
+greedy sampling, thinking off or uncapped XHigh and an output budget of
+2 through 65536. The workload's `sampling.ignore_eos` flag controls whether
+token 248044 ends the request. The default warmup generates 16 tokens on the
+first input. Use `--warmup-tokens 513` for the release matrix or
+`--no-warmup` to skip warmup.
+
+All modes use TP4 devices 0–3, W16/Fast, complete Q8 KV, capacity 262144,
+chunk 4096 and CUDA Graphs. Native MTP uses four drafts, native DF2 uses
+seven, and adaptive policies retain native MTP4 with its optimized proposal
+head. `--row-prefill` enables TP4 DF2 row ownership. `--short-dense` is
+available for fixed DF2 or MTP4. Both options can change output.
+The default selection interval is 512 committed tokens. See the
+[selection policy](../docs/cli.md#speculative-decoding)
+for block probes, switching heuristics and packed admission.
+
+Reports retain all IDs and raw text, split reasoning/content, finish reasons,
+truncation flags and proposer counters. The aggregate is
+`sum(output_tokens - 1) / sum(engine_total_seconds - engine_TTFT)`, including
+reasoning, probes and both histories' maintenance. A separate host request timer
+covers raw prompt preparation through generation return; postprocessing and file
+writing occur afterwards. Committed stop IDs are retained and counted separately
+from nonterminal output. No text-repeat intervention or code/math quality pass is
+implied; decode the saved IDs with the independent control tokenizer before
+assessing the complete outputs. Existing reports are never silently overwritten.
+
+### Qwen4 TP4 publication matrix
+
+The frozen 18-request suite is `docs/assets/qwen4-tp4/workload.json.gz`.
+Decompress it to an experiment directory. Run one process per policy with
+`ninfer_qwen4_draft_selection_bench --model MODEL.ninfer --workload workload.json
+--output REPORT.json --mode mtp|fixed|throughput --warmup-tokens 513`.
+For the enabled profile add `--short-dense` to MTP, both `--short-dense
+--row-prefill` to fixed DF2, and `--row-prefill` to adaptive. The disabled control
+uses neither flag. Do not run those processes simultaneously on the same GPUs.
+
+The separate long-profile trials add `--long-context` for fixed DF2-7,
+or `--mtp-long-context` for native MTP4. The latter explicitly enables
+short dense attention, draft dense attention, early verification and the
+existing post-prefill W16 long-context profile. DF2 row-prefill/long flags
+cannot be mixed with that MTP benchmark flag. Reports retain each startup
+switch. Both use the current artifact; this does not recreate the historical
+MTP original-control/BF16-target/certificate artifact or inherit its quality
+score. Keep these trials separate from the ordinary publication matrix.
+
+`tools/v100/bench_qwen4_1cat.py` runs the same IDs with 1Cat 1.6.1+cu128,
+`--method mtp|dflash`, the same chunk/capacity and warmup. Supply explicit
+`--kernel-config` with `qsa_dense_short_context` and
+`layer_execution.hc_prefill_sequence_parallel` /
+`layer_execution.hc_prefill_peer_norm` set to true or false for the comparison.
+Its resolved config records other defaults, including QPN and sparse attention.
+On Linux cgroup v2, per-request `cpu_cgroup` records the engine and worker CPU
+quota/counters before the request, at first publication and after completion.
+Inspect `decode_delta.nr_throttled` when checking whether a CPU quota constrains
+the control. These aggregate counters are not wall durations; unavailable
+counters are null. The first-publication snapshot is included in decode timing.
+The result file must not already exist. Both tools have `--help`.
+
+Name the NInfer reports `m16-n-{mtp,fixed,throughput}-{on,off}.json` and 1Cat
+reports `m16-cat-{mtp,dflash}-{true,false}.json`. Render them with
+`python3 tools/v100/plot_qwen4_matrix.py --results DIR --workload workload.json
+--output docs/assets/qwen4-tp4`. Matplotlib and NumPy are needed only for plotting.
+The script validates prompt identity, token counts, cache accounting and resolved
+switches before writing the reports and figures. See
+[the report](../docs/qwen4-release.md) for measurement and quality limits.

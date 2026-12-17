@@ -13,6 +13,12 @@ namespace ninfer::ops::detail {
 inline constexpr std::int32_t kCausalConvSequenceMaxTokens = 64;
 inline constexpr std::int32_t kCausalConvParallelMaxTokens = 16;
 
+void causal_conv1d_native_launch(const Tensor& x,const Tensor& weight,
+    const Tensor& state_in,Tensor& state_out,Tensor& out,cudaStream_t stream);
+void causal_conv1d_native_snapshot_launch(const Tensor& x,const Tensor& weight,
+    Tensor& states,const Tensor& valid,const Tensor& initial,const Tensor& bases,
+    Tensor& out,cudaStream_t stream);
+
 void causal_conv1d_prefill_launch(const Tensor& x, const Tensor& weight,
                                   const Tensor& conv_state_in, Tensor& conv_state_out, Tensor& out,
                                   cudaStream_t stream);

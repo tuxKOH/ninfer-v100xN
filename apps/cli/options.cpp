@@ -123,6 +123,7 @@ std::string usage_text(const char* argv0) {
            "       [--rope native|yarn] [--yarn-factor F] [--yarn-origin O]\n"
            "       [--device N] [--tp 1|2|4] [--pp 1|2] [--pipeline-chunks 1..8] [--devices N,...] [--storage-device N]\n"
            "       [--kv-dtype bf16|int8] [--spec mtp|dflash --draft-tokens N] [--mtp-adaptive]\n"
+           "       [--draft-selection fixed|acceptance|throughput|phase|phase-probe] [--draft-selection-interval N]\n"
            "       [--ram-kv-window auto|N] [--ram-kv-ratio R] [--ram-kv-budget-bytes N]\n"
            "       [--lm-head-draft]\n"
            "       [--temperature F] [--top-p F] [--top-k N] [--min-p F]\n"
@@ -133,16 +134,27 @@ std::string usage_text(const char* argv0) {
            "       [--no-cuda-graph]\n"
            "\n"
            "Streams answer content to stdout and reasoning plus diagnostics to stderr.\n"
+           "--draft-selection: fixed keeps the selected backend; acceptance/throughput switch Qwen4 TP4 text between native MTP4 and DFlash2-7. Requires --spec dflash --draft-tokens 7. Indexed long-MTP C1 supports phase (MTP then DF2) and phase-probe (also sample DF2 during reasoning).\n"
+           "--draft-selection-interval: positive committed-token decision interval (default 512); ordinary MTP retains draft lengths 1..5.\n"
            "Structured message content accepts text, image/image_url, and video/video_url parts;\n"
            "media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n"
            "--vision enables image/video input; --vision-device gpu (default) or cpu selects the encoder.\n"
            "--prefix-cache-tokens N: historical host KV budget, default 384000; 0 disables history.\n"
            "--volta-long-attention selects experimental complete-history SM70 TP2/TP4 INT8 attention (1..8 requests); floating-point output may differ.\n"
-           "--volta-fast-decode selects experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8; output may differ. With --lm-head-draft, TP1 uses the first 65536 artifact proposal rows.\n"
-           "--ram-kv-window enables approximate RAM-KV retrieval (SM70 27B None/MTP); auto derives the GPU cap from --max-context. CPU Vision uses the complete resident window on TP1/TP2 PP1.\n"
+           "--volta-fast-decode selects experimental QUASAR TP1/TP2/TP4 Text NVFP4 FP32 epilogues and packed MTP W8, or Qwen4 NVFP4 FP16 activations/FP32 compute; output may differ. With --lm-head-draft, QUASAR TP1 uses the first 65536 artifact proposal rows.\n"
+           "--qwen4-short-dense-attention enables experimental short dense attention on Qwen4 TP4 fixed DFlash2-7, TP4 MTP4 or text TP2 W16 MTP4 with --volta-fast-decode. Outputs may differ.\n"
+           "--qwen4-mtp4-draft-dense-attention  Experimental Qwen4 TP4 MTP4 head-local draft attention. Requires short dense attention. Outputs may differ.\n"
+           "--qwen4-mtp4-target-dense-attention  Experimental Qwen4 TP4 MTP4 head-local target attention with FP32 partial sums. Requires short dense attention. Outputs may differ.\n"
+           "--qwen4-df2-row-prefill uses experimental TP4 DF2 row-sharded prefill above 256 tokens with W16 decode. Outputs can change.\n"
+           "       --qwen4-df2-long-context enables TP4/C1 fixed DF2 W16 decode after prefill with independent long-query plans. Outputs can change.\n"
+           "--qwen4-hcx-w16 enables experimental W16 hyper-connections for Qwen4 TP2/TP4 MTP4 prompts through 2051 tokens; TP2 is text-only.\n"
+           "--qwen4-mtp4-long-context  Experimental Qwen4 TP4 long-context MTP4. Requires W16 and early verification. Outputs may differ.\n"
+           "--qwen4-mtp4-early-verify enables experimental early verification and proposal reranking for Qwen4 N8/K16 TP4 MTP4 with short dense attention and --lm-head-draft. Greedy prompts up to 2051 tokens are eligible.\n"
+           "--ram-kv-window enables approximate RAM-KV retrieval (SM70 27B None/MTP or Qwen4 TP2 Text/CPU Vision None/MTP); auto derives the GPU cap from --max-context. CPU Vision uses the complete resident window on 27B TP1/TP2 PP1.\n"
            "--ram-kv-ratio sets context tokens per GPU token (default 1.7).\n"
            "It changes long-history attention. Default archive budget: 32000000000 bytes; not a process RSS cap.\n"
-           "--vision-max-tokens N bounds merged visual tokens per prompt (1..32768, default 32768),\n"
+           "--qwen4-vision-max-item-tokens N bounds one image/video tower workspace (1..32768).\n"
+           "--vision-max-tokens N bounds merged visual tokens per prompt (1..65536, target dependent; default 32768),\n"
            "independently of text context; smaller budgets reduce reserved Vision memory.\n"
            "--kv-capacity auto leaves " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
@@ -215,6 +227,22 @@ Options parse_options(int argc, char** argv) {
             kv_capacity_explicit = true;
         } else if (arg == "--volta-fast-decode") {
             options.volta_fast_decode = true;
+        } else if (arg == "--qwen4-short-dense-attention") {
+            options.qwen4_short_dense_attention = true;
+        } else if (arg == "--qwen4-mtp4-draft-dense-attention") {
+            options.qwen4_mtp4_draft_dense_attention = true;
+        } else if (arg == "--qwen4-mtp4-target-dense-attention") {
+            options.qwen4_mtp4_target_dense_attention = true;
+        } else if (arg == "--qwen4-df2-row-prefill") {
+            options.qwen4_df2_row_prefill = true;
+        } else if (arg == "--qwen4-df2-long-context") {
+            options.qwen4_df2_long_context = true;
+        } else if (arg == "--qwen4-hcx-w16") {
+            options.qwen4_hcx_w16 = true;
+        } else if (arg == "--qwen4-mtp4-long-context") {
+            options.qwen4_mtp4_long_context = true;
+        } else if (arg == "--qwen4-mtp4-early-verify") {
+            options.qwen4_mtp4_early_verify = true;
         } else if (arg == "--prefix-cache-tokens") {
             options.prefix_cache_tokens = parse_u32(value(arg), "prefix-cache-tokens", true);
         } else if (arg == "--volta-long-attention") {
@@ -255,6 +283,10 @@ Options parse_options(int argc, char** argv) {
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
         } else if (arg == "--mtp-adaptive") {
             options.speculative.adaptive_mtp = true;
+        } else if (arg == "--draft-selection") {
+            options.speculative.selection_policy=product::parse_draft_selection_policy(value(arg));
+        } else if (arg == "--draft-selection-interval") {
+            options.speculative.selection_interval=parse_u32(value(arg),"draft-selection-interval");
         } else if (arg == "--lm-head-draft") {
             options.speculative.proposal_head = ProposalHead::Optimized;
         } else if (arg == "--raw-output") {
@@ -276,6 +308,8 @@ Options parse_options(int argc, char** argv) {
             if (selected == "gpu") { options.vision_device = VisionDevice::Gpu; }
             else if (selected == "cpu") { options.vision_device = VisionDevice::Cpu; }
             else { throw std::invalid_argument("--vision-device must be gpu or cpu"); }
+        } else if (arg == "--qwen4-vision-max-item-tokens") {
+            options.qwen4_vision_max_item_tokens = parse_u32(value(arg), "qwen4-vision-max-item-tokens");
         } else if (arg == "--vision-max-tokens") {
             options.vision_max_tokens = parse_u32(value(arg), "vision-max-tokens");
         } else if (arg == "--no-cuda-graph") {
@@ -360,8 +394,11 @@ Options parse_options(int argc, char** argv) {
     if (!options.enable_vision && options.vision_device == VisionDevice::Cpu) {
         throw std::invalid_argument("--vision-device cpu requires --vision");
     }
-    if (options.vision_max_tokens == 0 || options.vision_max_tokens > kMaximumVisionTokenBudget) {
-        throw std::invalid_argument("--vision-max-tokens must be in [1,32768]");
+    if (options.qwen4_vision_max_item_tokens == 0 || options.qwen4_vision_max_item_tokens > kMaximumVisionTokenBudget) {
+        throw std::invalid_argument("--qwen4-vision-max-item-tokens must be in [1,32768]");
+    }
+    if (options.vision_max_tokens == 0 || options.vision_max_tokens > kMaximumQwen4VisionTokenBudget) {
+        throw std::invalid_argument("--vision-max-tokens must be in [1,65536]; the selected target may impose a lower limit");
     }
     if (options.speculative.backend == SpeculativeBackend::DFlash && options.enable_vision) {
         throw std::invalid_argument("--spec dflash cannot be combined with --vision");

@@ -57,26 +57,26 @@ void scatter_bf16_batch(const Tensor& source, const Tensor& lanes, const Tensor&
     detail::scatter_bf16_batch_launch(source, lanes, valid_columns, destination, stream);
 }
 
-void extract_bf16_columns(const Tensor& source, std::int32_t source_column, Tensor& destination,
+void extract_rows(const Tensor& source, std::int32_t source_column, Tensor& destination,
                           cudaStream_t stream) {
-    if (source.dtype != DType::BF16 || destination.dtype != DType::BF16) {
-        throw std::invalid_argument("extract_bf16_columns: tensors must be BF16");
+    if (source.dtype!=destination.dtype || (source.dtype!=DType::BF16 && source.dtype!=DType::FP16)) {
+        throw std::invalid_argument("extract_rows: tensors must share an A16 dtype");
     }
     if (source.ne[0] <= 0 || source.ne[1] <= 0 || destination.ne[0] <= 0 ||
         destination.ne[1] != source.ne[1] || source.ne[2] != 1 || source.ne[3] != 1 ||
         destination.ne[2] != 1 || destination.ne[3] != 1 || source_column < 0 ||
         source_column > source.ne[0] - destination.ne[0]) {
-        throw std::invalid_argument("extract_bf16_columns: invalid rank-2 slice geometry");
+        throw std::invalid_argument("extract_rows: invalid rank-2 slice geometry");
     }
     if (!source.is_contiguous() || !destination.is_contiguous() || source.data == nullptr ||
         destination.data == nullptr) {
         throw std::invalid_argument(
-            "extract_bf16_columns: tensors must be contiguous and non-null");
+            "extract_rows: tensors must be contiguous and non-null");
     }
     if (source.data == destination.data) {
-        throw std::invalid_argument("extract_bf16_columns: source and destination must not alias");
+        throw std::invalid_argument("extract_rows: source and destination must not alias");
     }
-    const std::size_t element_bytes = dtype_size(DType::BF16);
+    const std::size_t element_bytes = dtype_size(source.dtype);
     const std::size_t width         = static_cast<std::size_t>(destination.ne[0]) * element_bytes;
     const std::size_t source_pitch  = static_cast<std::size_t>(source.ne[0]) * element_bytes;
     const std::size_t destination_pitch =

@@ -51,8 +51,8 @@ void require_snapshot_x_shape(const Tensor& x) {
 }
 
 void require_weight_shape(const Tensor& weight, std::int32_t C) {
-    if (weight.ne[0] != C || weight.ne[1] != 4 || weight.ne[2] != 1 || weight.ne[3] != 1) {
-        throw std::invalid_argument("causal_conv1d: weight must have shape [C,4]");
+    if (!((weight.ne[0] == C && weight.ne[1] == 4) || (C!=4 && weight.ne[0]==4 && weight.ne[1]==C)) || weight.ne[2] != 1 || weight.ne[3] != 1) {
+        throw std::invalid_argument("causal_conv1d: weight must have shape [C,4] or native [4,C], C!=4");
     }
 }
 
@@ -90,9 +90,10 @@ void require_selector_shape(const Tensor& selector, std::int32_t batch, const ch
 
 std::int64_t validate_common(const Tensor& x, const Tensor& weight, const Tensor& conv_state,
                              const Tensor& out) {
-    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || conv_state.dtype != DType::BF16 ||
-        out.dtype != DType::BF16) {
-        throw std::invalid_argument("causal_conv1d: x/weight/conv_state/out must be BF16");
+    if (weight.dtype!=DType::BF16 || conv_state.dtype!=x.dtype || out.dtype!=x.dtype ||
+        (x.dtype!=DType::BF16 && !(x.dtype==DType::FP16 && weight.ne[0]==4 &&
+          (x.ne[0]==2048 || x.ne[0]==4096 || x.ne[0]==8192)))) {
+        throw std::invalid_argument("causal_conv1d: activation/state dtype is outside the registered A16 profile");
     }
 
     const std::int64_t n = numel_allow_zero(x, "x");
@@ -133,10 +134,10 @@ void require_metadata_accessible(const Tensor& metadata, const char* label) {
 
 void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                         Tensor& conv_state_out, Tensor& out, cudaStream_t stream) {
-    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 ||
-        conv_state_in.dtype != DType::BF16 || conv_state_out.dtype != DType::BF16 ||
-        out.dtype != DType::BF16) {
-        throw std::invalid_argument("causal_conv1d: x/weight/conv_state/out must be BF16");
+    if (weight.dtype!=DType::BF16 || conv_state_in.dtype!=x.dtype || conv_state_out.dtype!=x.dtype || out.dtype!=x.dtype ||
+        (x.dtype!=DType::BF16 && !(x.dtype==DType::FP16 && weight.ne[0]==4 &&
+          (x.ne[0]==2048 || x.ne[0]==4096 || x.ne[0]==8192)))) {
+        throw std::invalid_argument("causal_conv1d: activation/state dtype is outside the registered A16 profile");
     }
 
     const std::int64_t n = numel_allow_zero(x, "x");
@@ -157,7 +158,9 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, const Tensor& con
         throw std::invalid_argument(
             "causal_conv1d: conv_state_out must be contiguous and non-null");
     }
-    if (x.ne[1] == 1) {
+    if (weight.ne[0]==4 && x.ne[0]!=4) {
+        detail::causal_conv1d_native_launch(x,weight,conv_state_in,conv_state_out,out,stream);
+    } else if (x.ne[1] == 1) {
         detail::causal_conv1d_decode_launch(x, weight, conv_state_in, conv_state_out, out, stream);
     } else if (x.ne[1] <= detail::kCausalConvParallelMaxTokens) {
         detail::causal_conv1d_smallt_launch(x, weight, conv_state_in, conv_state_out, out, stream);
@@ -175,7 +178,9 @@ void causal_conv1d_silu(const Tensor& x, const Tensor& weight, Tensor& conv_stat
     if (n == 0) { return; }
 
     require_non_empty_accessible(x, weight, conv_state, out);
-    if (x.ne[1] == 1) {
+    if (weight.ne[0]==4 && x.ne[0]!=4) {
+        detail::causal_conv1d_native_launch(x,weight,conv_state,conv_state,out,stream);
+    } else if (x.ne[1] == 1) {
         detail::causal_conv1d_decode_launch(x, weight, conv_state, conv_state, out, stream);
     } else if (x.ne[1] <= detail::kCausalConvParallelMaxTokens) {
         detail::causal_conv1d_smallt_launch(x, weight, conv_state, conv_state, out, stream);
@@ -191,9 +196,10 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
                                  const Tensor& snapshot_base_slots, Tensor& out,
                                  cudaStream_t stream) {
     const bool masked = valid_columns.data != nullptr;
-    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || conv_states.dtype != DType::BF16 ||
-        out.dtype != DType::BF16) {
-        throw std::invalid_argument("causal_conv1d: x/weight/conv_states/out must be BF16");
+    if (weight.dtype!=DType::BF16 || conv_states.dtype!=x.dtype || out.dtype!=x.dtype ||
+        (x.dtype!=DType::BF16 && !(x.dtype==DType::FP16 && weight.ne[0]==4 &&
+          (x.ne[0]==2048 || x.ne[0]==4096 || x.ne[0]==8192)))) {
+        throw std::invalid_argument("causal_conv1d: activation/state dtype is outside the registered A16 profile");
     }
     if (initial_state_slots.dtype != DType::I32 || snapshot_base_slots.dtype != DType::I32 ||
         (masked && valid_columns.dtype != DType::I32)) {
@@ -222,6 +228,11 @@ void causal_conv1d_silu_snapshot(const Tensor& x, const Tensor& weight, Tensor& 
     if (masked) { require_metadata_accessible(valid_columns, "valid_columns"); }
     require_metadata_accessible(initial_state_slots, "initial_state_slots");
     require_metadata_accessible(snapshot_base_slots, "snapshot_base_slots");
+    if(weight.ne[0]==4 && x.ne[0]!=4){
+        detail::causal_conv1d_native_snapshot_launch(x,weight,conv_states,valid_columns,
+            initial_state_slots,snapshot_base_slots,out,stream);
+        return;
+    }
     detail::causal_conv1d_snapshot_launch(x, weight, conv_states, valid_columns,
                                           initial_state_slots, snapshot_base_slots, out, stream);
 }

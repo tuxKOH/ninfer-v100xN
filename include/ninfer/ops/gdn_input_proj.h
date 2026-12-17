@@ -16,6 +16,41 @@
 
 namespace ninfer::ops {
 
+struct NativeBf16GdnInputWeights {
+    Weight qkv,z,a,b;
+    Tensor convolution,a_log,dt_bias;
+};
+struct NativeGdnInputOutputs {
+    Tensor projection,convolution,query,key,value,z,g,beta;
+};
+// Native H2048, Q4/8/16, V=2Q, D128, T1..6 input preparation.
+// Input, records, Q/K/V/Z and state share one A16 dtype (BF16 or experimental
+// FP16). All four projections round to A16. Q/K/V then consume the width-four
+// depthwise convolution and SiLU, rounded to A16; Z bypasses convolution.
+// g=FP32(-exp(A_log)*softplus(A16(a*x)+dt_bias)),
+// beta=FP32(sigmoid(A16(b*x))). Controls and tap-contiguous [4,C] weights
+// remain BF16. Projection/convolution records are [C,T]; Q/K are [128*Q,T],
+// V/Z [128*V,T], and g/beta FP32 [V,T]. The independent oracle evaluates the
+// complete formulas in FP64 from represented inputs at these explicit casts.
+// States are A16 [C,3,S]. The caller-owned I32 scalars initial_state_slot and
+// snapshot_base_slot select the source and first destination. Snapshot mode
+// writes the exact trailing projection history after token t into base+t;
+// otherwise only slot zero is replaced by final history. The caller keeps
+// every selected slot in range. Source may overlap this call's destinations:
+// each channel retires all source reads before publishing its new histories.
+// Inputs, outputs, state and workspace are disjoint. Scratch is caller-owned.
+// FP16 uses K64 FP32 Tensor Core products with chronological joins;
+// its BF16 control projections and nonlinear formula retain FP64 arithmetic.
+// At V8 one eight-row CTA joins its original products in shared memory and
+// publishes projections, convolution and history directly. The workspace query
+// retains one alignment unit for the required nonempty arena; this path uses
+// no transient allocations. V16/V32 retain the split projection/publication path.
+[[nodiscard]] std::size_t gdn_input_proj_native_workspace_bytes(int heads,int tokens);
+void gdn_input_proj_native(const Tensor& input,const NativeBf16GdnInputWeights& weights,
+                           Tensor& states,const Tensor& initial_state_slot,
+                           const Tensor& snapshot_base_slot,bool snapshot,const NativeGdnInputOutputs& outputs,
+                           WorkspaceArena& workspace,cudaStream_t stream);
+
 /**
  * Op: gdn_input_proj
  *

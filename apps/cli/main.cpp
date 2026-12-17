@@ -265,6 +265,18 @@ void print_generation_summary(const ninfer::GenerationResult& result,
             }
             print_metric(backend + " accepted by pos", positions.str());
         }
+        if (speculative.proposer_rounds[0] || speculative.proposer_rounds[1]) {
+            for (std::size_t i = 0; i < 2; ++i) {
+                const std::string proposer = i == 0 ? "mtp4" : "dflash2-7";
+                print_metric(proposer + " proposer rounds", std::to_string(speculative.proposer_rounds[i]));
+                print_metric(proposer + " committed tokens", std::to_string(speculative.proposer_committed_tokens[i]));
+                std::ostringstream seconds;
+                seconds << std::setprecision(9) << speculative.proposer_wall_seconds[i];
+                print_metric(proposer + " wall seconds", seconds.str());
+            }
+            print_metric("proposer switches", std::to_string(speculative.proposer_switches));
+            print_metric("selection probe rounds", std::to_string(speculative.selection_probe_rounds));
+        }
     }
 }
 
@@ -316,10 +328,19 @@ int main(int argc, char** argv) {
         engine_options.prefix_cache_tokens = cli.prefix_cache_tokens;
         engine_options.volta_long_attention = cli.volta_long_attention;
         engine_options.volta_fast_decode = cli.volta_fast_decode;
+        engine_options.qwen4_short_dense_attention = cli.qwen4_short_dense_attention;
+        engine_options.qwen4_mtp4_draft_dense_attention = cli.qwen4_mtp4_draft_dense_attention;
+        engine_options.qwen4_mtp4_target_dense_attention = cli.qwen4_mtp4_target_dense_attention;
+        engine_options.qwen4_mtp4_early_verify = cli.qwen4_mtp4_early_verify;
+        engine_options.qwen4_hcx_w16 = cli.qwen4_hcx_w16;
+        engine_options.qwen4_df2_row_prefill = cli.qwen4_df2_row_prefill;
+        engine_options.qwen4_df2_long_context = cli.qwen4_df2_long_context;
+        engine_options.qwen4_mtp4_long_context = cli.qwen4_mtp4_long_context;
         engine_options.speculative    = cli.speculative;
         engine_options.enable_vision  = cli.enable_vision;
         engine_options.vision_device = cli.vision_device;
         engine_options.vision_max_tokens = cli.vision_max_tokens;
+        engine_options.qwen4_vision_max_item_tokens = cli.qwen4_vision_max_item_tokens;
         engine_options.use_cuda_graph = cli.use_cuda_graph;
         engine_options.load_progress  = load_progress.callback();
 

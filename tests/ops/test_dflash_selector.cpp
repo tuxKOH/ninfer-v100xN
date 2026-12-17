@@ -1,4 +1,5 @@
 #include "ninfer/ops/dflash_selector.h"
+#include "core/decode_graph.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -13,6 +14,51 @@ using namespace ninfer;
 using namespace ninfer::test;
 
 namespace {
+
+int mapped_keys_case(int rows,int columns){
+    std::vector<int> ids(rows);
+    // Two disjoint bands in reversed physical order ensure ties cannot use
+    // local row order and the result cannot be offset after local selection.
+    for(int i=0;i<rows;++i)ids[i]=(i%2?100000:300)+(rows-1-i)*3;
+    std::vector<std::uint16_t> words(rows*columns);
+    DeviceBuffer logits(words.size()*sizeof(std::uint16_t));
+    auto device_ids=to_device(ids);
+    const int parts=(rows+ops::kDFlashSelectorTile-1)/ops::kDFlashSelectorTile;
+    DeviceBuffer partial(16ULL*parts*columns*sizeof(std::uint64_t)),keys(16ULL*columns*sizeof(std::uint64_t));
+    Tensor x(logits.p,DType::BF16,{rows,columns}),mapping(device_ids.p,DType::I32,{rows});
+    Tensor scratch(partial.p,DType::I64,{16,parts,columns}),out(keys.p,DType::I64,{16,columns});
+    const auto check=[&](int variation){
+        std::vector<std::uint64_t> expected(16*columns);
+        for(int c=0;c<columns;++c){
+            std::vector<std::uint64_t> sorted(rows);
+            for(int row=0;row<rows;++row){
+                const float score=variation==0?0.F:float((row*13+c*7+variation)%31-15)/8;
+                words[c*rows+row]=f32_to_bf16(score);
+                const auto raw=std::bit_cast<std::uint32_t>(score);
+                const auto order=raw&0x80000000U?~raw:raw^0x80000000U;
+                sorted[row]=(std::uint64_t(order)<<32)|~std::uint32_t(ids[row]);
+            }
+            std::sort(sorted.begin(),sorted.end(),std::greater<>{});
+            std::copy_n(sorted.begin(),16,expected.begin()+16*c);
+        }
+        logits.copy_from_host(words.data(),words.size()*sizeof(words[0]));
+        return expected;
+    };
+    auto expected=check(0);
+    ops::dflash2_local_topk_mapped(x,mapping,scratch,out,nullptr);cuda_synchronize();
+    int failures=verify_exact("mapped original-ID all-tie top16",from_device<std::uint64_t>(keys,16*columns),expected);
+    cudaStream_t stream;CUDA_CHECK(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    {
+        DecodeGraphDefinition definition;
+        definition.capture(stream,[&]{ops::dflash2_local_topk_mapped(x,mapping,scratch,out,stream);});
+        DecodeGraphExecutable graph;graph.instantiate(definition);
+        for(int variation=1;variation<=2;++variation){
+            expected=check(variation);CUDA_CHECK(cudaDeviceSynchronize());graph.launch(stream);CUDA_CHECK(cudaStreamSynchronize(stream));
+            failures+=verify_exact("mapped original-ID changed Graph top16",from_device<std::uint64_t>(keys,16*columns),expected);
+        }
+    }
+    CUDA_CHECK(cudaStreamDestroy(stream));return failures;
+}
 
 int run_case(int V, int R, int K, int B, int ranks) {
     std::vector<float> logits(static_cast<std::size_t>(V) * K * B);
@@ -226,7 +272,11 @@ int main() {
         std::cout << "DFlash2 selector: SKIP (CUDA unavailable)\n";
         return 77;
     }
-    int failures = run_case(1025, 8, 3, 2, 2);
+    int failures=mapped_keys_case(62080,7);
+    failures+=mapped_keys_case(4099,8);
+    failures+=mapped_keys_case(65536,1);
+    failures+=mapped_keys_case(65537,1);
+    failures+=run_case(1025, 8, 3, 2, 2);
     failures += run_case(1025, 8, 3, 2, 4);
     failures += run_case(248320, 256, 7, 1, 4);
     // More than one tile per thread in the final merge, with a non-full last vocabulary tile.

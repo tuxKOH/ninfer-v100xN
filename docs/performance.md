@@ -1,5 +1,28 @@
 # QUASAR NVFP4 performance
 
+## Qwen4 TP4 DF2 and adaptive matrix
+
+The 2026-12-16 same-host comparison covers actual 2048/85000 input tokens,
+nine task families and NInfer MTP4/DF2-7/adaptive versus 1Cat 1.6.1 MTP4/DF2-7.
+The control chart disables optional short dense attention and row-prefill switches
+on both engines. NInfer uses INT8-G64 KV; 1Cat uses FP16 KV. Output arithmetic
+and continuations differ. EOS is ignored for the 512 timed decode tokens;
+these are throughput measurements, not quality scores.
+
+![Qwen4 control decode matrix](assets/qwen4-tp4/decode-off.svg)
+
+![Qwen4 control cold TTFT](assets/qwen4-tp4/ttft-off.svg)
+
+[Complete settings, enabled-path chart, adaptive full completions and C8 limits](qwen4-release.md).
+
+Subsequent same-length-warmed coding trials adapt W16 long decode and
+head-local verification to DF2-7: **731.051/534.989 committed tok/s at
+2K/85K**, versus the remeasured baseline729.823/301.664. Grouped QSA measures
+727.142/535.478 and has no established additional material gain. These private
+profiles change long-context output and have no new GPQA/DSH qualification.
+[Adaptation settings, repetitions and limits](qwen4-release.md#df2-long-context-adaptation-measurements).
+
+
 ## v0.2.2 single V100 16 GB
 
 QUASAR NVFP4 v3, TP1/MTP4, one cold greedy request with the same 85,000 code-token IDs,

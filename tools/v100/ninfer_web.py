@@ -16,19 +16,23 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from gui_cache import CacheMonitor
-from launcher_command import build_command, display_command, local_path, runtime_environment, validate_esp
+from launcher_command import (QWEN4_DF2_PROFILES, QWEN4_MODEL, QWEN4_NATIVE_CONTEXT,
+                              QWEN4_PROFILES, build_command, display_command, local_path, qwen4_configuration, qwen4_defaults,
+                              runtime_environment, validate_draft_selection, validate_esp, validate_qwen4)
 from launcher_configs import ConfigurationLibrary, HARDWARE_PROFILES, hardware_configuration
 from launcher_model import ModelControl
-from launcher_resources import (DEFAULT_RAM_RATIO, LoadStage, MemoryOptions, estimate_memory,
-                                query_gpu_memory, ram_kv_cap)
+from launcher_resources import (DEFAULT_RAM_RATIO, LoadStage, MemoryOptions, artifact_identity,
+                                estimate_memory, query_gpu_memory, ram_kv_cap)
 from launcher_sampling import SAMPLING_LIMITS, validate_sampling
 
 ASSETS = Path(__file__).with_name('web')
 DEFAULTS = {
+    'model_profile': '27b', 'qwen4_profile': 'native',
     'binary': '', 'artifact': '', 'host': '127.0.0.1', 'port': 6200,
     'tp': '2', 'pp': '1', 'devices': '0,1', 'pipeline_chunks': 8,
     'max_context': 180000, 'kv_capacity': '', 'kv_dtype': 'int8', 'prefill_chunk': 2560,
     'spec': 'mtp', 'draft_tokens': 4, 'adaptive_mtp': False, 'lm_head_draft': True,
+    'draft_selection': 'fixed', 'draft_selection_interval': 512,
     'cuda_graph': True, 'prefix_reuse': True, 'prefix_cache_tokens': 384000,
     'vision': False, 'vision_device': 'gpu', 'vision_max_tokens': 1024,
     'vision_api_base_url': '', 'vision_api_model': '', 'default_max_tokens': 65536,
@@ -39,10 +43,12 @@ DEFAULTS = {
     'ram_window': 0, 'ram_ratio': DEFAULT_RAM_RATIO, 'ram_budget': '32000000000',
     **dict.fromkeys(SAMPLING_LIMITS, ''),
 }
-CHOICES = {'tp': ('1', '2', '4'), 'pp': ('1', '2'), 'kv_dtype': ('int8', 'bf16'),
+CHOICES = {'model_profile': ('27b', '35b'), 'qwen4_profile': QWEN4_PROFILES, 'tp': ('1', '2', '4'), 'pp': ('1', '2'), 'kv_dtype': ('int8', 'bf16'),
+           'draft_selection': ('fixed', 'acceptance', 'throughput', 'phase', 'phase-probe'),
            'spec': ('none', 'mtp', 'dflash'), 'vision_device': ('gpu', 'cpu')}
-LIMITS = {'port': (1, 65535), 'max_context': (128, 262144), 'max_concurrency': (1, 8),
+LIMITS = {'port': (1, 65535), 'max_context': (128, QWEN4_NATIVE_CONTEXT), 'max_concurrency': (1, 8),
           'prefill_chunk': (128, 1048576), 'pipeline_chunks': (1, 8), 'draft_tokens': (0, 15),
+          'draft_selection_interval': (1, 2147483647),
           'vision_max_tokens': (1, 32768), 'default_max_tokens': (1, 1048576),
           'prefix_cache_tokens': (0, 100000000), 'thinking_budget': (0, 2147483647),
           'esp_strength_percent': (0, 100),
@@ -50,10 +56,12 @@ LIMITS = {'port': (1, 65535), 'max_context': (128, 262144), 'max_concurrency': (
 
 
 def normalize(settings: dict, defaults: dict) -> dict:
-    if not isinstance(settings, dict) or settings.keys() - DEFAULTS.keys():
+    if not isinstance(settings, dict) or settings.keys() - defaults.keys():
         raise ValueError('配置格式无效')
     result = defaults | settings
-    for key, default in DEFAULTS.items():
+    if result['model_profile'] != defaults['model_profile']:
+        raise ValueError('配置属于另一模型页面')
+    for key, default in defaults.items():
         value = result[key]
         if type(value) is not type(default):
             raise ValueError(f'参数类型无效：{key}')
@@ -63,6 +71,8 @@ def normalize(settings: dict, defaults: dict) -> dict:
             raise ValueError(f'参数超出范围：{key}')
     for key in SAMPLING_LIMITS:
         validate_sampling(key, result[key])
+    if result['model_profile'] == '27b' and result['max_context'] > 262144:
+        raise ValueError('27B 每请求上下文上限为 262144')
     return result
 
 
@@ -80,6 +90,15 @@ def validate(repo: Path, values: dict) -> None:
     service_origin(values)
     if values['prefill_chunk'] % 128:
         raise ValueError('Prefill chunk 须为 128 的正整数倍')
+    endpoint = values['vision_api_base_url'].strip()
+    validate_draft_selection(values)
+    if bool(endpoint) != bool(values['vision_api_model'].strip()) or (endpoint and values['vision']):
+        raise ValueError('外置视觉需要 API 基地址和模型名，并与内置视觉互斥')
+    if values['model_profile'] == '35b':
+        validate_qwen4(values, artifact)
+        return
+    if artifact_identity(artifact).get('model_id') == QWEN4_MODEL:
+        raise ValueError('请在 35B 页面启动 Qwen4 模型')
     spec = values['spec']
     if (spec == 'mtp' and not 1 <= values['draft_tokens'] <= 5 or
             spec == 'dflash' and not 1 <= values['draft_tokens'] <= 7):
@@ -98,12 +117,9 @@ def validate(repo: Path, values: dict) -> None:
         raise ValueError('长注意力需要 TP2/TP4 和完整 INT8 KV')
     if artifact.name == 'qwen3_8_27b_fp8.ninfer' and tp != 4:
         raise ValueError('原生 FP8 模型需要 TP4')
-    endpoint = values['vision_api_base_url'].strip()
     validate_esp(values['esp_strength_percent'], tp, pp, values['max_concurrency'], spec,
                  vision=values['vision'] or bool(endpoint), ram_kv=values['ram_kv'],
                  fast_decode=values['volta_fast_decode'], long_attention=values['volta_long_attention'])
-    if bool(endpoint) != bool(values['vision_api_model'].strip()) or (endpoint and values['vision']):
-        raise ValueError('外置视觉需要 API 基地址和模型名，并与内置视觉互斥')
     capacity = values['kv_capacity'].strip()
     if values['ram_kv']:
         if (tp > 2 or (values['max_concurrency'] > 1 and (tp, pp) != (2, 1)) or
@@ -133,18 +149,28 @@ def service_origin(settings: dict) -> str:
 
 
 class Launcher:
-    def __init__(self, repo: Path, library: Path, binary: str, artifact: str):
+    def __init__(self, repo: Path, library: Path, binary: str, artifact: str,
+                 binary_35b: str, artifact_35b: str):
         self.repo = repo
         self.defaults = DEFAULTS.copy()
         self.defaults['binary'] = binary or str(next(
             (candidate for candidate in (repo / folder / 'apps/ninfer-serve' for folder in
-             ('build-v100', 'build-v100-tp4', 'build-release', 'build')) if candidate.is_file()),
+             ('build-v100', 'build-v100-tp4', 'build-release', 'build-v100-qwen4', 'build')) if candidate.is_file()),
             repo / 'build-v100/apps/ninfer-serve'))
         model_paths = (repo / 'models/quasar-v3/qwen3_8_27b_nvfp4.ninfer',
                        Path('/Models/ninfer-V100X2/quasar-v3/qwen3_8_27b_nvfp4.ninfer'))
         self.defaults['artifact'] = artifact or str(next((p for p in model_paths if p.is_file()), model_paths[0]))
-        self.library = ConfigurationLibrary(library)
-        self.library.initialize(Path(__file__).with_name('configs') / 'defaults.json')
+        native = self.defaults | qwen4_defaults(repo)
+        native['binary'] = binary_35b or native['binary']
+        native['artifact'] = artifact_35b or native['artifact']
+        self.defaults = {'27b': self.defaults, '35b': native}
+        suffix = '.profiles.json'
+        library_35b = library.with_name(library.name.removesuffix(suffix) + '.35b' + suffix)
+        self.libraries = {
+            '27b': ConfigurationLibrary(library),
+            '35b': ConfigurationLibrary(library_35b),
+        }
+        self.libraries['27b'].initialize(Path(__file__).with_name('configs') / 'defaults.json')
         self.directory = tempfile.TemporaryDirectory(prefix='ninfer-web-')
         self.lock = threading.Lock()
         self.operations = threading.Lock()
@@ -156,6 +182,7 @@ class Launcher:
         self.starts = 0
         self.origin = ''
         self.running_settings = None
+        self.service_profile = None
         self.running_keys = {}
         self.last_error = ''
         self.token = secrets.token_urlsafe(32)
@@ -190,6 +217,7 @@ class Launcher:
         self.process = process
         self.origin = origin
         self.running_settings = settings.copy()
+        self.service_profile = settings['model_profile']
         self.running_keys = keys.copy()
         self.stage = LoadStage()
         self.stage.label, self.stage.percent = '初始化进程', None
@@ -226,7 +254,7 @@ class Launcher:
             cache = {key: value for key, value in vars(self.monitor).items() if key != 'path'}
             return {'running': self.process is not None, 'ready': self.stage.ready,
                     'label': self.stage.label, 'progress': self.stage.percent,
-                    'origin': self.origin, 'log': ''.join(self.logs),
+                    'origin': self.origin, 'model_profile': self.service_profile, 'log': ''.join(self.logs),
                     'cache': cache, 'model': model.state if model else 'unknown',
                     'model_label': model.label if model else '',
                     'model_busy': model.busy if model else False,
@@ -248,7 +276,8 @@ class Launcher:
             ram_window=cap,
             volta_long_attention=value('volta_long_attention'), volta_fast_decode=value('volta_fast_decode'))
         artifact = local_path(self.repo, value('artifact'))
-        estimates = estimate_memory(artifact, options) if artifact.is_file() else []
+        qwen4 = value('model_profile') == '35b'
+        estimates = estimate_memory(artifact, options) if not qwen4 and artifact.is_file() else []
         gpu_error = ''
         try:
             gpus = {gpu: asdict(memory) for gpu, memory in query_gpu_memory().items()}
@@ -256,7 +285,7 @@ class Launcher:
             gpus, gpu_error = {}, str(error)
         return {'estimated': [asdict(estimate) | {'low': estimate.low, 'high': estimate.high}
                               for estimate in estimates], 'gpus': gpus, 'gpu_error': gpu_error,
-                'ram_kv_cap': cap}
+                'ram_kv_cap': cap, 'estimate_supported': not qwen4}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -264,14 +293,23 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def respond(self, code, content, mime):
+        try:
+            self.response_headers(code, mime, len(content))
+            self.wfile.write(content)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def response_headers(self, code, mime, length=None):
         self.send_response(code)
         self.send_header('Content-Type', mime)
-        self.send_header('Content-Length', str(len(content)))
+        if length is not None:
+            self.send_header('Content-Length', str(length))
+        else:
+            self.send_header('Connection', 'close')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'")
         self.end_headers()
-        self.wfile.write(content)
 
     def json(self, value, code=200):
         self.respond(code, json.dumps(value, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
@@ -292,11 +330,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/bootstrap':
             app = self.server.launcher
             try:
-                profiles = app.library.entries()
+                profiles = {model: library.entries() for model, library in app.libraries.items()}
                 with app.lock:
                     active = app.running_settings
                 self.json({'token': app.token, 'defaults': app.defaults, 'profiles': profiles,
                            'hardware_profiles': {key: profile[0] for key, profile in HARDWARE_PROFILES.items()},
+                           'df2_profiles': QWEN4_DF2_PROFILES,
                            'active': active, 'workspace': str(app.repo)})
             except (OSError, ValueError) as error:
                 self.json({'error': str(error)}, 400)
@@ -324,11 +363,20 @@ class Handler(BaseHTTPRequestHandler):
             self.json({'error': str(error)}, 400)
 
     def action(self, app, path, body):
+        submitted = body.get('settings', {})
+        if not isinstance(submitted, dict):
+            raise ValueError('配置格式无效')
+        model = body.get('model_profile', submitted.get('model_profile', '27b'))
+        if type(model) is not str or model not in app.defaults:
+            raise ValueError('未知模型页面')
         if path == '/api/stop':
             with app.operations:
+                with app.lock:
+                    if not app.running_settings or app.service_profile != model:
+                        raise ValueError('此页面未启动本地服务')
                 app.stop()
             return {}
-        settings = normalize(body.get('settings', {}), app.defaults)
+        settings = normalize(submitted, app.defaults[model])
         keys = {key: body.get(key, '') for key in ('api_key', 'vision_api_key')}
         if any(type(key) is not str for key in keys.values()):
             raise ValueError('密钥格式无效')
@@ -336,10 +384,17 @@ class Handler(BaseHTTPRequestHandler):
             with app.operations:
                 if path == '/api/restart':
                     with app.lock:
-                        if app.running_settings is None:
-                            raise ValueError('服务尚未启动')
+                        if not app.running_settings or app.service_profile != model:
+                            raise ValueError('此页面未启动本地服务')
                         settings, keys = app.running_settings, app.running_keys
                 validate(app.repo, settings)
+                try:
+                    devices = query_gpu_memory()
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    devices = {}
+                if devices and any(int(device) not in devices for device in settings['devices'].split(',')):
+                    available = ', '.join(map(str, devices))
+                    raise ValueError(f'本机可用设备为 {available}。请调整本地 CUDA 设备。')
                 if path == '/api/restart':
                     app.stop()
                 with app.lock:
@@ -348,19 +403,35 @@ class Handler(BaseHTTPRequestHandler):
             command = build_command(app.repo, settings, app.monitor.path, keys)
             return {'command': display_command(command, portable=True)}
         elif path == '/api/generate':
-            values, note = hardware_configuration(body['profile'], app.defaults['artifact'])
+            if model == '35b':
+                profile = body['profile']
+                values = qwen4_configuration(profile)
+                if profile in QWEN4_DF2_PROFILES:
+                    mode = '固定 DF2-7' if values['draft_selection'] == 'fixed' else 'MTP4 + DF2-7 自适应'
+                    note = (f"TP4 {mode}，{values['max_concurrency']} 路，每路 {values['max_context']} token。"
+                            "请选择含 DF2 草稿权重的 W16 模型，八路推荐 FP8 投影。仅支持 Greedy 纯文本和完整 GPU KV。")
+                else:
+                    note = {'native': '已应用原生 MTP4，选择对应的 NVFP4 模型文件。',
+                            'tp2-mtp4': '已应用实验性 TP2 W16 MTP4，选择 W16 模型。可能改变输出。',
+                            'tp4-mtp4': '已应用实验性 TP4 MTP4，选择 W16 或 FC32 模型文件。该配置可能改变输出。',
+                            'tp4-mtp4-frozen': '现有引擎历史数值配置。需要 BF16 目标头、FC32、内嵌搜索索引和离线控制的专用模型。',
+                            'tp4-adaptive-frozen': 'FC32 自适应默认用 phase，思考时使用 MTP4，正文切换 DF2。可选 phase-probe。需要内嵌 DF2。'}[profile]
+                return {'settings': settings | values, 'note': note}
+            values, note = hardware_configuration(body['profile'], app.defaults[model]['artifact'])
             return {'settings': settings | values, 'note': note}
         elif path == '/api/memory':
             return app.memory(settings)
         elif path == '/api/model':
             with app.lock:
-                if not app.stage.ready or app.control is None or not app.control.action(body['action']):
+                if (app.service_profile != model or not app.stage.ready or app.control is None or
+                        not app.control.action(body['action'])):
                     raise ValueError('当前模型状态无法执行此操作')
         elif path == '/api/health':
             url = service_origin(settings) + '/health'
             with build_opener(ProxyHandler({})).open(url, timeout=2) as response:
                 return {'status': response.status}
         elif path == '/api/profile':
+            library = app.libraries[model]
             action, name = body['action'], body['name']
             if not isinstance(name, str):
                 raise ValueError('配置名称须为字符串')
@@ -369,12 +440,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('配置名称不能为空')
             with app.lock:
                 if action == 'save':
-                    app.library.save(name, settings)
+                    if model == '27b':
+                        settings = {key: value for key, value in settings.items()
+                                    if key not in ('model_profile', 'qwen4_profile')}
+                    library.save(name, settings)
                 elif action == 'delete':
-                    app.library.delete(name)
+                    library.delete(name)
                 else:
                     raise ValueError('未知配置操作')
-                return {'profiles': app.library.entries()}
+                return {'profiles': library.entries()}
         elif path == '/api/browse':
             if not isinstance(body.get('path'), str) or body['kind'] not in ('artifact', 'binary'):
                 raise ValueError('文件选择参数无效')
@@ -399,10 +473,13 @@ def main():
     parser.add_argument('--port', type=int, default=6201)
     parser.add_argument('--binary', default='')
     parser.add_argument('--artifact', default='')
+    parser.add_argument('--binary-35b', default='')
+    parser.add_argument('--artifact-35b', default='')
     config = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
     parser.add_argument('--profiles', type=Path, default=config / 'NInfer/V100X2Server.profiles.json')
     args = parser.parse_args()
-    app = Launcher(args.repo.resolve(), args.profiles, args.binary, args.artifact)
+    app = Launcher(args.repo.resolve(), args.profiles, args.binary, args.artifact,
+                   args.binary_35b, args.artifact_35b)
     with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
         server.web_hosts = {f'127.0.0.1:{server.server_port}', f'localhost:{server.server_port}'}
         server.launcher = app

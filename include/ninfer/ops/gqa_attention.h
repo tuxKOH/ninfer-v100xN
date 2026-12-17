@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h> // cudaStream_t
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -161,5 +162,141 @@ void gqa_kv_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 void gqa_attention_cached(const Tensor& q, const Tensor& positions, float scale,
                           const PagedKVLayerView& cache, GqaExecutionEnvelope envelope,
                           WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+
+// Native grouped sparse attention. q/out BF16 [256,H,T], positions I32 [T],
+// selected I32 [2051,T]. At each query, softmax includes precisely the nonnegative
+// selected logical positions <= positions[t] with resident pages. Negative entries are padding. The
+// caller supplies unique indices. An empty selection produces zero. K/V are read
+// from the original paged BF16 or INT8-G64 cache, without a compact requantized
+// copy. No cache write or frontier update occurs. Registered head-local H|KV
+// geometries are 16|2, 8|1 and 4|1. A RAM-KV view with INT8-G64 uses the
+// original block table to exclude nonresident pages and preserves logical
+// positions. The compact read maps do not participate in the lookup.
+// The independent oracle uses represented BF16 Q and decoded
+// original cache values, stable FP64 softmax and FP64 PV. Scratch is caller-owned
+// and graph-stable; arithmetic partitioning is private to the implementation.
+// FP16 Q/output additionally admit the SM70 native profile with original INT8 KV.
+// Its private grouped Page4 instruction images round decoded K/V and softmax
+// probabilities to FP16, with FP32 QK/PV and exact per-query selection masks.
+// The H4 route retains raw FP32 QK in caller scratch between its global-maximum
+// and PV passes. This avoids recomputing QK with the same fixed page buckets.
+// Published output is still compared with the original represented-input oracle.
+[[nodiscard]] std::size_t gqa_attention_selected_workspace_bytes(int heads, int tokens);
+void gqa_attention_selected(const Tensor& q, const Tensor& positions,
+                            const Tensor& selected, float scale,
+                            const PagedKVLayerView& cache, WorkspaceArena& workspace,
+                            Tensor& out, cudaStream_t stream);
+
+// Fused group selection and Page4 attention for SM70 H4/KV1 FP16 with
+// original Q8 group-64 KV and one to eight consecutive query positions.
+// scores is the FP32 [G,T] positive multihead score image with G <= 2048
+// and positions in [0,4*G+2]. An empty score view admits positions through
+// 2050, where every complete group fits in the 512-group selection.
+// Selection ties, the causal tail, and the attention arithmetic match the
+// grouped form of gqa_attention_selected.
+// If gate is present, it is FP16 [256,4,T]. Apply its sigmoid to the rounded
+// FP16 attention output and round once more, as in the standalone sigmoid Op.
+inline constexpr int kGqaShortScoreMaximumGroups = 2048;
+inline constexpr int kGqaSelectedCompleteGroups = 512;
+// Eight independent H4/T8 Q8-G64 requests, at most 1024 groups each.
+// The score matrix is absent when every complete group fits the selector.
+struct ShortScoreLane {
+    Tensor query,positions,scores,gate,output;
+    PagedKVLayerView cache;
+};
+// Eight T8 lanes with separate FP16 images of their Q8-G64 pages.
+struct ShortDenseLane { Tensor query,positions,mirror,gate,output; };
+void gqa_attention_dense_batch(const std::array<ShortDenseLane,8>& lanes,
+                               WorkspaceArena& workspace,cudaStream_t stream);
+void gqa_attention_short_batch(const std::array<ShortScoreLane,8>& lanes,
+                               WorkspaceArena& workspace,cudaStream_t stream);
+
+void gqa_attention_short_scores(const Tensor& q, const Tensor& positions,
+                                const Tensor& scores, float scale,
+                                const PagedKVLayerView& cache, WorkspaceArena& workspace,
+                                Tensor& out, cudaStream_t stream,
+                                const Tensor& gate = {});
+
+// SM70 H8/KV1 FP16, T1..6 consecutive positions and the same score contract as
+// short_scores. The block table must map every page visible to those queries.
+// Directly build the grouped plan used by selected attention and preserve the
+// H8 QK, PV and merge operands, logical buckets and rounding.
+void gqa_attention_short_grouped_h8(const Tensor& q,const Tensor& positions,
+    const Tensor& scores,float scale,const PagedKVLayerView& cache,
+    WorkspaceArena& workspace,Tensor& out,cudaStream_t stream);
+
+// Exact grouped selection followed by SM70 Page4 attention with H4/KV1 FP16 and
+// complete INT8 group-64 KV. Scores are contiguous FP32 [G,T] with up to 262144
+// complete groups and G > kGqaShortScoreMaximumGroups. Positions are consecutive
+// I32 [T] within the complete page table and at most 4*G+2. The selected set
+// contains the top 512 visible complete groups, ordered by score then lower
+// original group ID, and all tokens in the incomplete causal tail. Values
+// above each query's visible complete groups are never read. Live scores are
+// nonnegative, with signed zeros tied. Attention arithmetic uses the same Page4
+// bucket mapping and represented K/V and softmax boundaries as selected GQA.
+// The workspace helper takes upper bounds on G*T and T across calls.
+[[nodiscard]] std::size_t gqa_attention_long_scores_workspace_bytes(int index_elements, int query_rows);
+void gqa_attention_long_scores(const Tensor& q, const Tensor& positions, const Tensor& scores,
+                               float scale, const PagedKVLayerView& cache, WorkspaceArena& workspace,
+                               Tensor& out, cudaStream_t stream);
+
+// Wide H4 prefill splits the long-score selection by query row, then
+// gathers I32 [512,T] complete-group IDs before the local Q/KV attention.
+// The selector uses the same score and workspace contract as long_scores.
+// It emits ascending IDs with zero padding for rows with <512 complete
+// groups. The consumer reconstructs each causal tail from positions.
+// For 1..512 groups and T>=64 the consumer takes no IDs and includes
+// every visible group. It uses gqa_attention_selected_workspace_bytes(4,T).
+void gqa_prefill_select_quads(const Tensor& scores, const Tensor& positions, Tensor& quads,
+                              WorkspaceArena& workspace, cudaStream_t stream);
+void gqa_attention_prefill_quads(const Tensor& q, const Tensor& positions, const Tensor& quads,
+                                 int groups, float scale, const PagedKVLayerView& cache,
+                                 WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+
+// SM70 H4/KV1, T1..8 with the same represented inputs as long-score GQA.
+// Uses a shared selected-page union, online FP32 split statistics and
+// FP32 PV numerators. Its FP16 result may differ from ordinary Page4.
+// Refresh publishes the first query's selected complete groups in an
+// I32 [513] device tensor. Reuse keeps those groups and appends every
+// causal group since the refresh frontier, with per-query tail masks.
+// The saved frontier must precede or equal the first query and the
+// retained and new groups must fit 4120 plan entries. Reuse ignores scores.
+// The caller owns retained state, stream ordering and the refresh cadence.
+enum class LongHeadLocalSelection { Fresh, Refresh, Reuse };
+// Shared40 retains the selected-page union used by native MTP. PerQuery16
+// gives each query a separate plan and fixed reduction order, independently
+// of verifier width. PerQuery16 admits Fresh only and retains no shortlist.
+// MtpQueryUnion40 selects a common max-query first-row Top512 on Refresh,
+// appends causal tails, and retains that plan across the caller-owned round.
+// It is the frozen MTP numerical profile, not per-query native QSA.
+enum class LongHeadLocalProfile { Shared40, PerQuery16, MtpQueryUnion40 };
+inline constexpr int kGqaLongHeadLocalRetainedWords = kGqaSelectedCompleteGroups + 1;
+[[nodiscard]] std::size_t gqa_attention_long_head_local_workspace_bytes(int index_elements, int query_rows,
+    LongHeadLocalProfile profile = LongHeadLocalProfile::Shared40);
+void gqa_attention_long_head_local(const Tensor& q, const Tensor& positions, const Tensor& scores,
+    float scale, const PagedKVLayerView& cache, WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+    LongHeadLocalSelection selection = LongHeadLocalSelection::Fresh, Tensor retained = {},
+    LongHeadLocalProfile profile = LongHeadLocalProfile::Shared40, const Tensor& gate = {});
+
+// Same short geometry and arithmetic using every causally visible key.
+// The image stores the exact FP16 dequantization of the original Q8 cache
+// as [256,2560,2], with the key plane first. Dense query positions are
+// consecutive and end below kGqaShortDensePositionLimit.
+inline constexpr int kGqaShortDensePositionLimit = 2560;
+void copy_short_dense_kv_image(const PagedKVLayerView& cache, const Tensor& positions,
+                               const Tensor& image, cudaStream_t stream);
+void gqa_attention_short_dense(const Tensor& q, const Tensor& positions, float scale,
+                               const PagedKVLayerView& cache, const Tensor& image,
+                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                               const Tensor& gate = {});
+
+// H4/H8 profiles consume the same full-history FP16 KV mirror and apply the
+// optional gate after the attended result is rounded to FP16.
+enum class ShortDensePartials { NormalizedFp16, NumeratorFp32 };
+std::size_t gqa_attention_short_dense_head_local_workspace_bytes(ShortDensePartials partials);
+void gqa_attention_short_dense_head_local(const Tensor& q, const Tensor& positions, float scale,
+    const PagedKVLayerView& cache, const Tensor& image, WorkspaceArena& workspace,
+    Tensor& out, cudaStream_t stream, const Tensor& gate = {},
+    ShortDensePartials partials = ShortDensePartials::NormalizedFp16);
 
 } // namespace ninfer::ops

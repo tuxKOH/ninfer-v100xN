@@ -73,8 +73,22 @@ void validate_linear_policy(LinearPolicy policy) {
 // member exactly as it found an anonymous-namespace one.
 void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& out,
                                LinearPolicy policy) {
-    if (x.dtype != DType::BF16 || out.dtype != DType::BF16) {
-        throw std::invalid_argument("linear: x/out must be BF16");
+#ifdef NINFER_VOLTA_BUILD
+    const bool packed_hc=w.qtype==QType::BF16_CTRL && w.layout==QuantLayout::Bf16HcUp16 &&
+        w.n==8192 && w.k==256;
+    if(w.layout==QuantLayout::Bf16HcUp16 && !packed_hc)
+        throw std::invalid_argument("linear: BF16 HC tile requires the original N8192/K256 bank");
+    const bool half_control=x.dtype==DType::FP16 && w.qtype==QType::BF16_CTRL &&
+        (w.layout==QuantLayout::Contiguous || packed_hc) && policy==LinearPolicy::A16Only &&
+        (out.dtype==DType::FP16 || out.dtype==DType::BF16) &&
+        ((w.k==2048 && (w.n==8 || w.n==16 || w.n==32 || w.n==256 || w.n==512 || w.n==640 ||
+            w.n==1024 || w.n==2048 || w.n==4096 || w.n==8192 || w.n==62080 || w.n==124160 || w.n==248320)) ||
+         (w.n==2048 && (w.k==1024 || w.k==4096)) || (w.n==256 && w.k==8192) || (w.n==8192 && w.k==256));
+#else
+    const bool half_control=false;
+#endif
+    if (!half_control && (x.dtype != DType::BF16 || out.dtype != DType::BF16)) {
+        throw std::invalid_argument("linear: dtype is outside the registered A16 profile");
     }
     (void)checked_numel(x, "x");
     (void)checked_numel(out, "out");
@@ -134,7 +148,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::w8_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::BF16_CTRL:
-        detail::bf16_dispatch(x, w, out, policy, stream);
+        detail::bf16_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::NVFP4:
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
@@ -206,9 +220,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
         (void)detail::select_w8_launch(output_rows, input_rows, max_tokens, policy);
         return detail::w8_prepacked_workspace_bytes(output_rows, input_rows, min_tokens, max_tokens);
     case QType::BF16_CTRL:
-        (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
-        (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
+        return detail::bf16_workspace_bytes(output_rows,input_rows,min_tokens,max_tokens,policy);
     case QType::NVFP4:
         if (!detail::is_nvfp4_linear_problem(output_rows, input_rows) ||
             (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA4)) {

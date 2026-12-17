@@ -1,4 +1,5 @@
 #include "ninfer_bench_support.h"
+#include "product/speculative_options.h"
 
 #include <algorithm>
 #include <array>
@@ -35,6 +36,16 @@ int parse_positive(std::string_view text, const char* label) {
     const int value = parse_int(text, label);
     if (value <= 0) { throw std::invalid_argument(std::string(label) + " must be positive"); }
     return value;
+}
+
+double parse_ram_ratio(std::string_view text) {
+    double ratio = 0;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), ratio);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() ||
+        !std::isfinite(ratio) || ratio < 1.0 || ratio > 64.0) {
+        throw std::invalid_argument("ram-kv-ratio must be a finite value in [1,64]");
+    }
+    return ratio;
 }
 
 std::uint32_t parse_u32(std::string_view text, const char* label, bool allow_zero = false) {
@@ -202,6 +213,13 @@ SpeculativeStats aggregate_speculative(const TestResult& result) {
         out.drafted_tokens += in.drafted_tokens;
         out.accepted_tokens += in.accepted_tokens;
         out.fallback_steps += in.fallback_steps;
+        for (std::size_t i = 0; i < 2; ++i) {
+            out.proposer_rounds[i] += in.proposer_rounds[i];
+            out.proposer_committed_tokens[i] += in.proposer_committed_tokens[i];
+            out.proposer_wall_seconds[i] += in.proposer_wall_seconds[i];
+        }
+        out.proposer_switches += in.proposer_switches;
+        out.selection_probe_rounds += in.selection_probe_rounds;
         if (out.accepted_per_position.size() < in.accepted_per_position.size()) {
             out.accepted_per_position.resize(in.accepted_per_position.size());
         }
@@ -257,7 +275,13 @@ void append_speculative_json(std::ostringstream& out, const SpeculativeStats& st
         if (i != 0) { out << ", "; }
         out << stats.accepted_per_position[i];
     }
-    out << "]\n" << indent << '}';
+    out << "],\n" << indent << "  \"proposer_order\": [\"mtp4\", \"dflash2-7\"],\n"
+        << indent << "  \"proposer_rounds\": [" << stats.proposer_rounds[0] << ", " << stats.proposer_rounds[1] << "],\n"
+        << indent << "  \"proposer_committed_tokens\": [" << stats.proposer_committed_tokens[0] << ", " << stats.proposer_committed_tokens[1] << "],\n"
+        << indent << "  \"proposer_wall_seconds\": [" << number(stats.proposer_wall_seconds[0]) << ", " << number(stats.proposer_wall_seconds[1]) << "],\n"
+        << indent << "  \"proposer_switches\": " << stats.proposer_switches << ",\n"
+        << indent << "  \"selection_probe_rounds\": " << stats.selection_probe_rounds << '\n'
+        << indent << '}';
 }
 
 void append_timings_json(std::ostringstream& out, const GenerationTimings& timings,
@@ -308,13 +332,23 @@ std::string usage_text(std::string_view program) {
         << "  --spec <none|mtp|dflash>    speculative backend (default: none)\n"
         << "  --draft-tokens <n>          speculative draft window\n"
         << "  --mtp-draft-tokens <0..5>   speculative draft window (default: 0)\n"
+        << "  --draft-selection <fixed|acceptance|throughput>  Qwen4 TP4 native MTP4 / DFlash2-7 (default: fixed)\n"
+        << "  --draft-selection-interval <n>  positive committed-token decision interval (default: 512)\n"
         << "  --lm-head-draft             use the optimized proposal head; requires speculation\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
         << "  --tp <1|2|4>                tensor-parallel width (default: 1)\n"
         << "  --pp <1|2>                  pipeline degree; PP2 requires TP1 SM70 NVFP4/QUASAR\n"
         << "  --pipeline-chunks <1..8>    PP prefill wave; 1 is serial (default: 8)\n"
         << "  --ram-kv-window <tokens>   Optional approximate Q/K retrieval GPU window\n"
-        << "  --volta-fast-decode       Experimental QUASAR TP2 Text FP32 epilogues / packed MTP W8\n"
+        << "  --ram-kv-ratio <1..64>     Context tokens per resident token (default: 1.7)\n"
+        << "  --volta-fast-decode       Experimental QUASAR FP32 epilogues/MTP W8 or Qwen4 FP16/FP32 compute\n"
+        << "  --qwen4-df2-row-prefill  Experimental TP4 W16 DFlash2 row prefill above 256 tokens. Outputs may differ.\n"
+        << "  --qwen4-short-dense-attention  Experimental Qwen4 short dense attention for TP4 fixed DFlash2-7, TP4 MTP4 or text TP2 W16 MTP4. Outputs may differ.\n"
+        << "  --qwen4-mtp4-draft-dense-attention  Experimental Qwen4 TP4 MTP4 head-local draft attention. Requires short dense attention. Outputs may differ.\n"
+        << "  --qwen4-mtp4-target-dense-attention  Experimental Qwen4 TP4 MTP4 head-local target attention with FP32 partial sums. Requires short dense attention. Outputs may differ.\n"
+        << "  --qwen4-hcx-w16            Experimental W16 hyper-connections for Qwen4 TP4 MTP4 short prompts\n"
+        << "  --qwen4-mtp4-long-context  Experimental Qwen4 TP4 long-context MTP4. Requires W16 and early verification. Outputs may differ.\n"
+        << "  --qwen4-mtp4-early-verify  Experimental Qwen4 N8/K16 TP4 MTP4 early verification and proposal reranking\n"
         << "  --volta-long-attention    Experimental complete-history SM70 TP2 INT8 attention\n"
         << "  --devices <id,...>          one CUDA device per rank; required for parallel execution\n"
         << "  --no-cuda-graph             use eager decode\n"
@@ -393,6 +427,10 @@ BenchOptions parse_args(int argc, char** argv) {
             }
         } else if (arg == "--lm-head-draft") {
             options.proposal_head = ProposalHead::Optimized;
+        } else if (arg == "--draft-selection") {
+            options.draft_selection = product::parse_draft_selection_policy(value("--draft-selection"));
+        } else if (arg == "--draft-selection-interval") {
+            options.draft_selection_interval = parse_u32(value("--draft-selection-interval"), "draft-selection-interval");
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");
             device_explicit = true;
@@ -409,10 +447,26 @@ BenchOptions parse_args(int argc, char** argv) {
             if (options.pipeline_chunks > 8) { throw std::invalid_argument("--pipeline-chunks must be 1..8"); }
         } else if (arg == "--volta-fast-decode") {
             options.volta_fast_decode = true;
+        } else if (arg == "--qwen4-short-dense-attention") {
+            options.qwen4_short_dense_attention = true;
+        } else if (arg == "--qwen4-df2-row-prefill") {
+            options.qwen4_df2_row_prefill = true;
+        } else if (arg == "--qwen4-mtp4-draft-dense-attention") {
+            options.qwen4_mtp4_draft_dense_attention = true;
+        } else if (arg == "--qwen4-mtp4-target-dense-attention") {
+            options.qwen4_mtp4_target_dense_attention = true;
+        } else if (arg == "--qwen4-hcx-w16") {
+            options.qwen4_hcx_w16 = true;
+        } else if (arg == "--qwen4-mtp4-long-context") {
+            options.qwen4_mtp4_long_context = true;
+        } else if (arg == "--qwen4-mtp4-early-verify") {
+            options.qwen4_mtp4_early_verify = true;
         } else if (arg == "--volta-long-attention") {
             options.volta_long_attention = true;
         } else if (arg == "--ram-kv-window") {
             options.ram_kv.gpu_tokens = parse_positive(value("--ram-kv-window"), "ram-kv-window");
+        } else if (arg == "--ram-kv-ratio") {
+            options.ram_kv.context_per_gpu_token = parse_ram_ratio(value("--ram-kv-ratio"));
         } else if (arg == "--devices") {
             options.devices = parse_devices(value("--devices"));
             devices_explicit = true;
@@ -480,6 +534,12 @@ BenchOptions parse_args(int argc, char** argv) {
         throw std::invalid_argument(
             "--lm-head-draft requires --spec mtp|dflash with a positive draft window");
     }
+    product::validate_speculative_cli_options({
+        .backend = options.speculative_backend,
+        .draft_tokens = options.mtp_draft_tokens,
+        .proposal_head = options.proposal_head,
+        .selection_policy = options.draft_selection,
+        .selection_interval = options.draft_selection_interval});
     return options;
 }
 
@@ -703,9 +763,18 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " kv_cache=" << kv_cache_name(env.kv_cache)
         << " spec=" << speculative_backend_name(env.speculative_backend)
         << " draft_k=" << env.mtp_draft_tokens
+        << " draft_selection=" << product::draft_selection_policy_name(env.draft_selection)
+        << " draft_selection_interval=" << env.draft_selection_interval
         << " proposal_head=" << proposal_head_name(env.proposal_head)
         << " volta_long_attention=" << env.volta_long_attention
         << " volta_fast_decode=" << env.volta_fast_decode
+        << " qwen4_short_dense_attention=" << env.qwen4_short_dense_attention
+        << " qwen4_df2_row_prefill=" << env.qwen4_df2_row_prefill
+        << " qwen4_mtp4_draft_dense_attention=" << env.qwen4_mtp4_draft_dense_attention
+        << " qwen4_mtp4_target_dense_attention=" << env.qwen4_mtp4_target_dense_attention
+        << " qwen4_mtp4_early_verify=" << env.qwen4_mtp4_early_verify
+        << " qwen4_hcx_w16=" << env.qwen4_hcx_w16
+        << " qwen4_mtp4_long_context=" << env.qwen4_mtp4_long_context
         << " decode_path=" << decode_path_name(env.use_cuda_graph, env.speculative_backend,
                                                 env.mtp_draft_tokens)
         << " graph_prime="
@@ -837,12 +906,22 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "  \"config\": {\n"
         << "    \"max_context\": " << env.max_context << ",\n"
         << "    \"prefill_chunk\": " << env.prefill_chunk << ",\n"
+        << "    \"ram_kv_context_per_gpu_token\": " << env.ram_kv_context_per_gpu_token << ",\n"
         << "    \"volta_long_attention\": " << (env.volta_long_attention ? "true" : "false") << ",\n"
         << "    \"volta_fast_decode\": " << (env.volta_fast_decode ? "true" : "false") << ",\n"
+        << "    \"qwen4_short_dense_attention\": " << (env.qwen4_short_dense_attention ? "true" : "false") << ",\n"
+        << "    \"qwen4_df2_row_prefill\": " << (env.qwen4_df2_row_prefill ? "true" : "false") << ",\n"
+        << "    \"qwen4_mtp4_draft_dense_attention\": " << (env.qwen4_mtp4_draft_dense_attention ? "true" : "false") << ",\n"
+        << "    \"qwen4_mtp4_target_dense_attention\": " << (env.qwen4_mtp4_target_dense_attention ? "true" : "false") << ",\n"
+        << "    \"qwen4_hcx_w16\": " << (env.qwen4_hcx_w16 ? "true" : "false") << ",\n"
+        << "    \"qwen4_mtp4_long_context\": " << (env.qwen4_mtp4_long_context ? "true" : "false") << ",\n"
+        << "    \"qwen4_mtp4_early_verify\": " << (env.qwen4_mtp4_early_verify ? "true" : "false") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
         << "    \"speculative_backend\": \""
         << speculative_backend_name(env.speculative_backend) << "\",\n"
         << "    \"mtp_draft_tokens\": " << env.mtp_draft_tokens << ",\n"
+        << "    \"draft_selection\": \"" << product::draft_selection_policy_name(env.draft_selection) << "\",\n"
+        << "    \"draft_selection_interval\": " << env.draft_selection_interval << ",\n"
         << "    \"proposal_head\": \"" << proposal_head_name(env.proposal_head) << "\",\n"
         << "    \"use_cuda_graph\": " << (env.use_cuda_graph ? "true" : "false") << ",\n"
         << "    \"decode_path\": \""
@@ -921,11 +1000,12 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
 std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult>& results) {
     std::ostringstream out;
     out << "label,kind,n_prompt,n_gen,target,weights_id,tp,pp,pipeline_chunks,devices,max_context,prefill_chunk,speculative_backend,mtp_draft_tokens,"
-           "proposal_head,decode_path,volta_long_attention,volta_fast_decode,kv_cache,kv_payload_bytes,load_host_to_device_bytes,"
+           "draft_selection,draft_selection_interval,proposal_head,decode_path,volta_long_attention,volta_fast_decode,qwen4_short_dense_attention,qwen4_df2_row_prefill,qwen4_mtp4_draft_dense_attention,qwen4_mtp4_target_dense_attention,qwen4_mtp4_early_verify,qwen4_hcx_w16,qwen4_mtp4_long_context,"
+           "kv_cache,kv_payload_bytes,load_host_to_device_bytes,"
            "weights_capacity_bytes,sequence_capacity_bytes,workspace_capacity_bytes,"
            "request_transient_capacity_bytes,cuda_graph_allowance_bytes,"
            "workspace_peak_bytes,workspace_allocator_peak_bytes,"
-           "spec_rounds,spec_fallback_steps,spec_acceptance_rate,"
+           "spec_rounds,spec_fallback_steps,spec_acceptance_rate,mtp4_proposer_rounds,dflash2_7_proposer_rounds,mtp4_proposer_committed_tokens,dflash2_7_proposer_committed_tokens,mtp4_proposer_wall_seconds,dflash2_7_proposer_wall_seconds,proposer_switches,selection_probe_rounds,"
            "repetitions,prefill_tok_s_mean,prefill_tok_s_stddev,decode_output_tok_s_mean,"
            "decode_output_tok_s_stddev,decode_engine_tok_s_mean,decode_engine_tok_s_stddev,"
            "prepare_seconds_mean,prefill_seconds_mean,decode_seconds_mean,total_seconds_mean\n";
@@ -946,17 +1026,29 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << env.load.weights_id << ',' << env.tp << ',' << env.pp << ',' << env.pipeline_chunks << ",\"" << device_list(env.devices)
             << "\"," << env.max_context << ',' << env.prefill_chunk << ','
             << speculative_backend_name(env.speculative_backend) << ',' << env.mtp_draft_tokens << ','
+            << product::draft_selection_policy_name(env.draft_selection) << ',' << env.draft_selection_interval << ','
             << proposal_head_name(env.proposal_head) << ','
             << decode_path_name(env.use_cuda_graph, env.speculative_backend, env.mtp_draft_tokens) << ','
             << (env.volta_long_attention ? "true" : "false") << ','
             << (env.volta_fast_decode ? "true" : "false") << ','
+            << (env.qwen4_short_dense_attention ? "true" : "false") << ','
+            << (env.qwen4_df2_row_prefill ? "true" : "false") << ','
+            << (env.qwen4_mtp4_draft_dense_attention ? "true" : "false") << ','
+            << (env.qwen4_mtp4_target_dense_attention ? "true" : "false") << ','
+            << (env.qwen4_mtp4_early_verify ? "true" : "false") << ','
+            << (env.qwen4_hcx_w16 ? "true" : "false") << ','
+            << (env.qwen4_mtp4_long_context ? "true" : "false") << ','
             << kv_cache_name(env.kv_cache) << ',' << env.memory.kv_payload_bytes << ','
             << env.load.host_to_device_bytes << ',' << env.memory.weights.capacity_bytes << ','
             << env.memory.sequence.capacity_bytes << ',' << env.memory.workspace.capacity_bytes
             << ',' << env.memory.request_transient.capacity_bytes << ','
             << env.memory.cuda_graph_allowance_bytes << ',' << result.workspace_peak_bytes << ','
             << result.workspace_allocator_peak_bytes << ',' << spec.rounds << ','
-            << spec.fallback_steps << ',' << acceptance << ',' << result.reps.size() << ','
+            << spec.fallback_steps << ',' << acceptance << ','
+            << spec.proposer_rounds[0] << ',' << spec.proposer_rounds[1] << ','
+            << spec.proposer_committed_tokens[0] << ',' << spec.proposer_committed_tokens[1] << ','
+            << number(spec.proposer_wall_seconds[0]) << ',' << number(spec.proposer_wall_seconds[1]) << ','
+            << spec.proposer_switches << ',' << spec.selection_probe_rounds << ',' << result.reps.size() << ','
             << mean(prefill_tok_s_series(result)) << ',' << stddev(prefill_tok_s_series(result))
             << ',' << mean(decode_output_tok_s_series(result)) << ','
             << stddev(decode_output_tok_s_series(result)) << ','

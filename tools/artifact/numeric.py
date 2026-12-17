@@ -62,13 +62,18 @@ NumericFormat: TypeAlias = DirectFormat | QuantFormat | Nvfp4Format | Fp8RowForm
 
 
 BF16 = DirectFormat("BF16", 2)
+FP16 = DirectFormat("FP16", 2)
 FP32 = DirectFormat("FP32", 4)
 I32 = DirectFormat("I32", 4)
+I64 = DirectFormat("I64", 8)
+U8 = DirectFormat("U8", 1)
+FP8_E4M3FN = DirectFormat("FP8_E4M3FN", 1)
 
 Q4G64_F16S = QuantFormat("Q4G64_F16S", 4, 64, -8, 7)
 Q5G64_F16S = QuantFormat("Q5G64_F16S", 5, 64, -16, 15)
 Q6G64_F16S = QuantFormat("Q6G64_F16S", 6, 64, -32, 31)
 W8G32_F16S = QuantFormat("W8G32_F16S", 8, 32, -127, 127)
+W8G128_F16S = QuantFormat("W8G128_F16S", 8, 128, -127, 127)
 NVFP4 = Nvfp4Format("NVFP4", 16)
 FP8_E4M3FN_ROW_BF16S = Fp8RowFormat("FP8_E4M3FN_ROW_BF16S")
 FP8_E4M3FN_BLOCK128_BF16S = Fp8BlockFormat("FP8_E4M3FN_BLOCK128_BF16S", 128)
@@ -76,12 +81,12 @@ GGML_K = GgmlKFormat("GGML_K")
 
 
 DIRECT_FORMATS = MappingProxyType(
-    {item.name: item for item in (BF16, FP32, I32)}
+    {item.name: item for item in (BF16, FP16, FP32, I32, I64, U8, FP8_E4M3FN)}
 )
 QUANT_FORMATS = MappingProxyType(
     {
         item.name: item
-        for item in (Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, W8G32_F16S)
+        for item in (Q4G64_F16S, Q5G64_F16S, Q6G64_F16S, W8G32_F16S, W8G128_F16S)
     }
 )
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})

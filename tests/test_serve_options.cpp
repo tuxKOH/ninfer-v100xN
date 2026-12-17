@@ -138,6 +138,9 @@ int main() {
     } catch (const std::invalid_argument&) { empty_model_id_rejected = true; }
     failures += check(empty_model_id_rejected, "empty --model-id was accepted");
 
+    failures += check(!defaults.qwen4_df2_long_context, "DF2 long context must be off by default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--qwen4-df2-long-context"}).qwen4_df2_long_context,
+                      "server lost DF2 long context flag");
     const ServeOptions dflash = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash",
                                        "--draft-tokens", "15", "--lm-head-draft"});
     failures += check(dflash.speculative.backend == ninfer::SpeculativeBackend::DFlash,
@@ -146,6 +149,41 @@ int main() {
                       "--draft-tokens did not preserve the DFlash window");
     failures += check(dflash.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                       "--lm-head-draft did not select the optimized proposal head");
+    failures += check(defaults.speculative.selection_policy == ninfer::DraftSelectionPolicy::Fixed &&
+                          defaults.speculative.selection_interval == 512,
+                      "server draft selection defaults changed");
+    for (const std::string policy : {"fixed", "acceptance", "throughput"}) {
+        const auto adaptive = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash",
+                                      "--draft-tokens", "7", "--draft-selection", policy,
+                                      "--draft-selection-interval", "256", "--qwen4-hcx-w16", "--qwen4-df2-row-prefill"});
+        const auto expected = policy == "fixed" ? ninfer::DraftSelectionPolicy::Fixed :
+            policy == "acceptance" ? ninfer::DraftSelectionPolicy::Acceptance : ninfer::DraftSelectionPolicy::Throughput;
+        failures += check(adaptive.qwen4_df2_row_prefill && adaptive.qwen4_hcx_w16 && adaptive.speculative.selection_policy == expected &&
+                              adaptive.speculative.selection_interval == 256,
+                          "server lost proposer selection policy or interval");
+    }
+    for (int drafts = 1; drafts <= 5; ++drafts) {
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
+                                  std::to_string(drafts)}).speculative.draft_tokens == static_cast<unsigned>(drafts),
+                          "ordinary MTP draft lengths 1..5 changed");
+    }
+    for (const auto& flags : {
+            std::vector<std::string>{"--draft-selection", "throughput"},
+            {"--spec", "mtp", "--draft-tokens", "4", "--draft-selection", "throughput"},
+            {"--spec", "dflash", "--draft-tokens", "8", "--draft-selection", "acceptance"},
+            {"--spec", "dflash", "--draft-tokens", "7", "--draft-selection", "throughput", "--mtp-adaptive"},
+            {"--spec", "dflash", "--draft-tokens", "7", "--draft-selection", "invalid"},
+            {"--draft-selection-interval", "0"}, {"--draft-selection-interval", "-1"}}) {
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
+        arguments.insert(arguments.end(), flags.begin(), flags.end());
+        bool rejected = false;
+        try { (void)parse(std::move(arguments)); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an unsupported adaptive proposer configuration");
+    }
+    failures += check(serve_usage_text("ninfer-serve").find("--draft-selection fixed|acceptance|throughput") != std::string::npos &&
+                          serve_usage_text("ninfer-serve").find("--draft-selection-interval") != std::string::npos,
+                      "server help omits adaptive proposer selection");
 
     bool dflash_vision_rejected = false;
     try {
@@ -190,12 +228,18 @@ int main() {
     failures += check(configured.enable_vision, "--vision did not enable Vision");
     failures += check(configured.vision_max_tokens == 2048,
                       "--vision-max-tokens did not reach serving options");
-    for (const char* invalid : {"0", "32769"}) {
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--qwen4-vision-max-item-tokens", "1024"}).qwen4_vision_max_item_tokens == 1024,
+                      "per-item Qwen4 Vision workspace budget did not reach serving options");
+    for (const char* invalid : {"0", "65537"}) {
         bool rejected = false;
         try {
             (void)parse({"ninfer-serve", "model.ninfer", "--vision-max-tokens", invalid});
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an out-of-range Vision token budget");
+        rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--qwen4-vision-max-item-tokens", invalid}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an out-of-range per-item Vision workspace budget");
     }
     failures +=
         check(configured.preserve_thinking, "--preserve-thinking did not reach serving options");

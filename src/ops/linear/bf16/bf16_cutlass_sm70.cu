@@ -19,7 +19,7 @@ using Gemm = cutlass::gemm::device::Gemm<
 } // namespace
 
 void launch_bf16_cutlass_sm70(const Tensor& x, const Weight& weight, Tensor& out,
-                              cudaStream_t stream) {
+                              WorkspaceArena*, cudaStream_t stream) {
     const int n = weight.n;
     const int k = weight.k;
     const int t = x.ne[1];

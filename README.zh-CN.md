@@ -2,6 +2,39 @@
 
 [English](README.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [详细测评](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## v0.4.0 · Qwen4 DFlash2、自适应与四卡并发
+
+Qwen4-35B-A3B 在四张 NVLink V100-SXM2 16 GB 上实测，代码输入 2K／85K
+时，**原生 MTP4 为 607.7／545.3 tok/s，DF2-7 为 733.5／581.8 tok/s**。
+同机 1Cat 1.6.1 的 DF2-7 为 604.1／516.7。单请求贪心、关闭思考，每格预热后测一次。
+NInfer MTP4 预留 1M，其他组预留 256K。NInfer 使用 INT8-G64 KV，1Cat 使用 FP16 KV。
+
+原生 MTP4 另测 GPQA **19/20**，真实 DSH 最高输入 **69,353**，48 次工具调用均有返回。
+长回答有一处混淆文件路径与 JSON 属性。1M 容量下的满长质量仍待验证。
+
+关闭可选优化的对照中，1Cat DF2-7 在 85K 代码项测得 **602.8 tok/s**。
+
+![Qwen4 代码解码速度](docs/assets/qwen4-tp4/code-controls.svg)
+
+新建 **35B** 配置时，带内嵌索引和离线控制的完整 FC32 模型默认用 MTP4，W16 DF2 模型默认用固定 DF2-7。
+WebUI、PyQt GUI、TUI同时提供原生MTP4、自适应MTP4/DF2和四卡八并发预设。
+完整写作＋代码任务中，自适应超过两个原生模式；单独中文作文则是MTP4更快。
+八路同时解码为 **1604.49 tok/s**，同机1Cat为 **1565.80**；包含预填充
+和收尾的整批吞吐仍较低。
+
+![Qwen4四卡解码矩阵](docs/assets/qwen4-tp4/decode-on.svg)
+
+两套 XHigh 策略均在 GPQA 子集得到 19/20，并完成了超过 60K 输入的真实 DSH 工具任务。
+
+![XHigh phase](docs/assets/qwen4-tp4/phase.png)
+
+[下载v0.4.0](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.0) ·
+[完整配置、矩阵与质量范围](docs/qwen4-release.md) ·
+[双方关闭可选路径的对照](docs/assets/qwen4-tp4/decode-off.svg) ·
+[Docker](docs/docker.md#qwen4-35b-a3b)。
+模型需另行获取：公开的旧FC32 MTP文件 **不包含DF2**，新默认配置需要按
+[转换说明](docs/qwen4-release.md#model-acquisition-and-conversion)生成带伴随模型的容器。
+
 ## v0.3.1 · 四卡并发长注意力修复
 
 修复 v0.3.0 在 TP4 MTP 并发流式请求中启用 `--volta-long-attention` 时的非法显存访问
@@ -326,6 +359,15 @@ CLI 用 `build-v100/apps/ninfer`，相同推理参数加 `--prompt TEXT --max-ne
 主推路线是 **张量并行 TP2**。PP2 是单独的启动时配置，不计入以上 TP2 成绩。
 
 ## 致谢与许可
+
+### 算力赞助
+
+- [meglinge](mailto:qh984963655@outlook.com) 提供了一号四卡机，支持我们进行了一周多的开发和实测。
+- **胡桃的C137伺服器工坊** 提供了二号四卡机，支持我们并行开发与验证。
+
+[在爱发电请我喝杯咖啡 ☕](https://afdian.com/a/tuxjhtd)
+
+### 项目致谢
 
 本分支基于 [Neroued/ninfer](https://github.com/Neroued/ninfer)、RTX 3060 TP2 工作和
 [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100)，并参考了

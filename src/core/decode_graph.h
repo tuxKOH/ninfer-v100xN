@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <span>
 
 namespace ninfer {
@@ -15,15 +16,17 @@ namespace ninfer {
 // streams belong to the SAME capture. Two independent captures cannot be linked -- a
 // cudaStreamWaitEvent across two live captures is rejected with cudaErrorStreamCaptureMerge -- so
 // a tensor-parallel decode program is ONE graph holding both devices' nodes, not one graph per
-// device.
+// device when the schedule uses cross-device events. A domain whose complete
+// cross-device ordering is device-owned packet publication may instead use
+// independent device graphs through capture_device_graphs().
 //
 //   record(fork) on the origin stream  ->  wait(fork) on the peer stream    (peer joins capture)
 //   ...the whole two-device decode body...
 //   record(join) on the peer stream    ->  wait(join) on the origin stream  (peer rejoins origin)
 //
 // The join is mandatory: cudaStreamEndCapture fails with cudaErrorStreamCaptureUnjoined if a
-// forked stream is still outstanding. A third event serves gate_launch() below, which is about
-// replay rather than capture. All three are created once (cudaEventCreate is not capturable) and
+// forked stream is still outstanding. Replay has separate ingress and completion events.
+// They are created once (cudaEventCreate is not capturable) and
 // one instance serves an unbounded number of sequential captures and launches.
 class DecodeGraphPeerBridge {
 public:
@@ -40,7 +43,7 @@ public:
     [[nodiscard]] cudaEvent_t fork_event() const noexcept { return fork_; }
     [[nodiscard]] cudaEvent_t join_event() const noexcept { return join_; }
     [[nodiscard]] bool live() const noexcept {
-        return fork_ != nullptr && join_ != nullptr && gate_ != nullptr;
+        return fork_ != nullptr && join_ != nullptr && gate_ != nullptr && completed_ != nullptr;
     }
 
     // REPLAY-side ordering, not capture-side. A dual-device graph is launched on the ORIGIN
@@ -52,12 +55,19 @@ public:
     // work before every launch, which transitively orders the whole graph after it.
     void gate_launch(cudaStream_t peer_stream, cudaStream_t origin_stream) const;
 
+    // The joined graph runs on the origin stream, including its peer nodes.
+    // Later work submitted to the peer's ordinary stream must wait for that
+    // graph before overwriting inputs or reading its outputs. This device-side
+    // edge retains asynchronous submission; it does not synchronize the host.
+    void gate_followup(cudaStream_t peer_stream, cudaStream_t origin_stream) const;
+
 private:
     int origin_device_ = 0;
     int peer_device_   = 0;
     cudaEvent_t fork_  = nullptr;
     cudaEvent_t join_  = nullptr;
     cudaEvent_t gate_  = nullptr;
+    cudaEvent_t completed_ = nullptr;
 };
 
 // The peer half of a dual-device capture: which stream to enroll, and the bridge that enrolls it.
@@ -65,6 +75,20 @@ struct DecodeGraphPeerCapture {
     const DecodeGraphPeerBridge* bridge = nullptr;
     cudaStream_t stream                 = nullptr;
 };
+
+class DecodeGraphDefinition;
+struct DecodeGraphDeviceCapture {
+    int device;
+    cudaStream_t stream;
+    DecodeGraphDefinition* definition;
+};
+
+// Capture one graph per device while body issues their schedules. All
+// cross-device dependencies must be complete device-owned protocols: no
+// captured event edge, peer memcpy, or host callback may link the captures.
+// Replay on each original device stream preserves that stream's prior work.
+void capture_device_graphs(std::span<const DecodeGraphDeviceCapture> devices,
+                           const std::function<void()>& body);
 
 class DecodeGraphDefinition {
 public:
@@ -91,6 +115,7 @@ public:
 
 private:
     friend class DecodeGraphExecutable;
+    friend void capture_device_graphs(std::span<const DecodeGraphDeviceCapture>,const std::function<void()>&);
     cudaGraph_t graph_ = nullptr;
 };
 
@@ -113,6 +138,33 @@ public:
 
 private:
     cudaGraphExec_t exec_ = nullptr;
+};
+
+struct DecodeGraphDeviceLaunch {
+    DecodeGraphExecutable* executable = nullptr;
+    cudaStream_t stream = nullptr;
+    void* device_input = nullptr;
+    const void* host_input = nullptr;
+    std::size_t input_bytes = 0;
+};
+
+// Two or four device-owned graphs enqueue concurrently. Each peer has one
+// startup-owned host thread; rank zero uses the submitting thread.
+// Each stream receives its optional immutable H2D input before its graph.
+// launch() retires the host submissions, without waiting for GPU completion.
+// The domain has one host owner; captures and graph ownership remain separate.
+class DecodeGraphDeviceLauncher {
+public:
+    explicit DecodeGraphDeviceLauncher(std::span<const int> devices);
+    ~DecodeGraphDeviceLauncher();
+    DecodeGraphDeviceLauncher(const DecodeGraphDeviceLauncher&) = delete;
+    DecodeGraphDeviceLauncher& operator=(const DecodeGraphDeviceLauncher&) = delete;
+
+    void launch(std::span<const DecodeGraphDeviceLaunch> devices);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace ninfer

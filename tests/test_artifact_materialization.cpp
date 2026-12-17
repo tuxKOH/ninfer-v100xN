@@ -79,6 +79,97 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::runtime_error(message); }
 }
 
+void check_w8_n8k16_materialization(ninfer::DeviceContext& device) {
+    namespace artifact = ninfer::artifact;
+    using ninfer::test::artifact_fixture::Json;
+    constexpr std::uint64_t rows = 16;
+    constexpr std::uint64_t parent_k = 512;
+    constexpr std::uint64_t shard_k = 256;
+    constexpr auto format = artifact::NumericFormat::W8G128_F16S;
+    constexpr auto layout = artifact::StorageLayout::VoltaW8N8K16V1;
+    constexpr std::string_view name = "weights/w8_n8k16";
+    auto fixture = ninfer::test::artifact_fixture::write_fixture(
+        {{"identity", {{"model_id", "fixture-model"}, {"weights_id", "fixture-weights"}}},
+         {"objects", Json::array({{{"name", name},
+                                    {"kind", "tensor"},
+                                    {"shape", {rows, parent_k}},
+                                    {"format", "W8G128_F16S"},
+                                    {"layout", "volta-w8-n8-k16-v1"},
+                                    {"offset", 256},
+                                    {"bytes", rows * (parent_k + parent_k / 128 * 2)}}})}},
+        "w8-n8k16-materialization");
+    artifact::Reader reader(fixture.path);
+    artifact::Binder binder(reader);
+    binder.set_shard_resolver([](std::string_view) {
+        artifact::ShardPlacement placement;
+        placement.axis = artifact::ShardAxis::Columns;
+        placement.device_ranges[0] = {{128, shard_k}};
+        return placement;
+    });
+    const auto handle = artifact::bind_tensor(binder, name, format, layout, {rows, parent_k},
+                                              artifact::TensorPlacement::Device);
+    auto materialized = artifact::materialize(reader, binder.finish(), device);
+    const auto weight = artifact::materialized_w8g128_weight(materialized, handle, layout,
+                                                            rows, shard_k, 0);
+    constexpr auto shard_bytes = rows * (shard_k + shard_k / 128 * 2);
+    require(weight.qtype == ninfer::QType::W8G128_F16S &&
+                weight.layout == ninfer::QuantLayout::VoltaW8N8K16 &&
+                weight.n == rows && weight.k == shard_k && weight.group == 128 &&
+                weight.scale_dtype == ninfer::DType::FP16 && weight.scale_ne[0] == shard_k / 128 &&
+                weight.scale_ne[1] == rows && weight.scale_nb[0] == 2 &&
+                weight.scale_nb[1] == shard_k / 128 * 2 &&
+                weight.qdata == weight.payload && weight.payload_bytes == shard_bytes &&
+                weight.scales == static_cast<const std::byte*>(weight.qdata) + rows * shard_k &&
+                materialized.stats().h2d_bytes == shard_bytes,
+            "materialized Volta N8/K16 metadata does not describe the local K shard");
+    std::array<std::byte, shard_bytes> actual{};
+    CUDA_CHECK(cudaMemcpy(actual.data(), weight.payload, actual.size(), cudaMemcpyDeviceToHost));
+    require(std::all_of(actual.begin(), actual.end(), [](std::byte value) { return value == std::byte{1}; }),
+            "materialized Volta N8/K16 shard has missing bytes");
+}
+
+// A narrow selected interval in each source row crosses the 64 MiB staging
+// boundary, including source gaps and partial first/last rows. Compare all
+// uploaded bytes with logical coordinates, and count only selected bytes.
+void check_strided_materialization(ninfer::DeviceContext& device) {
+    namespace artifact=ninfer::artifact;
+    using ninfer::test::artifact_fixture::Json;
+    constexpr std::uint64_t rows=18000,columns=4093,begin=2000,width=1500;
+    auto fixture=ninfer::test::artifact_fixture::write_fixture({
+        {"identity",{{"model_id","fixture-model"},{"weights_id","fixture-weights"}}},
+        {"objects",Json::array({{{"name","weights/strided"},{"kind","tensor"},
+          {"shape",{rows,columns}},{"format","U8"},{"layout","contiguous-le-v1"},
+          {"offset",256},{"bytes",rows*columns}}})}
+    },"strided-materialization");
+    {
+        artifact::Reader original(fixture.path);
+        const auto payload=original.payload("weights/strided");
+        std::vector<std::byte> words(payload.data.size());
+        for(std::uint64_t row=0;row<rows;++row)for(std::uint64_t col=0;col<columns;++col)
+            words[row*columns+col]=std::byte((row*131+col*17+(row>>8))&255);
+        std::fstream output(fixture.path,std::ios::in|std::ios::out|std::ios::binary);
+        output.seekp(payload.absolute_offset);
+        output.write(reinterpret_cast<const char*>(words.data()),words.size());
+        require(bool(output),"cannot write strided fixture words");
+    }
+    artifact::Reader reader(fixture.path);
+    artifact::Binder binder(reader);
+    binder.set_shard_resolver([](std::string_view){
+        artifact::ShardPlacement placement;placement.axis=artifact::ShardAxis::ContiguousDimension;
+        placement.dimension=1;placement.device_ranges[0]={{begin,width}};return placement;
+    });
+    const auto handle=artifact::bind_device_tensor(binder,"weights/strided",artifact::NumericFormat::U8,{rows,columns});
+    auto materialized=artifact::materialize(reader,binder.finish(),device);
+    std::vector<std::byte> actual(rows*width);
+    CUDA_CHECK(cudaMemcpy(actual.data(),materialized.device_data(handle),actual.size(),cudaMemcpyDeviceToHost));
+    for(std::uint64_t row=0;row<rows;++row)for(std::uint64_t col=0;col<width;++col)
+        require(actual[row*width+col]==std::byte((row*131+(begin+col)*17+(row>>8))&255),
+                "strided materialization crosses or omits source row bytes");
+    require(materialized.stats().h2d_bytes==rows*width &&
+            materialized.stats().per_device_h2d_bytes[0]==rows*width,
+            "strided materialization statistics include source gaps");
+}
+
 } // namespace
 
 int main() {
@@ -202,6 +293,8 @@ int main() {
                 "binder produced the wrong materialization plan");
 
         ninfer::DeviceContext device(0);
+        check_w8_n8k16_materialization(device);
+        check_strided_materialization(device);
         auto materialized = ninfer::artifact::materialize(reader, plan, device);
 
         std::array<std::byte, kTensor.size()> copied{};

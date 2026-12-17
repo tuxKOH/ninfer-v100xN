@@ -2,6 +2,43 @@
 
 [中文](README.zh-CN.md) · [GUI](docs/gui.md) · [TUI](docs/tui.md) · [Docker](docs/docker.md) · [Detailed measurements](docs/performance.md) · [HTTP API](docs/serving.md)
 
+## v0.4.0 · Qwen4 DFlash2, adaptive inference and TP4 concurrency
+
+On four NVLink V100-SXM2 16 GB GPUs, Qwen4-35B-A3B delivers **607.7 / 545.3 tok/s
+with native MTP4** and **733.5 / 581.8 with DF2-7** on 2K / 85K code prompts.
+Same-host 1Cat 1.6.1 DF2-7 measures 604.1 / 516.7. Each cell uses one warmed
+greedy request with thinking off. NInfer MTP4 reserves 1M tokens, other profiles
+256K. NInfer uses INT8-G64 KV and 1Cat uses FP16 KV.
+
+Native MTP4 scored **19/20** on the GPQA subset. Real DSH reached **69,353**
+input tokens with all 48 tool calls matched. One explanation confused a file
+path with a JSON property. Full-length 1M quality remains unverified.
+
+With optional paths disabled, 1Cat DF2-7 reached **602.8 tok/s** on 85K code.
+
+![Qwen4 code controls](docs/assets/qwen4-tp4/code-controls.svg)
+
+Fresh **35B** settings select MTP4 for indexed FC32 models with offline controls
+and fixed DF2-7 for W16 DF2 models. WebUI, PyQt GUI and TUI also expose native MTP4, adaptive MTP4/DF2
+and eight-request presets. Adaptive beats both native modes on the measured
+complete writing/code task; MTP4 wins the separate Chinese story. Eight-active
+DF2 decode is **1604.49 tok/s**, versus1Cat's **1565.80**; whole-batch throughput
+including prefill remains lower.
+
+![Qwen4 TP4 decode matrix](docs/assets/qwen4-tp4/decode-on.svg)
+
+Both XHigh policies scored 19/20 on the GPQA subset and completed DSH above 60K.
+
+![XHigh phase](docs/assets/qwen4-tp4/phase.png)
+
+[Download v0.4.0](https://github.com/tuxKOH/ninfer-v100xN/releases/tag/v0.4.0) ·
+[Full settings, matrix, quality and limits](docs/qwen4-release.md) ·
+[Both engines' optional paths disabled](docs/assets/qwen4-tp4/decode-off.svg) ·
+[Docker](docs/docker.md#qwen4-35b-a3b).
+Weights are separate: the public older FC32 MTP file does **not** contain DF2.
+Use the [documented conversion](docs/qwen4-release.md#model-acquisition-and-conversion)
+to obtain the companion-bearing artifact required by the new default.
+
 ## v0.3.1 · Concurrent TP4 long-attention fix
 
 Fixes the v0.3.0 illegal memory access with concurrent TP4 MTP streaming requests and
@@ -361,6 +398,15 @@ The recommended profile uses **tensor parallelism (TP2)**. PP2 is a separate sta
 experiment; the published TP2 numbers do not include pipeline-parallel gains.
 
 ## Acknowledgements and license
+
+### GPU sponsors
+
+- [meglinge](mailto:qh984963655@outlook.com) provided the first four-GPU server for over a week of development and benchmarking.
+- **胡桃的C137伺服器工坊** provided the second four-GPU server for development and testing.
+
+[Buy me a coffee on Afdian](https://afdian.com/a/tuxjhtd)
+
+### Project credits
 
 V100X2 implementation work builds on [Neroued/ninfer](https://github.com/Neroued/ninfer), the
 RTX 3060 TP2 fork, and [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100).

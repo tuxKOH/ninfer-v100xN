@@ -1,15 +1,12 @@
 #include "targets/qwen3_6/impl/frontend/processor.h"
 
-#include "media/decode/decode.h"
-#include "targets/qwen3_6/impl/frontend/digest.h"
+#include "media/decode/vision_patches.h"
+#include "core/digest.h"
 #include "targets/qwen3_6/impl/frontend/media_cache.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
-#include <bit>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iomanip>
@@ -27,11 +24,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int kPatch                              = 16;
-constexpr int kTemporal                           = 2;
-constexpr int kMerge                              = 2;
-constexpr int kFactor                             = kPatch * kMerge;
-constexpr int kPatchFeatures                      = 3 * kTemporal * kPatch * kPatch;
+constexpr int kPatch                              = media::decode::kVisionPatch;
+constexpr int kTemporal                           = media::decode::kVisionTemporal;
+constexpr int kMerge                              = media::decode::kVisionMerge;
+constexpr int kPatchFeatures                      = media::decode::kVisionPatchFeatures;
 constexpr int kImageToken                         = 248056;
 constexpr int kVideoToken                         = 248057;
 constexpr std::uint64_t kMinimumRawPatchesPerItem = kMerge * kMerge;
@@ -39,11 +35,6 @@ constexpr std::string_view kImagePad              = "<|image_pad|>";
 constexpr std::string_view kVideoPad              = "<|video_pad|>";
 constexpr std::string_view kVisionStart           = "<|vision_start|>";
 constexpr std::string_view kVisionEnd             = "<|vision_end|>";
-
-struct Size {
-    int h = 0;
-    int w = 0;
-};
 
 struct Prepared {
     VisionItem item;
@@ -57,208 +48,6 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view lab
         throw std::invalid_argument(std::string(label) + " overflow");
     }
     return a * b;
-}
-
-int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
-
-Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::uint64_t max_pixels) {
-    if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
-        throw std::invalid_argument("invalid image resize configuration");
-    }
-    if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
-        throw std::invalid_argument("image aspect ratio must be at most 200");
-    }
-    int h                    = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    int w                    = round_even(static_cast<double>(width) / kFactor) * kFactor;
-    const std::uint64_t area = checked_mul(std::max(h, 0), std::max(w, 0), "image area");
-    if (area > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
-        h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
-        w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
-    } else if (area < min_pixels) {
-        const double beta =
-            std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * width));
-        h = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
-        w = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
-    }
-    return {h, w};
-}
-
-Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pixels,
-                        std::uint64_t max_pixels) {
-    if (frames <= 0 || height < kFactor || width < kFactor || min_pixels == 0 ||
-        max_pixels < min_pixels) {
-        throw std::invalid_argument("invalid video resize configuration");
-    }
-    if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
-        throw std::invalid_argument("video aspect ratio must be at most 200");
-    }
-    int h                      = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    int w                      = round_even(static_cast<double>(width) / kFactor) * kFactor;
-    const int padded_frames    = ((frames + kTemporal - 1) / kTemporal) * kTemporal;
-    const std::uint64_t volume = checked_mul(
-        static_cast<std::uint64_t>(padded_frames),
-        checked_mul(static_cast<std::uint64_t>(h), static_cast<std::uint64_t>(w), "video area"),
-        "video pixels");
-    if (volume > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(frames) * height * width / max_pixels);
-        h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
-        w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
-    } else if (volume < min_pixels) {
-        const double beta = std::sqrt(static_cast<double>(min_pixels) /
-                                      (static_cast<double>(frames) * height * width));
-        h                 = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
-        w                 = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
-    }
-    return {h, w};
-}
-
-double cubic(double x) {
-    // Torchvision's antialiased bicubic path uses the Keys/Pillow coefficient.
-    constexpr double a = -0.5;
-    x                  = std::abs(x);
-    if (x < 1.0) { return ((a + 2.0) * x - (a + 3.0)) * x * x + 1.0; }
-    if (x < 2.0) { return (((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a); }
-    return 0.0;
-}
-
-struct Coefficients {
-    std::vector<int> starts;
-    std::vector<int> offsets;
-    std::vector<float> weights;
-};
-
-Coefficients coefficients(int input, int output) {
-    Coefficients out;
-    out.starts.resize(static_cast<std::size_t>(output));
-    out.offsets.resize(static_cast<std::size_t>(output + 1));
-    const double scale    = static_cast<double>(input) / output;
-    const double invscale = scale >= 1.0 ? 1.0 / scale : 1.0;
-    const double support  = 2.0 * (scale >= 1.0 ? scale : 1.0);
-    for (int dst = 0; dst < output; ++dst) {
-        const double center = scale * (dst + 0.5);
-        const int begin     = std::max(static_cast<int>(center - support + 0.5), 0);
-        const int size      = std::min(static_cast<int>(center + support + 0.5), input) - begin;
-        out.starts[static_cast<std::size_t>(dst)]  = begin;
-        out.offsets[static_cast<std::size_t>(dst)] = static_cast<int>(out.weights.size());
-        double sum                                 = 0.0;
-        for (int j = 0; j < size; ++j) {
-            const double weight = cubic((j + begin - center + 0.5) * invscale);
-            out.weights.push_back(static_cast<float>(weight));
-            sum += weight;
-        }
-        if (sum == 0.0) { throw std::runtime_error("bicubic resize produced zero weights"); }
-        const int first = out.offsets[static_cast<std::size_t>(dst)];
-        for (std::size_t i = static_cast<std::size_t>(first); i < out.weights.size(); ++i) {
-            out.weights[i] = static_cast<float>(out.weights[i] / sum);
-        }
-    }
-    out.offsets[static_cast<std::size_t>(output)] = static_cast<int>(out.weights.size());
-    return out;
-}
-
-media::decode::Image resize_bicubic(const media::decode::Image& input, Size size,
-                                    const PreparationControl& control) {
-    if (input.width == size.w && input.height == size.h) { return input; }
-    const Coefficients horizontal = coefficients(input.width, size.w);
-    const Coefficients vertical   = coefficients(input.height, size.h);
-    std::vector<std::uint8_t> temp(static_cast<std::size_t>(input.height) * size.w * 3);
-    for (int y = 0; y < input.height; ++y) {
-        if (y % 16 == 0) { check_preparation_control(control); }
-        for (int x = 0; x < size.w; ++x) {
-            const int first        = horizontal.offsets[static_cast<std::size_t>(x)];
-            const int last         = horizontal.offsets[static_cast<std::size_t>(x + 1)];
-            const int source_begin = horizontal.starts[static_cast<std::size_t>(x)];
-            std::array<float, 3> value{};
-            const std::uint8_t* source =
-                input.rgb.data() + (static_cast<std::size_t>(y) * input.width + source_begin) * 3;
-            for (int i = first; i < last; ++i, source += 3) {
-                const float weight = horizontal.weights[static_cast<std::size_t>(i)];
-                value[0] += weight * source[0];
-                value[1] += weight * source[1];
-                value[2] += weight * source[2];
-            }
-            std::uint8_t* destination =
-                temp.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                destination[c] =
-                    static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
-            }
-        }
-    }
-
-    media::decode::Image out;
-    out.width  = size.w;
-    out.height = size.h;
-    out.rgb.resize(static_cast<std::size_t>(size.h) * size.w * 3);
-    for (int y = 0; y < size.h; ++y) {
-        if (y % 16 == 0) { check_preparation_control(control); }
-        const int first        = vertical.offsets[static_cast<std::size_t>(y)];
-        const int last         = vertical.offsets[static_cast<std::size_t>(y + 1)];
-        const int source_begin = vertical.starts[static_cast<std::size_t>(y)];
-        for (int x = 0; x < size.w; ++x) {
-            std::array<float, 3> value{};
-            const std::uint8_t* source =
-                temp.data() + (static_cast<std::size_t>(source_begin) * size.w + x) * 3;
-            for (int i = first; i < last; ++i, source += static_cast<std::size_t>(size.w) * 3) {
-                const float weight = vertical.weights[static_cast<std::size_t>(i)];
-                value[0] += weight * source[0];
-                value[1] += weight * source[1];
-                value[2] += weight * source[2];
-            }
-            std::uint8_t* destination =
-                out.rgb.data() + (static_cast<std::size_t>(y) * size.w + x) * 3;
-            for (int c = 0; c < 3; ++c) {
-                destination[c] =
-                    static_cast<std::uint8_t>(std::clamp(round_even(value[c]), 0, 255));
-            }
-        }
-    }
-    return out;
-}
-
-std::uint16_t to_bf16(float value) noexcept {
-    std::uint32_t bits = std::bit_cast<std::uint32_t>(value);
-    bits += 0x7fffU + ((bits >> 16U) & 1U);
-    return static_cast<std::uint16_t>(bits >> 16U);
-}
-
-const std::array<std::uint16_t, 256>& normalization_lut() {
-    static const std::array<std::uint16_t, 256> values = [] {
-        std::array<std::uint16_t, 256> out{};
-        for (std::size_t value = 0; value < out.size(); ++value) {
-            out[value] = to_bf16(static_cast<float>(value) / 127.5f - 1.0f);
-        }
-        return out;
-    }();
-    return values;
-}
-
-void append_patch(const std::vector<const media::decode::Image*>& frames, int grid_y, int grid_x,
-                  std::span<std::uint16_t> out, std::size_t& cursor) {
-    if (cursor > out.size() || out.size() - cursor < kPatchFeatures) {
-        throw std::logic_error("Vision patch writer exceeded its allocation");
-    }
-    const auto& lut            = normalization_lut();
-    std::uint16_t* destination = out.data() + cursor;
-    std::size_t local          = 0;
-    for (int channel = 0; channel < 3; ++channel) {
-        for (int temporal = 0; temporal < kTemporal; ++temporal) {
-            const media::decode::Image& frame = *frames[static_cast<std::size_t>(temporal)];
-            for (int y = 0; y < kPatch; ++y) {
-                const std::uint8_t* source =
-                    frame.rgb.data() +
-                    (static_cast<std::size_t>(grid_y * kPatch + y) * frame.width +
-                     grid_x * kPatch) *
-                        3 +
-                    channel;
-                for (int x = 0; x < kPatch; ++x) {
-                    destination[local++] = lut[source[static_cast<std::size_t>(x) * 3]];
-                }
-            }
-        }
-    }
-    cursor += local;
 }
 
 void add_budget(PreprocessStats& stats, const VisionItem& item);
@@ -287,7 +76,7 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
                        const media::decode::Policy& policy, MediaPreprocessCache& cache,
                        ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
     media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const Size size = smart_resize_image(image.height, image.width, options.image_min_pixels,
+    const auto size = media::decode::smart_resize_image(image.height, image.width, options.image_min_pixels,
                                          options.image_max_pixels);
     const int gh    = size.h / kPatch;
     const int gw    = size.w / kPatch;
@@ -300,21 +89,8 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
     request_budget.claim(out.item);
     const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
     out.payload                = cache.allocate_payload(elements, control);
-    image                      = resize_bicubic(image, size, control);
-    std::size_t cursor         = 0;
-    const std::vector<const media::decode::Image*> frames{&image, &image};
-    for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
-        check_preparation_control(control);
-        for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
-            for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
-                for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
-                    append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
-                                 out.payload->mutable_span(), cursor);
-                }
-            }
-        }
-    }
-    if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
+    image                      = media::decode::resize_bicubic(image, size, policy.checkpoint);
+    media::decode::write_vision_patch_pair(image,image,out.payload->mutable_span(),policy.checkpoint);
     return out;
 }
 
@@ -323,8 +99,8 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
                        ConcurrentMediaBudget& request_budget, const PreparationControl& control) {
     media::decode::Video video = media::decode::decode_video(
         bytes, policy, options.video_fps, options.video_min_frames, options.video_max_frames);
-    const Size size =
-        smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
+    const auto size =
+        media::decode::smart_resize_video(static_cast<int>(video.frames.size()), video.height, video.width,
                            options.video_min_pixels, options.video_max_pixels);
     const bool pad_temporal = video.frames.size() % kTemporal != 0;
     const int gt            = static_cast<int>((video.frames.size() + kTemporal - 1) / kTemporal);
@@ -340,7 +116,7 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
     const std::size_t elements = static_cast<std::size_t>(gt) * gh * gw * kPatchFeatures;
     out.payload                = cache.allocate_payload(elements, control);
     for (media::decode::Image& frame : video.frames) {
-        frame = resize_bicubic(frame, size, control);
+        frame = media::decode::resize_bicubic(frame,size,policy.checkpoint);
     }
     if (pad_temporal) { video.frames.push_back(video.frames.back()); }
     out.item.timestamps.reserve(static_cast<std::size_t>(gt));
@@ -353,24 +129,15 @@ Prepared prepare_video(std::span<const std::uint8_t> bytes, const ProcessorOptio
             static_cast<double>(timestamp_indices[2 * t] + timestamp_indices[2 * t + 1]) /
             (2.0 * video.fps));
     }
-    std::size_t cursor = 0;
-    for (int t = 0; t < gt; ++t) {
+    const auto pair_elements=static_cast<std::size_t>(gh)*gw*kPatchFeatures;
+    for (int t=0;t<gt;++t) {
         check_preparation_control(control);
-        const std::vector<const media::decode::Image*> frames{
-            &video.frames[static_cast<std::size_t>(2 * t)],
-            &video.frames[static_cast<std::size_t>(2 * t + 1)]};
-        for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
-            for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
-                for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
-                    for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
-                        append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
-                                     out.payload->mutable_span(), cursor);
-                    }
-                }
-            }
-        }
+        const std::size_t first=static_cast<std::size_t>(t)*kTemporal;
+        media::decode::write_vision_patch_pair(
+            video.frames[first],video.frames[first+1],
+            out.payload->mutable_span().subspan(static_cast<std::size_t>(t)*pair_elements,pair_elements),
+            policy.checkpoint);
     }
-    if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
     return out;
 }
 
