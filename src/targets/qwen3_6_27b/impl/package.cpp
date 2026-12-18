@@ -7,7 +7,11 @@
 #include "targets/qwen3_6_27b/impl/load/bindings.h"
 #include "targets/qwen3_6_27b/impl/variant.h"
 
+#include <cstdlib>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace ninfer::targets::qwen3_6_27b::detail {
@@ -84,29 +88,65 @@ ModelSamplingDefaults Package::sampling_defaults(std::string_view model) {
                              std::string(target_key) + "'");
 }
 
+namespace {
+// NINFER_ARTIFACT_PROFILE_OVERRIDE maps a declared artifact identity to a
+// supported weights profile without re-converting the container, e.g.
+// "qwen3.8-27b/nvfp4=quasar-nvfp4" (comma-separated for several entries).
+// Binding still validates the full storage inventory, so an artifact that does
+// not match the target profile fails at load instead of silently mis-binding.
+std::optional<std::string_view> override_profile_for(const std::string& needle,
+                                                     const char* overrides) {
+    if (overrides == nullptr) { return std::nullopt; }
+    const std::string_view text{overrides};
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t comma = text.find(',', pos);
+        const std::size_t end = comma == std::string_view::npos ? text.size() : comma;
+        const std::size_t equals = text.find('=', pos);
+        if (equals != std::string_view::npos && equals < end &&
+            text.substr(pos, equals - pos) == needle) {
+            return text.substr(equals + 1, end - equals - 1);
+        }
+        pos = end + 1;
+    }
+    return std::nullopt;
+}
+} // namespace
+
 Package::WeightsProfile Package::resolve_weights(const artifact::ArtifactIdentity& identity) {
-    if (identity.model_id == model_id && identity.weights_id == "groupwise-int") {
+    const std::string needle =
+        std::string(identity.model_id) + "/" + std::string(identity.weights_id);
+    if (const std::optional<std::string_view> profile =
+            override_profile_for(needle, std::getenv("NINFER_ARTIFACT_PROFILE_OVERRIDE"))) {
+        return resolve_known_weights(identity.model_id, std::string(*profile));
+    }
+    return resolve_known_weights(identity.model_id, identity.weights_id);
+}
+
+Package::WeightsProfile Package::resolve_known_weights(const std::string& model,
+                                                       const std::string& weights_id) {
+    if (model == model_id && weights_id == "groupwise-int") {
         return WeightsProfile::Qwen36GroupwiseInt;
     }
-    if (identity.model_id == qwen3_8_model_id && identity.weights_id == "groupwise-int") {
+    if (model == qwen3_8_model_id && weights_id == "groupwise-int") {
         return WeightsProfile::Qwen38GroupwiseInt;
     }
-    if (identity.model_id == model_id && identity.weights_id == "nvfp4") {
+    if (model == model_id && weights_id == "nvfp4") {
         return WeightsProfile::Qwen36Nvfp4;
     }
-    if (identity.model_id == qwen3_8_model_id && identity.weights_id == "nvfp4") {
+    if (model == qwen3_8_model_id && weights_id == "nvfp4") {
         return WeightsProfile::Qwen38Nvfp4;
     }
-    if (identity.model_id == qwen3_8_model_id && identity.weights_id == "quasar-nvfp4") {
+    if (model == qwen3_8_model_id && weights_id == "quasar-nvfp4") {
         return WeightsProfile::Qwen38QuasarNvfp4;
     }
-    if (identity.model_id == qwen3_8_model_id && identity.weights_id == "fp8") {
+    if (model == qwen3_8_model_id && weights_id == "fp8") {
         return WeightsProfile::Qwen38Fp8;
     }
-    if (identity.model_id == qwen3_8_model_id && identity.weights_id == "gguf-q4-k-m") {
+    if (model == qwen3_8_model_id && weights_id == "gguf-q4-k-m") {
         return WeightsProfile::Qwen38GgmlK;
     }
-    throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
+    throw std::runtime_error("artifact identity '" + model + "/" + weights_id +
                              "' is not supported by target '" + std::string(target_key) + "'");
 }
 
