@@ -843,7 +843,7 @@ boundary 最多发布一个新 admitted request。
 当有 prefill owner 时，调度策略为：
 
 ```text
-if DECODE_READY is nonempty and rounds_since_prefill < prefill_decode_rounds:
+if DECODE_READY is nonempty and (rounds_since_prefill < prefill_decode_rounds or decode_time_owed):
     run one DecodeRound containing all of them
     increment rounds_since_prefill
 else:
@@ -856,6 +856,10 @@ else:
 prefill 墙钟时间和 TTFT 增加。它不缩小 prefill step，也不改变 admission 的 service-work 计费。
 每轮仍重新处理 cancellation、构建包含全部 ready lanes 的 compact batch 并完成 publication；
 burst 不持有跨轮 membership，也不延迟这些 boundary 操作。
+
+`--prefill-decode-share P`（`0..95`，默认 `0`）是按时间记账的变体：每个 prefill unit 完成后记录其墙钟时长 `T`，
+随后 decode rounds 一直运行到累计时长达到 `P/(100-P) × T`（即上面的 `decode_time_owed`）；此时
+`prefill_decode_rounds` 退化为每个 step 的最少轮数。它只改变两类 GPU unit 之间的选择，不改变任何 unit 的内容。
 
 因此 decode 和 prefill 同时持续 runnable 时（`N=prefill_decode_rounds`）：
 

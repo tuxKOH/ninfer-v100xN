@@ -38,6 +38,7 @@ struct ServeOptions {
     std::uint32_t pending_timeout_ms       = 30000;
     std::uint32_t prefill_chunk            = 1024;
     std::uint32_t prefill_decode_rounds    = 1;
+    std::uint32_t prefill_decode_share     = 0;
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;

@@ -81,6 +81,10 @@ struct ThroughputReport {
     std::uint64_t committed_decode_tokens = 0;
     std::uint64_t decode_rounds           = 0;
     std::uint64_t decode_row_rounds       = 0;
+    // Executor decode-round wall time in the interval, and the part spent inside the Program's
+    // decode unit; their difference is the executor's per-row and boundary work.
+    double decode_wall_seconds            = 0.0;
+    double decode_unit_seconds            = 0.0;
     std::uint64_t speculative_drafted_tokens  = 0;
     std::uint64_t speculative_accepted_tokens = 0;
     ninfer::RuntimeStats scheduler;

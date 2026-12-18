@@ -84,6 +84,8 @@ ThroughputReport make_throughput_report(const ninfer::RuntimeStats& previous,
             current.committed_decode_tokens - previous.committed_decode_tokens,
         .decode_rounds     = current.decode_rounds - previous.decode_rounds,
         .decode_row_rounds = current.decode_row_rounds - previous.decode_row_rounds,
+        .decode_wall_seconds = current.decode_wall_seconds - previous.decode_wall_seconds,
+        .decode_unit_seconds = current.decode_unit_seconds - previous.decode_unit_seconds,
         .speculative_drafted_tokens =
             current.speculative_drafted_tokens - previous.speculative_drafted_tokens,
         .speculative_accepted_tokens =
